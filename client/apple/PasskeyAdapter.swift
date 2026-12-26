@@ -33,7 +33,7 @@ final class PasskeyAdapter: NSObject, ASAuthorizationControllerDelegate,
         result(false)
         #endif
       case "cancel":
-        if let controller = self.controller {
+        if #available(iOS 18.0, macOS 15.0, *), let controller = self.controller {
           controller.cancel()
           self.finish(FlutterError(code: "cancelled", message: "Passkey request cancelled", details: nil))
         }
