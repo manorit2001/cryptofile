@@ -1,4 +1,5 @@
 import AuthenticationServices
+import CoreNFC
 import Flutter
 import UIKit
 
@@ -104,4 +105,202 @@ extension AppDelegate: ASWebAuthenticationPresentationContextProviding {
       result(FlutterError(code: "authentication_failed", message: "Authentication failed", details: nil))
     }
   }
+}
+
+
+// Core NFC and UIKit state is confined to the main queue; the C ABI blocks only workers.
+private final class NFCBridge: NSObject, NFCTagReaderSessionDelegate {
+  static let shared = NFCBridge()
+  private var session: NFCTagReaderSession?
+  private var tag: NFCISO7816Tag?
+  private var alert: UIAlertController?
+  private var pending: (([UInt8]?) -> Void)?
+  private var pendingID: UUID?
+  private var lastOperationID: UUID?
+  private var connecting = false
+  private var generation = UUID()
+
+  func finish(_ bytes: [UInt8]?) {
+    let callback = pending
+    pending = nil
+    pendingID = nil
+    callback?(bytes)
+  }
+
+  func close() {
+    generation = UUID()
+    lastOperationID = nil
+    alert?.dismiss(animated: true)
+    alert = nil
+    let oldSession = session
+    session = nil
+    tag = nil
+    connecting = false
+    finish(nil)
+    oldSession?.invalidate()
+  }
+
+  func cancelPending(_ id: UUID) {
+    if pendingID == id || (lastOperationID == id && pendingID == nil) { close() }
+  }
+
+  func open(id: UUID, prompt: String, completion: @escaping ([UInt8]?) -> Void) {
+    guard pending == nil, session == nil, alert == nil,
+      NFCTagReaderSession.readingAvailable,
+      let window = UIApplication.shared.connectedScenes
+        .compactMap({ $0 as? UIWindowScene })
+        .first(where: { $0.activationState == .foregroundActive })?.keyWindow,
+      var presenter = window.rootViewController else {
+      completion(nil)
+      return
+    }
+    while let presented = presenter.presentedViewController { presenter = presented }
+    generation = id
+    pendingID = id
+    lastOperationID = id
+    pending = completion
+    let dialog = UIAlertController(title: prompt, message: nil, preferredStyle: .alert)
+    dialog.addTextField { field in
+      field.isSecureTextEntry = true
+      field.autocorrectionType = .no
+      field.autocapitalizationType = .none
+    }
+    dialog.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
+      guard let self = self, self.generation == id else { return }
+      self.close()
+    })
+    dialog.addAction(UIAlertAction(title: "Continue", style: .default) { [weak self, weak dialog] _ in
+      guard let self = self, self.generation == id else { return }
+      self.alert = nil
+      guard let pin = dialog?.textFields?.first?.text,
+        (4...63).contains(pin.utf8.count),
+        let reader = NFCTagReaderSession(pollingOption: .iso14443, delegate: self, queue: .main)
+      else { self.close(); return }
+      let pinBytes = Array(pin.utf8)
+      dialog?.textFields?.first?.text = nil
+      self.session = reader
+      // Keep the PIN only until this session connects or is cancelled.
+      let callback = self.pending
+      self.pending = { result in callback?(result == nil ? nil : pinBytes) }
+      reader.alertMessage = "Hold your security key near the top of your iPhone."
+      reader.begin()
+    })
+    alert = dialog
+    presenter.present(dialog, animated: true)
+  }
+
+  func tagReaderSessionDidBecomeActive(_ session: NFCTagReaderSession) {}
+
+  func tagReaderSession(_ session: NFCTagReaderSession, didInvalidateWithError error: Error) {
+    guard self.session === session else { return }
+    close()
+  }
+
+  func tagReaderSession(_ session: NFCTagReaderSession, didDetect tags: [NFCTag]) {
+    guard self.session === session, tag == nil, !connecting else { return }
+    guard tags.count == 1, case let .iso7816(found) = tags[0] else {
+      close()
+      return
+    }
+    connecting = true
+    let id = generation
+    session.connect(to: tags[0]) { [weak self, weak session] error in
+      DispatchQueue.main.async {
+        guard let self = self, let session = session,
+          self.session === session, self.generation == id else { return }
+        guard error == nil else { self.close(); return }
+        self.connecting = false
+        self.tag = found
+        self.finish([])
+      }
+    }
+  }
+
+  func exchange(id: UUID, _ input: [UInt8], capacity: Int, completion: @escaping ([UInt8]?) -> Void) {
+    guard pending == nil, let tag = tag, session != nil,
+      let apdu = NFCISO7816APDU(data: Data(input)) else { completion(nil); return }
+    pending = completion
+    pendingID = id
+    lastOperationID = id
+    let sessionID = generation
+    tag.sendCommand(apdu: apdu) { [weak self] data, sw1, sw2, error in
+      DispatchQueue.main.async {
+        guard let self = self, self.generation == sessionID, self.pendingID == id else { return }
+        guard error == nil, data.count + 2 <= capacity else { self.close(); return }
+        self.finish(Array(data) + [sw1, sw2])
+      }
+    }
+  }
+}
+
+// The lock prevents a late callback from writing into an expired caller buffer.
+private func nfcWait(_ start: @escaping (UUID, @escaping ([UInt8]?) -> Void) -> Void) -> [UInt8]? {
+  guard !Thread.isMainThread else { return nil }
+  let semaphore = DispatchSemaphore(value: 0)
+  let lock = NSLock()
+  var completed = false
+  var result: [UInt8]?
+  let complete: ([UInt8]?) -> Void = { value in
+    lock.lock()
+    guard !completed else { lock.unlock(); return }
+    completed = true
+    result = value
+    lock.unlock()
+    semaphore.signal()
+  }
+  let id = UUID()
+  DispatchQueue.main.async {
+    lock.lock()
+    let expired = completed
+    lock.unlock()
+    if !expired { start(id, complete) }
+  }
+  if semaphore.wait(timeout: .now() + 120) == .timedOut {
+    lock.lock()
+    if !completed {
+      completed = true
+      lock.unlock()
+      DispatchQueue.main.async { NFCBridge.shared.cancelPending(id) }
+      return nil
+    }
+    lock.unlock()
+  }
+  lock.lock()
+  let value = result
+  lock.unlock()
+  return value
+}
+
+@_cdecl("vault_nfc_available")
+func vault_nfc_available() -> Int32 {
+  return NFCTagReaderSession.readingAvailable ? 1 : 0
+}
+
+@_cdecl("vault_nfc_open")
+func vault_nfc_open(_ prompt: UnsafePointer<CChar>, _ out: UnsafeMutablePointer<UInt8>) -> Int32 {
+  let text = String(cString: prompt)
+  guard let pin = nfcWait({ id, completion in NFCBridge.shared.open(id: id, prompt: text, completion: completion) }) else { return -1 }
+  pin.withUnsafeBufferPointer { buffer in
+    if let base = buffer.baseAddress { out.update(from: base, count: buffer.count) }
+  }
+  return Int32(pin.count)
+}
+
+@_cdecl("vault_nfc_exchange")
+func vault_nfc_exchange(_ input: UnsafePointer<UInt8>, _ len: Int32,
+                        _ out: UnsafeMutablePointer<UInt8>, _ capacity: Int32) -> Int32 {
+  guard len > 0, len <= 65544, capacity >= 2 else { return -1 }
+  let bytes = Array(UnsafeBufferPointer(start: input, count: Int(len)))
+  guard let response = nfcWait({ id, completion in NFCBridge.shared.exchange(id: id, bytes, capacity: Int(capacity), completion: completion) })
+  else { return -1 }
+  response.withUnsafeBufferPointer { buffer in
+    if let base = buffer.baseAddress { out.update(from: base, count: buffer.count) }
+  }
+  return Int32(response.count)
+}
+
+@_cdecl("vault_nfc_close")
+func vault_nfc_close() {
+  if Thread.isMainThread { NFCBridge.shared.close() }
+  else { DispatchQueue.main.async { NFCBridge.shared.close() } }
 }

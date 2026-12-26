@@ -253,7 +253,10 @@ pub fn dispatch_with_settings(
 ) -> io::Result<Value> {
     use crate::keys::{PrfMode, CTAP2_RP_ID};
     let (req, size) = parse_request(root, input)?;
-    let drive = host.custody.and_then(|_| crate::oauth::desktop_client());
+    let drive = host
+        .custody
+        .and_then(|_| crate::oauth::desktop_client())
+        .or_else(crate::oauth::mobile::client);
     let legacy = || {
         host.custody
             .map(settings::legacy_rp)
@@ -264,9 +267,12 @@ pub fn dispatch_with_settings(
     if req.op == "get-config" {
         let enrollment = direct.is_some();
         let unlock = enrollment || (host.webauthn.is_some() && legacy()?.is_some());
-        return Ok(
-            json!({"ok":true,"hardware_available":unlock,"drive_available":drive.is_some(),"google_configured":drive.is_some(),"enrollment_available":enrollment}),
-        );
+        let mut result = json!({"ok":true,"hardware_available":unlock,"drive_available":drive.is_some(),"google_configured":drive.is_some(),"enrollment_available":enrollment});
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            result["mobile_oauth"] = json!(drive.is_some());
+            result["play_services"] = json!(cfg!(target_os = "android"));
+        }
+        return Ok(result);
     }
     let rp;
     let hardware = if req.hardware.is_none() {

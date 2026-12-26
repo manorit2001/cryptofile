@@ -16,8 +16,7 @@ Use the built `target/debug/libvault_bridge.so` as Flutter's `VAULT_LIBRARY`.
 The Linux PIN prompt requires an attached terminal and `/usr/bin/systemd-ask-password`.
 The Windows feature uses a non-persistent credentials prompt and needs native
 libfido2 and its runtime dependencies. Windows may restrict raw FIDO HID access;
-there is no elevation, Windows Hello fallback or permission change. Neither
-mobile OS has a wired device transport yet. Linux does not provide Drive custody.
+there is no elevation, Windows Hello fallback or permission change. Android and iOS use NFC; mobile USB is unsupported. Linux does not provide Drive custody.
 
 During enrollment insert only the backup key, then replace it with the primary
 when prompted. Both require a PIN, ES256 and the HMAC extension. Registration
@@ -29,3 +28,24 @@ and injected extension output. They do not exercise USB, PIN exchange, authentic
 firmware, attestation trust roots or actual device-generated secret repeatability.
 Physical enrollment, reopen with each key, removal and recovery need a separate
 approved hardware run. No configuration value or signature replaces the secret.
+
+## NFC on Android and iPhone
+
+Use two PIN-enabled, NFC-capable CTAP2 keys with `hmac-secret`. Enable NFC
+before starting the app. Enter the backup PIN in the native prompt and keep
+the backup key in the field through registration and repeat assertions. Move
+it away before presenting the primary key. The new vault uses exactly the
+same RP and slot format as the direct desktop adapter. Native code exchanges
+ISO 7816 APDUs; the shared libfido2 adapter performs the PIN protocol and
+verifies assertions. The app never falls back to a platform passkey.
+
+On mobile, the initial drill verifies the backup key against a separate copy
+in app-private storage. It does **not** protect against losing the phone or
+uninstalling the app. Keep a separate off-device backup. The recovery secret,
+if requested, must be stored independently too.
+
+Build Android native libraries with `scripts/android.sh arm64-v8a` and
+`scripts/android.sh x86_64` before packaging Flutter. A device iOS build
+uses `scripts/apple.sh`; simulators do not advertise NFC. The native build
+requires the pinned mobile dependencies. Neither device transport has been
+verified with a physical key. Do not enroll production keys for testing.

@@ -40,7 +40,18 @@ class MainActivity : FlutterActivity() {
         super.onCreate(savedInstanceState)
     }
 
+    override fun onResume() {
+        super.onResume()
+        CtapNfc.attach(this)
+    }
+
+    override fun onPause() {
+        CtapNfc.detach(this)
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        CtapNfc.detach(this)
         destroyed.set(true)
         generation.incrementAndGet()
         destination = null

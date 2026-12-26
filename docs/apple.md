@@ -19,7 +19,12 @@ for the architectures being built:
 | iOS simulator | x86_64 | `x86_64-apple-ios` |
 
 The Runner build phase calls `scripts/apple.sh` for each Xcode architecture.
-It uses `cargo build --frozen` (locked and offline), combines the resulting
+On iOS devices the phase also prepares libfido2, libcbor and OpenSSL
+with `scripts/mobile-fido.sh`. Their initial download requires network access.
+Enable the Near Field Communication Tag Reading capability in the Apple
+App ID and signing profile. Runner uses the TAG entitlement and lists FIDO
+AID `A0000006472F0001`; no WebAuthn associated domain is required for NFC.
+The Rust build uses `cargo build --frozen` (locked and offline), combines the resulting
 static archives with `lipo`, and links the archive into the app. Cargo build
 outputs stay in Xcode's target temporary directory. The linker retains the FFI
 entry points used by Dart; there is no separately distributed Rust dylib.
@@ -41,8 +46,8 @@ Xcode's simulator destination and the matching installed Rust target.
 ## Limitations
 
 Apple hardware-backed key custody and USB authentication are not implemented.
-The client currently uses the legacy recovery-key flow on these platforms;
-losing its only key loses access. Keep independent backups and protect the
+iPhone device builds support direct CTAP2 over NFC. macOS and simulators
+use recovery keys; losing the only key loses access. Keep independent backups and protect the
 recovery key offline. App-private data can be lost when an app is removed or
 its data is cleared. Backup behavior, sandboxed file access, lifecycle and
 security on Apple platforms need device testing before release. See

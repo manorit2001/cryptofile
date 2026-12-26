@@ -98,6 +98,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       enrollmentAvailable,
       driveAvailable,
       googleConfigured;
+  bool get nfc => widget.root != null && hardwareAvailable == true;
+  String get drillPath => p.join(p.dirname(repo.text), 'backup-key-drill');
   bool get hardwareReady =>
       hardwareAvailable ?? (!widget.runtimeConfig && widget.configured);
   bool get driveReady => widget.runtimeConfig
@@ -740,10 +742,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   List<Widget> onboarding() {
     if (awaitingDrill) {
       return [
-        const Text(
-          'Remove the primary key and insert the backup key. Verify this copy before importing files.',
+        Text(
+          nfc
+              ? 'Use the backup NFC key to verify the local drill copy.'
+              : 'Remove the primary key and insert the backup key. Verify this copy before importing files.',
         ),
-        input(backupPath, 'Absolute backup directory'),
+        if (!nfc) input(backupPath, 'Absolute backup directory'),
         verifyBackup(),
         TextButton(onPressed: lock, child: const Text('Cancel and lock')),
       ];
@@ -853,8 +857,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ),
             if (!offlineRestore &&
                 (enrollmentAvailable ?? !widget.runtimeConfig)) ...[
-              const Text(
-                'New vault: have two different USB security keys ready. Register the backup first, then the primary. Each operation requires verification. Without offline recovery, losing both keys loses access.',
+              Text(
+                nfc
+                    ? 'Use two different NFC security keys. Enter the backup key PIN first and hold the key near the phone until prompted for the primary key. Losing both keys without offline recovery loses access.'
+                    : 'New vault: have two different USB security keys ready. Register the backup first, then the primary. Each operation requires verification. Without offline recovery, losing both keys loses access.',
               ),
               SwitchListTile(
                 title: const Text(
@@ -924,7 +930,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   void prepareDrill() {
-    final root = repo.text, copy = backupPath.text;
+    final root = repo.text, copy = nfc ? drillPath : backupPath.text;
     lock();
     repo.text = root;
     backupPath.text = copy;
@@ -938,7 +944,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       await vault.drill(backupPath.text);
       if (mounted && t == epoch) {
         lock();
-        message = 'Backup verified. Reinsert the primary key and unlock.';
+        message = 'Backup verified. Unlock with the primary key.';
       }
     }),
     child: const Text('Verify with backup key'),
@@ -1107,19 +1113,30 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           !offlineRestore &&
           !recoveryOnly) ...[
         if (needsDrill)
-          const Text(
-            'Imports locked. Create a fresh backup on separate offline storage before switching keys.',
+          Text(
+            nfc
+                ? 'Before importing, verify the backup key on a local copy. Uninstalling deletes both copies. Keep a separate off-device backup.'
+                : 'Imports locked. Create a fresh backup on separate offline storage before switching keys.',
           ),
-        input(backupPath, 'Absolute backup directory'),
+        if (!nfc || !needsDrill) input(backupPath, 'Absolute backup directory'),
         OutlinedButton(
           onPressed: () => run((t) async {
-            await vault.backup(secret!, backupPath.text);
+            await vault.backup(
+              secret!,
+              nfc && needsDrill ? drillPath : backupPath.text,
+            );
             if (mounted && t == epoch) {
               if (needsDrill) prepareDrill();
-              message = 'Backup written. Keep this copy separate.';
+              message = nfc && awaitingDrill
+                  ? 'Local drill copy ready.'
+                  : 'Backup written. Keep this copy separate.';
             }
           }),
-          child: const Text('Create offline backup'),
+          child: Text(
+            nfc && needsDrill
+                ? 'Create local drill copy'
+                : 'Create offline backup',
+          ),
         ),
         if (needsDrill)
           TextButton(

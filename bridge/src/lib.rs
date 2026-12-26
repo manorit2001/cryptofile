@@ -10,6 +10,11 @@ use std::{
 pub mod ctap2;
 #[cfg(windows)]
 mod custody;
+#[cfg(any(
+    test,
+    all(feature = "ctap2", any(target_os = "android", target_os = "ios"))
+))]
+mod nfc;
 #[cfg(any(windows, test))]
 mod power;
 #[cfg(any(windows, test))]
@@ -23,6 +28,8 @@ pub extern "C" fn vault_generation() -> u64 {
 #[no_mangle]
 pub extern "C" fn vault_lock() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
+    #[cfg(all(feature = "ctap2", any(target_os = "android", target_os = "ios")))]
+    nfc::cancel();
     vault_core::client::lock_session();
 }
 fn client(root: &Path, input: &[u8], generation: u64) -> std::io::Result<serde_json::Value> {
@@ -72,7 +79,44 @@ fn client(root: &Path, input: &[u8], generation: u64) -> std::io::Result<serde_j
         let ac = false;
         vault_core::client::dispatch_with_settings(root, input, host, &base, check, ac)
     }
-    #[cfg(not(any(windows, all(target_os = "linux", feature = "ctap2"))))]
+    #[cfg(all(feature = "ctap2", any(target_os = "android", target_os = "ios")))]
+    {
+        let mut session = None;
+        let mut select = |prompt: &str| {
+            if session.is_none() {
+                session = Some(nfc::Session::acquire()?);
+            }
+            check()?;
+            let key = nfc::open(prompt)?;
+            check()?;
+            Ok(key)
+        };
+        let mut direct = ctap2::Direct::new(&mut select);
+        let base = root.parent().unwrap_or(root).join("checkpoints-v2");
+        vault_core::client::dispatch_with_settings(
+            root,
+            input,
+            vault_core::client::HardwareHost {
+                direct: if nfc::available() {
+                    Some(&mut direct)
+                } else {
+                    None
+                },
+                webauthn: None,
+                custody: None,
+            },
+            &base,
+            check,
+            false,
+        )
+    }
+    #[cfg(not(any(
+        windows,
+        all(
+            any(target_os = "linux", target_os = "android", target_os = "ios"),
+            feature = "ctap2"
+        )
+    )))]
     vault_core::client::dispatch_guarded(root, input, None, None, check)
 }
 use zeroize::Zeroize;

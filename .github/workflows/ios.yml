@@ -1,0 +1,27 @@
+name: iOS device build
+on:
+  workflow_dispatch:
+  push:
+    branches: [preview/windows-desktop]
+    paths: ['client/ios/**', 'bridge/**', 'scripts/apple.*', 'scripts/*fido*', 'scripts/fido/**', '.github/workflows/ios.yml']
+permissions:
+  contents: read
+jobs:
+  device:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare unsigned device build
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo fetch --locked --target aarch64-apple-ios
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Compile and link the Core NFC adapter
+        working-directory: client
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter build ios --release --no-codesign --no-pub
+          nm -gU build/ios/iphoneos/Runner.app/Runner | grep '_vault_request_at$'

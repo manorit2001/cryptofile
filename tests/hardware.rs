@@ -2,7 +2,7 @@
 use std::io;
 use vault_core::{
     client::{client, hardware_client},
-    keys::{Secret, VerifiedPrf},
+    keys::{PrfMode, Secret, VerifiedPrf, CTAP2_RP_ID},
     repository::{Authenticator, Repository},
 };
 #[derive(Default)]
@@ -12,9 +12,16 @@ struct Fixture {
     unstable: bool,
     unavailable: bool,
     duplicate: bool,
+    direct: bool,
 }
 impl Authenticator for Fixture {
-    fn register(&mut self, _: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    fn register(&mut self, rp: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        if self.direct {
+            assert_eq!(rp, CTAP2_RP_ID);
+            if !exclude.is_empty() {
+                assert_eq!(exclude, [1]);
+            }
+        }
         let i = if exclude.is_empty() || self.duplicate {
             1
         } else {
@@ -28,13 +35,23 @@ impl Authenticator for Fixture {
     }
 }
 impl VerifiedPrf for Fixture {
+    fn mode(&self) -> PrfMode {
+        if self.direct {
+            PrfMode::Ctap2HmacSecret
+        } else {
+            PrfMode::WebAuthn
+        }
+    }
     fn evaluate(
         &mut self,
-        _: &str,
+        rp: &str,
         id: &[u8],
         salt: &[u8; 32],
         challenge: &[u8; 32],
     ) -> io::Result<Secret> {
+        if self.direct {
+            assert_eq!(rp, CTAP2_RP_ID);
+        }
         if self.unavailable {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -294,5 +311,34 @@ fn post_write_scrub_requires_power_and_the_reviewed_owner() -> io::Result<()> {
     assert_eq!(run(false, &hash)?["maintenance"], "battery");
     assert_eq!(run(true, &hash)?["maintenance"], "scrubbed");
     assert_eq!(run(true, &hash)?["maintenance"], "current");
+    Ok(())
+}
+
+#[test]
+fn direct_slots_reopen_across_hosts_and_require_a_distinct_backup() -> io::Result<()> {
+    assert_eq!(CTAP2_RP_ID, "com.manorit.cryptofile");
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let mut first = Fixture {
+        direct: true,
+        duplicate: true,
+        ..Default::default()
+    };
+    assert!(Repository::create_hardware(&root, CTAP2_RP_ID, &mut first, false).is_err());
+    assert!(!root.exists());
+    first.duplicate = false;
+    Repository::create_hardware(&root, CTAP2_RP_ID, &mut first, false)?;
+    let mut other = Fixture {
+        direct: true,
+        ..Default::default()
+    };
+    let primary = Repository::open_hardware(&root, CTAP2_RP_ID, &mut other, false)?;
+    assert_eq!(other.selected, 2);
+    let copy = tmp.path().join("drill");
+    primary.backup(&copy)?;
+    Repository::drill(&root, &copy, CTAP2_RP_ID, &mut other)?;
+    assert_eq!(other.selected, 1);
+    assert!(!primary.needs_drill()?);
+    assert!(Repository::open_hardware(&root, CTAP2_RP_ID, &mut Fixture::default(), false).is_err());
     Ok(())
 }

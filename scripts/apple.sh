@@ -14,7 +14,14 @@ for arch in ${ARCHS:?}; do
         iphonesimulator:x86_64) target=x86_64-apple-ios ;;
         *) echo "Unsupported Rust target: $PLATFORM_NAME $arch" >&2; exit 2 ;;
     esac
-    cargo build --frozen -p vault-bridge --release --target "$target"
+    features=""
+    if [ "$PLATFORM_NAME" = iphoneos ]; then
+        prefix="${CRYPTOFILE_FIDO_ROOT:-$PWD/target/mobile-fido}/$target"
+        bash scripts/mobile-fido.sh "$target" "$prefix"
+        export CRYPTOFILE_FIDO_LIB="$prefix/lib"
+        features="--features=ctap2"
+    fi
+    cargo build $features --frozen -p vault-bridge --release --target "$target"
     set -- "$@" "$CARGO_TARGET_DIR/$target/release/libvault_bridge.a"
 done
 xcrun lipo -create "$@" -output "${SCRIPT_OUTPUT_FILE_0:?}"

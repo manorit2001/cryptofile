@@ -1,4 +1,4 @@
-//! Direct USB CTAP2. The host selects a device and obtains its PIN for each key.
+//! Direct USB or NFC CTAP2. The host selects a device and obtains its PIN for each key.
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     ffi::{c_char, c_int, c_void, CString},
@@ -19,7 +19,10 @@ const TRUE: i32 = 2; // FIDO_OPT_TRUE, distinct from FIDO_OPT_OMIT and FALSE.
     target_os = "linux",
     link(name = "libfido2.so.1", kind = "dylib", modifiers = "+verbatim")
 )]
-#[cfg_attr(not(target_os = "linux"), link(name = "fido2"))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", target_os = "ios")),
+    link(name = "fido2")
+)]
 extern "C" {
     fn fido_init(flags: c_int);
     fn fido_dev_new() -> Handle;
@@ -149,6 +152,8 @@ impl<'a> Direct<'a> {
             let dev = Owned::new(fido_dev_new, fido_dev_free)?;
             // SAFETY: path remains live during open; only successfully opened handles are closed.
             unsafe {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                crate::nfc::configure(dev.0)?;
                 ok(fido_dev_set_timeout(dev.0, 30000))?;
                 ok(fido_dev_open(dev.0, path.as_ptr()))?;
             }
@@ -181,9 +186,9 @@ impl Authenticator for Direct<'_> {
         self.public = None;
         self.device = None;
         let d = self.device(if exclude.is_empty() {
-            "Cryptofile: insert only the backup USB key and enter its PIN"
+            "Cryptofile: use only the backup key and enter its PIN"
         } else {
-            "Cryptofile: replace the backup with the primary USB key and enter its PIN"
+            "Cryptofile: replace the backup with the primary key and enter its PIN"
         })?;
         let c = Owned::new(fido_cred_new, fido_cred_free)?;
         let mut random = [0; 64];
@@ -286,7 +291,7 @@ impl VerifiedPrf for Direct<'_> {
     ) -> io::Result<Secret> {
         let public = self.public.ok_or_else(reject)?;
         let a = request(rp, id, salt, challenge)?;
-        let d = self.device("Cryptofile: insert only the selected USB key and enter its PIN")?;
+        let d = self.device("Cryptofile: use only the selected key and enter its PIN")?;
         // SAFETY: the device and its NUL-terminated PIN live through the call.
         unsafe {
             ok(fido_dev_get_assert(d.dev.0, a.0, d.pin.as_ptr().cast()))?;
