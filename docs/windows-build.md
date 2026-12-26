@@ -9,11 +9,10 @@ No credentials are required to build. Successful pushes to the private
 The publisher supplies `CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID` as an Actions
 repository variable or local build environment variable. See [OAuth](oauth.md).
 The UI has no RP or Google credentials form. Existing WebAuthn credentials
-retain their original protected RP for unlock. The default package disables new enrollment. The optional `vault-bridge/ctap2`
-feature requires a native Windows libfido2 import library and its matching
-runtime DLLs. The Git for Windows MSYS library is not a native distribution.
-Do not enable it in an artifact until those dependencies are packaged and
-standard-user HID access is verified. See [direct CTAP2](ctap2.md).
+retain their original protected RP for unlock. The private CI preview enables direct CTAP2 enrollment.
+A local build without `-FidoSdk` disables enrollment. Neither build requests
+elevation. Standard-user access to the security key still requires a physical
+test on the target Windows version. See [direct CTAP2](ctap2.md).
 
 From PowerShell at the repository root, choose a new ZIP path whose parent exists:
 
