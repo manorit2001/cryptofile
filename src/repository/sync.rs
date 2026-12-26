@@ -15,7 +15,11 @@ pub(super) fn sync_error(error: Error) -> io::Error {
 }
 
 impl Repository {
-    pub(super) fn publication_objects(&self, snapshot: ObjectId) -> io::Result<Vec<ObjectId>> {
+    pub(super) fn publication_objects(
+        &self,
+        snapshot: ObjectId,
+        require_head: bool,
+    ) -> io::Result<Vec<ObjectId>> {
         self.require_writer()?;
         if self.needs_drill()? {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -30,6 +34,9 @@ impl Repository {
             .iter()
             .position(|r| r.snapshot == hex(snapshot))
             .ok_or_else(invalid)?;
+        if require_head && !history[index].head {
+            return Err(invalid());
+        }
         if needs_review(&history[index..]) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -66,16 +73,35 @@ impl Repository {
         token: &str,
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<usize> {
+        self.upload(snapshot, token, check, false)
+    }
+    pub(crate) fn sync_current(
+        &self,
+        snapshot: ObjectId,
+        token: &str,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<usize> {
+        self.upload(snapshot, token, check, true)
+    }
+    fn upload(
+        &self,
+        snapshot: ObjectId,
+        token: &str,
+        check: impl Fn() -> io::Result<()>,
+        automatic: bool,
+    ) -> io::Result<usize> {
         check()?;
         let _lock = self.store.lock("write.lock")?;
-        let ids = self.publication_objects(snapshot)?;
+        let ids = self.publication_objects(snapshot, automatic)?;
         let mut queue = Queue::open(&self.store, &self.key)?;
         if !queue.contains_only_uploads(&ids) {
             return Err(io::Error::other("unrelated queued work requires review"));
         }
         let drive = Drive::new(token);
-        let account = drive.permission_id().map_err(sync_error)?;
-        queue.bind_account(account).map_err(sync_error)?;
+        if !automatic {
+            let account = drive.permission_id().map_err(sync_error)?;
+            queue.bind_account(account).map_err(sync_error)?;
+        }
         queue.check_account(&drive).map_err(sync_error)?;
         check()?;
         queue.publish(&ids, snapshot)?;

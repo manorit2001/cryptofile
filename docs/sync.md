@@ -23,6 +23,17 @@ clients, or reconcile completed mappings. A zero pending count is not evidence o
 remote coverage, freshness, or absence of conflicts. Exchange trusted heads and
 inventory independently and reconcile remote objects before relying on them.
 
+## Optional maintenance after a Windows save
+
+Make the first upload manually to bind the Drive account. Session switches allow
+one foreground upload batch and/or a weekly integrity scan on the normal refresh
+following a local edit. Both require AC power at request start, a hardware owner,
+a matching header, a completed backup drill and one current head. Unknown power
+status skips the work. The upload cannot bind a new account. A failure does not
+undo the local edit. Finish pending transfers manually before editing again;
+queued work for another version blocks publication. Locking ends the opt-in.
+There is no timer, wakeup or unattended hardware prompt.
+
 ## Recover one version on another Windows PC
 
 1. Upload the selected version, finish the queue, then download and verify the

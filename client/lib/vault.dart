@@ -126,9 +126,23 @@ class Vault {
   }
 
   bool scrubDue = false;
-  String? handle, header;
-  Future<List<Version>> list(String secret, {bool unlock = false}) async {
-    final result = await _request(unlock ? 'unlock' : 'list', secret, {});
+  String? handle, header, maintenance;
+  int? maintenancePending;
+  Future<List<Version>> list(
+    String secret, {
+    bool unlock = false,
+    bool autoScrub = false,
+    bool autoUpload = false,
+    String? headerPin,
+  }) async {
+    final result = await _request(unlock ? 'unlock' : 'list', secret, {
+      if (!unlock && autoScrub) 'auto_scrub': true,
+      if (!unlock && autoUpload) 'auto_upload': true,
+      if (!unlock && (autoScrub || autoUpload) && headerPin != null)
+        'header': headerPin,
+    });
+    maintenance = result['maintenance'] as String?;
+    maintenancePending = result['pending'] as int?;
     if (unlock) {
       final token = result['session'];
       if (token is! String || !validKey(token)) throw const VaultError();

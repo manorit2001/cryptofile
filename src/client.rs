@@ -110,6 +110,10 @@ struct Request<'a> {
     hardware: Option<&'a str>,
     #[serde(default)]
     offline_restore: bool,
+    #[serde(default)]
+    auto_upload: bool,
+    #[serde(default)]
+    auto_scrub: bool,
     secret: Option<&'a str>,
     session: Option<&'a str>,
     path: Option<String>,
@@ -187,6 +191,18 @@ pub fn dispatch_host(
     trusted: Option<&Path>,
     custody: Option<&dyn Custody>,
     check: impl Fn() -> io::Result<()>,
+) -> io::Result<Value> {
+    dispatch_host_with_power(root, input, hardware, trusted, custody, check, false)
+}
+
+pub fn dispatch_host_with_power(
+    root: &Path,
+    input: &[u8],
+    hardware: Option<(&str, &mut dyn crate::repository::Authenticator)>,
+    trusted: Option<&Path>,
+    custody: Option<&dyn Custody>,
+    check: impl Fn() -> io::Result<()>,
+    on_ac: bool,
 ) -> io::Result<Value> {
     if input.len() > MAX_REQUEST || !root.is_absolute() {
         return Err(invalid());
@@ -371,6 +387,17 @@ pub fn dispatch_host(
             .map(|t| t.as_secs())
             .map_err(|_| invalid())
     };
+    let drive_access = || {
+        let store = custody.ok_or(io::ErrorKind::Unsupported)?;
+        let (client_id, client_secret) = drive_config.ok_or(io::ErrorKind::Unsupported)?;
+        let refresh = store.load(&repo.drive_slot())?;
+        check()?;
+        crate::oauth::refresh(
+            client_id,
+            client_secret,
+            std::str::from_utf8(&refresh).map_err(|_| invalid())?,
+        )
+    };
     if matches!(
         req.op,
         "connect-drive" | "disconnect-drive" | "sync-drive" | "check-drive"
@@ -395,12 +422,7 @@ pub fn dispatch_host(
             "disconnect-drive" => store.remove(&slot)?,
             _ => {
                 let id = snapshot()?;
-                let refresh = store.load(&slot)?;
-                let access = crate::oauth::refresh(
-                    client_id,
-                    client_secret,
-                    std::str::from_utf8(&refresh).map_err(|_| invalid())?,
-                )?;
+                let access = drive_access()?;
                 check()?;
                 if req.op == "check-drive" {
                     let (verified, total) = repo.check_drive(id, &access, check)?;
@@ -425,12 +447,58 @@ pub fn dispatch_host(
                 .collect::<io::Result<Vec<_>>>()?;
             repo.resolve(snapshot()?, &heads)?;
         }
-        "review" => return Ok(json!({"ok":true,"review":repo.maintenance_review(now()?,true)?})),
+        "review" => return Ok(json!({"ok":true,"review":repo.maintenance_review(now()?,on_ac)?})),
         "stage-repair" if !repo.recovery_only() => {
             return Ok(json!({"ok":true,"layouts":repo.stage_repair(path()?)?}))
         }
         "list" | "unlock" => {
-            let mut response = json!({"versions":repo.history(&[])?,"needsDrill":!req.offline_restore && !repo.recovery_only() && repo.needs_drill()?,"recoveryOnly":repo.recovery_only()});
+            let history = repo.history(&[])?;
+            let needs_drill =
+                !req.offline_restore && !repo.recovery_only() && repo.needs_drill()?;
+            let mut response = json!({"versions":history,"needsDrill":needs_drill,"recoveryOnly":repo.recovery_only()});
+            if req.auto_scrub || req.auto_upload {
+                let maintain = || -> io::Result<(&str, Option<usize>)> {
+                    let mut heads = history.iter().filter(|r| r.head);
+                    let Some(head) = heads.next() else {
+                        return Ok(("blocked", None));
+                    };
+                    if req.op != "list"
+                        || req.offline_restore
+                        || req.hardware.is_none()
+                        || trusted.is_none()
+                        || needs_drill
+                        || req.header != Some(repo.peer_header().as_str())
+                        || heads.next().is_some()
+                    {
+                        return Ok(("blocked", None));
+                    }
+                    if !on_ac {
+                        return Ok(("battery", None));
+                    }
+                    let time = now()?;
+                    let due = req.auto_scrub && repo.weekly_check_due(time);
+                    if due {
+                        check()?;
+                        repo.run_scrub(time)?;
+                    }
+                    if req.auto_upload {
+                        let id = parse_id(&head.snapshot)?;
+                        let pending = repo.sync_current(id, &drive_access()?, &check)?;
+                        return Ok((
+                            if pending == 0 { "uploaded" } else { "pending" },
+                            Some(pending),
+                        ));
+                    }
+                    Ok((if due { "scrubbed" } else { "current" }, None))
+                };
+                // A failed replica update must not turn a completed local save into a failed one.
+                let (status, pending) = maintain().unwrap_or(("failed", None));
+                check()?;
+                response["maintenance"] = json!(status);
+                if let Some(count) = pending {
+                    response["pending"] = json!(count);
+                }
+            }
             if req.hardware.is_some() && !req.offline_restore && custody.is_some() {
                 response["header"] = json!(repo.peer_header());
             }

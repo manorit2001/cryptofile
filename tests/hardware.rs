@@ -224,3 +224,39 @@ fn windows_dispatch_requires_checkpoint_or_explicit_read_only_restore() -> io::R
     assert!(run(&root, &legacy).is_err());
     Ok(())
 }
+
+#[test]
+fn post_write_scrub_requires_power_and_the_reviewed_owner() -> io::Result<()> {
+    use vault_core::client::dispatch_host_with_power;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("owner");
+    let pins = dir.path().join("pins");
+    let copy = dir.path().join("backup");
+    let mut f = Fixture::default();
+    Repository::create_hardware(&root, RP, &mut f, false)?;
+    Repository::initialize_checkpoint(&root, &pins)?;
+    let repo = Repository::open_hardware(&root, RP, &mut f, false)?.checked(&pins)?;
+    repo.backup(&copy)?;
+    Repository::drill(&root, &copy, RP, &mut f)?;
+    repo.import("memo", b"local")?;
+    let hash = blake3::hash(&std::fs::read(root.join("header-v2"))?).to_hex();
+    let mut run = |power, pin: &str| {
+        let input = serde_json::to_vec(
+            &serde_json::json!({"op":"list","hardware":"primary","auto_scrub":true,"header":pin}),
+        )?;
+        dispatch_host_with_power(
+            &root,
+            &input,
+            Some((RP, &mut f)),
+            Some(&pins),
+            None,
+            || Ok(()),
+            power,
+        )
+    };
+    assert_eq!(run(true, "wrong")?["maintenance"], "blocked");
+    assert_eq!(run(false, &hash)?["maintenance"], "battery");
+    assert_eq!(run(true, &hash)?["maintenance"], "scrubbed");
+    assert_eq!(run(true, &hash)?["maintenance"], "current");
+    Ok(())
+}

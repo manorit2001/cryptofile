@@ -9,6 +9,8 @@ use std::{
 #[cfg(windows)]
 mod custody;
 #[cfg(any(windows, test))]
+mod power;
+#[cfg(any(windows, test))]
 mod prf;
 use std::sync::atomic::{AtomicU64, Ordering};
 static GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -45,13 +47,14 @@ fn client(root: &Path, input: &[u8], generation: u64) -> std::io::Result<serde_j
                     &mut usb as &mut dyn vault_core::repository::Authenticator,
                 )
             });
-        vault_core::client::dispatch_host(
+        vault_core::client::dispatch_host_with_power(
             root,
             input,
             hardware,
             Some(&base),
             Some(&custody::Windows),
             check,
+            power::on_ac_power(),
         )
     }
     #[cfg(not(windows))]

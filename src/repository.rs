@@ -561,7 +561,7 @@ impl Repository {
     }
     pub fn enqueue(&self, id: ObjectId) -> io::Result<usize> {
         let _lock = self.store.lock("write.lock")?;
-        let ids = self.publication_objects(id)?;
+        let ids = self.publication_objects(id, false)?;
         let mut queue = crate::sync::Queue::open(&self.store, &self.key)?;
         queue.publish(&ids, id)?;
         Ok(queue.pending())

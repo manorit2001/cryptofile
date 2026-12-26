@@ -93,7 +93,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   Map<String, dynamic>? review;
   String? confirmBranch;
   String? pending, secret, ownerPin, pairingOutput, confirmation;
-  bool scrubDue = false;
+  bool scrubDue = false, autoScrub = false, autoUpload = false;
+  String? maintenanceMessage;
   final pairHeader = TextEditingController(),
       pairSnapshot = TextEditingController(),
       pairData = TextEditingController(),
@@ -239,7 +240,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     ownerPin = pairingOutput = confirmation = inventoryPin = null;
     pairingOpen = false;
     peerFiles = [];
-    driveConfigured = false;
+    driveConfigured = autoScrub = autoUpload = false;
+    maintenanceMessage = null;
     timer?.cancel();
     pending = secret = verified = null;
     awaitingDrill = recoveryOnly = needsDrill = false;
@@ -308,7 +310,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> refresh(int token, [String? hardware]) async {
+  Future<void> refresh(
+    int token, [
+    String? hardware,
+    bool afterWrite = false,
+  ]) async {
     unlockingHardware = hardware != null;
     final candidate = hardware ?? secret ?? key.text;
     if (pending == null &&
@@ -323,15 +329,64 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       return;
     }
     final session = vault;
-    final result = await session.list(
-      candidate,
-      unlock:
-          widget.transport == nativeRequest &&
-          !hardwarePending &&
-          secret == null &&
-          hardware == null,
-    );
+    final maintenance =
+        Platform.isWindows &&
+        afterWrite &&
+        secret != null &&
+        hardware == null &&
+        ownerPin != null &&
+        !needsDrill &&
+        !offlineRestore &&
+        !recoveryOnly &&
+        versions.where((v) => v.head).length <= 1 &&
+        (autoScrub || autoUpload);
+    late final List<Version> result;
+    try {
+      result = await session.list(
+        candidate,
+        autoScrub: maintenance && autoScrub,
+        autoUpload: maintenance && autoUpload,
+        headerPin: maintenance ? ownerPin : null,
+        unlock:
+            widget.transport == nativeRequest &&
+            !hardwarePending &&
+            secret == null &&
+            hardware == null,
+      );
+    } catch (_) {
+      if (afterWrite && mounted && token == epoch) {
+        final root = repo.text;
+        lock();
+        repo.text = root;
+        message =
+            'Local edit saved. Refresh failed. Unlock again to review the current version and check backup status.';
+        return;
+      }
+      rethrow;
+    }
     if (!mounted || token != epoch) return;
+    if (maintenance) {
+      maintenanceMessage = switch (session.maintenance) {
+        'battery' =>
+          'Automatic maintenance skipped. AC power could not be confirmed.',
+        'blocked' =>
+          'Automatic maintenance blocked. Review the vault before retrying.',
+        'failed' =>
+          'Automatic maintenance failed. Review the vault before retrying.',
+        'scrubbed' => 'Automatic integrity check completed.',
+        'current' => 'Automatic maintenance is current.',
+        'uploaded' =>
+          'Automatic upload completed; remote restore is not verified.',
+        'pending' =>
+          session.maintenancePending == null
+              ? 'Objects pending. Use Upload or resume to continue.'
+              : '${session.maintenancePending} objects pending. Use Upload or resume to continue.',
+        _ => null,
+      };
+      if (session.maintenance == 'failed' || session.maintenance == 'blocked') {
+        autoScrub = autoUpload = false;
+      }
+    }
     if (hardwarePending) {
       pending = null;
       hardwarePending = false;
@@ -723,6 +778,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     return [
       Text(repo.text, style: Theme.of(context).textTheme.titleLarge),
       const Text('Local vault • Upload status unknown'),
+      if (maintenanceMessage != null) Text(maintenanceMessage!),
       if (Platform.isWindows && !driveConfigured && writable)
         const Text(
           'Drive unavailable: this build has no Google desktop client configured.',
@@ -733,8 +789,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           title: const Text('Google Drive'),
           children: [
             const Text(
-              'Connect in your browser. Upload is manual and keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
+              'Connect in your browser. Upload keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
             ),
+            if (Platform.isWindows)
+              SwitchListTile(
+                title: const Text(
+                  'Automatically upload current head after local edits',
+                ),
+                subtitle: const Text(
+                  'Upload manually first to bind your Google account. While unlocked on AC power, upload up to 64 objects per edit. Resume pending uploads manually.',
+                ),
+                value: autoUpload,
+                onChanged: (value) => setState(() => autoUpload = value),
+              ),
             OutlinedButton(
               onPressed: () => run((t) async {
                 await vault.connectDrive(secret!);
@@ -802,6 +869,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               onPressed: () => run((t) async {
                 await vault.disconnectDrive(secret!);
                 if (mounted && t == epoch) {
+                  autoUpload = false;
                   message = 'Drive disconnected locally.';
                 }
               }),
@@ -856,6 +924,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           initiallyExpanded: review != null,
           title: const Text('Maintenance and retention'),
           children: [
+            if (Platform.isWindows)
+              SwitchListTile(
+                title: const Text('Automatic weekly integrity check'),
+                subtitle: const Text(
+                  'Only while unlocked and on AC power, after local edits.',
+                ),
+                value: autoScrub,
+                onChanged: (value) => setState(() => autoScrub = value),
+              ),
             OutlinedButton(
               onPressed: () => run((t) async {
                 final r = await vault.review(secret!);
@@ -911,7 +988,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             onPressed: confirmBranch == version.snapshot
                 ? () => run((t) async {
                     await vault.resolve(secret!, version, versions);
-                    if (mounted && t == epoch) await refresh(t);
+                    if (mounted && t == epoch) await refresh(t, null, true);
                   })
                 : () => setState(() => confirmBranch = version.snapshot),
             child: Text(
@@ -1047,7 +1124,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     target,
                     destination.text,
                   );
-                  if (mounted && t == epoch) await refresh(t);
+                  if (mounted && t == epoch) await refresh(t, null, true);
                 }),
                 child: const Text('Save new path'),
               ),
@@ -1118,7 +1195,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               );
               if (mounted && t == epoch) {
                 clearDocuments();
-                await refresh(t);
+                await refresh(t, null, true);
               }
             }),
             child: Text('Import ${document.name}'),
@@ -1128,7 +1205,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         FilledButton(
           onPressed: () => run((token) async {
             await vault.transfer(secret!, path.text);
-            if (mounted && token == epoch) await refresh(token);
+            if (mounted && token == epoch) await refresh(token, null, true);
           }),
           child: const Text('Import file'),
         ),
@@ -1143,7 +1220,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             if (mounted && token == epoch) {
               name.clear();
               note.clear();
-              await refresh(token);
+              await refresh(token, null, true);
             }
           }),
           child: const Text('Encrypt note'),
