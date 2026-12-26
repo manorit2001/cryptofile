@@ -1,0 +1,197 @@
+# Cryptofile implementation and handoff plan
+
+Baseline 2026-12-26 · private repository manorit2001/cryptofile · master
+
+## Start here
+
+Goal: a local-first encrypted file vault for Android, iOS/iPadOS and Windows,
+with Linux and macOS desktop support planned. Google Drive is a redundant
+encrypted replica. Local access must survive loss of connectivity and loss of
+the Google account. Recovery must work without an app vendor or paid service.
+
+**Prototype only. Use disposable data.** The only implemented component is
+the Rust chunk store in src/lib.rs. There is no executable, key custody,
+manifest, sync, redundancy, device enrolment or UI yet. No external audit.
+README.md describes the exact experimental chunk encoding. Cargo.lock is
+tracked. The repository's existing LICENSE applies.
+
+Run on stable Rust with a C compiler, rustfmt and Clippy.
+
+    cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked
+
+Linux passed three tests covering reopen, distinct writes, wrong keys,
+tampering including recalculated digests, truncation and size limits.
+CI is configured for Linux, Windows and macOS. Verify actual runs separately.
+Prefer WSL2 for core development and native Windows for TPM, WebAuthn and
+Flutter integration. Apple builds and hardware testing require macOS/Xcode
+and real devices. Never put credentials, real vaults or personal test data in Git.
+
+**Next PR: authenticated single-file manifest and restore to memory.**
+Define a bounded versioned codec and a test-only random file key fixture.
+Bind vault ID, file ID, generation, total byte length and ordered chunk IDs
+with lengths. Authenticate the entire manifest under a separate key before
+following references. Reject unknown versions, arithmetic overflow, oversized
+counts, missing, swapped or truncated data. Include empty and multi-chunk
+fixtures. Prove an interrupted new version leaves the prior one readable.
+Keep this change offline. No production key persistence or deletion API.
+Follow with an independent restore CLI and crash-consistency tests.
+
+## Boundaries and design decisions
+
+- Share a Rust engine across a Flutter UI and a standalone Rust recovery CLI.
+  Keep UI, platform key adapters and providers separate. Introduce modules
+  as needed. Prefer opaque session handles over raw key material across FFI.
+- Limit ingestion to user-selected files, app-owned capture and explicit
+  imports. Never walk arbitrary roots, encrypt sources in place, delete
+  originals or request broad storage/accessibility privileges. No remote wipe,
+  command execution, unattended destructive restore or automatic purge.
+- Treat storage, remote metadata, filenames and peer input as untrusted.
+  The current local store assumes an app-private directory. Harden against
+  symlinks, reparse points, traversal, duplicate names and resource exhaustion
+  before supporting external sources. Restore to a new isolated destination.
+- Aim to withstand storage disclosure, corruption, lost devices and malicious
+  sync changes. A compromised unlocked endpoint can steal plaintext and keys.
+  An authorised writer can publish bad versions. OS-level deletion, side
+  channels, provider outages, denial of service and universal ransomware
+  prevention are outside guarantees. Sizes, object counts and timing can leak.
+
+## Roadmap and verification gates
+
+Each phase is planned unless explicitly marked complete. Keep changes small
+and independently reviewable. Do not freeze the format before review.
+
+### 0. Chunk store — prototype complete
+
+Random XChaCha20-Poly1305 nonces, BLAKE3 IDs over encoded ciphertext,
+4 MiB maximum plaintext chunks and no-clobber publication. The digest
+requires a trusted expected ID. Randomised writes do not deduplicate equal
+plaintext. No production durability guarantee. Add fault injection for
+disk full, permission errors, concurrent writers and power loss.
+
+### 1. Local repository and independent recovery
+
+Implement the next PR above. Then introduce encrypted directory manifests
+for names, metadata, thumbnails and search data. Use opaque object IDs.
+Stage immutable chunks first, verify them, then publish a signed, encrypted
+snapshot referencing its parents and device identity. Commit local state
+transactionally. Rebuild indexes from snapshots. Interrupted writes may leave
+orphans but must not hide earlier data. Defer garbage collection.
+Document byte formats, limits and migration rules. Ship portable test vectors.
+The recovery CLI must verify a selected snapshot and restore to a fresh path
+without Flutter, network access or an active Google account. Fail closed on
+authentication failure and report missing objects without overwriting files.
+
+### 2. Keys, device trust and recovery
+
+- Use reviewed libraries and OS randomness. Design random master, vault and
+  file keys with authenticated wrapping and domain-separated derivation.
+  Keep the master key off ordinary peers. Grant only selected vault access.
+  Specify versioned context binding and get cryptographic review before use.
+- YubiKey 5C NFC is the preferred administrator credential. Prototype FIDO2
+  PRF with required verification and presence, fixed relying-party identity,
+  credential ID and persistent random salt per slot. Verify real output on
+  repeat unlock. An ordinary passkey signature cannot derive this key.
+  Avoid assuming raw CTAP and WebAuthn outputs are interchangeable.
+- Run an early compatibility spike on Windows, Android USB/NFC and iPad USB-C.
+  Document OS, browser, firmware and PRF results. If PRF is unavailable,
+  report it explicitly. Offer separately approved device pairing. Never
+  silently weaken a hardware-only vault. Document RP/domain loss recovery.
+- Pair by verifying a fresh challenge and device public key out of band
+  with QR and matching confirmation codes. Require administrator approval.
+  Use platform-protected device keys where supported (Keystore, Secure
+  Enclave, TPM). Verify capabilities at runtime. Biometric unlock is optional
+  and grants independent access on enrolled devices. PRF outputs and plaintext
+  can enter client memory. Minimise lifetime, clear buffers and redact logs.
+- Support independently wrapped keys for a backup YubiKey and offline
+  high-entropy recovery secret. Require a successful recovery drill before
+  real imports. Back up headers and slots separately from the device.
+  Revoke lost devices, rotate keys for future writes and assess re-encryption
+  for existing data. Revocation cannot retract previously copied secrets.
+- Default to locking after five minutes idle, screen lock and backgrounding.
+  Lock on token removal where detectable. Require fresh admin verification
+  for enrolment, recovery changes and destructive retention decisions.
+
+Gate: enrol a fresh device, unlock offline, recover after losing the primary
+key and reject substituted enrolment keys, invalid signatures and stale grants.
+
+### 3. Google Drive and multi-device replication
+
+Provide Connect Google Drive via system OAuth and supported native SDKs.
+The developer configures OAuth clients, redirect URIs and consent. Users
+supply no API keys. Automatic sync requires Drive API calls internally.
+Request drive.file and verify cross-client access under one Google project
+before committing to this design. Keep tokens in platform credential storage.
+Google auth never unlocks a vault. Disconnecting must preserve local data.
+
+Queue encrypted objects durably, use resumable uploads with bounded retry,
+verify downloads by expected digest and AEAD when unlocked. Upload snapshots
+last. Track remote object IDs independently of filenames. Handle duplicate
+retries, offline edits, quota exhaustion, expired grants and partial uploads.
+Keep conflicting heads, including delete/edit conflicts, for review.
+A deletion is a reversible tombstone. No automatic destructive propagation.
+Block unknown signers and retain independent last-seen checkpoints. A signed
+old snapshot can still be replayed, especially on a fresh device.
+
+Default full offline mode keeps verified encrypted data in persistent
+app-private storage outside disposable caches. Show verified bytes, pending
+objects, last checked snapshot and errors. Never claim full coverage with
+unverified or missing objects. Offer selective, on-demand and upload-only
+policies explicitly. No silent eviction. Warn on low space. Allow Wi-Fi-only,
+charging and manual sync. Mobile background execution is best effort.
+
+Gate: restore a complete verified replica in airplane mode after restart.
+Simulate Google account loss, conflicting devices, 429s, quota failures,
+interrupted upload, reordered delivery and malicious deletion or rollback.
+
+### 4. Redundancy, retention and ransomware recovery
+
+- Offer local parity off, 10%, 20%, 50%, custom and optional full mirror.
+  Trial 10% subject to capacity and battery measurements. Encode ciphertext
+  using a maintained Reed–Solomon implementation. Authenticate stripe layout,
+  lengths and shard digests. A 10+2 group tolerates two identified erasures.
+  Stage repairs separately, verify before publication and preserve originals.
+  Same-disk copies do not cover device failure. Protect manifests too.
+- Trial 10% free-space reserve and weekly charging-only scrubs. Report health,
+  last restore drill and estimated overhead. Never evict the last good copy.
+- Retain historical snapshots. Proposed retention targets are 30 daily,
+  12 weekly and 12 monthly. Automatic permanent deletion stays off. Require
+  reviewed reachability analysis, an independent backup and admin confirmation
+  before introducing cleanup. Never prune during sync or suspected compromise.
+- Pause publication for review on unusual bulk replacements or deletion.
+  Initial test thresholds: over 5% of existing files changed in ten minutes
+  or over 20 deletion requests in one minute. Tune against real workloads.
+  Exempt initial imports only from change-rate heuristics. Keep prior heads.
+- Drive tokens can delete app-created files. Append-only client behaviour
+  cannot enforce cloud immutability. Provide independently controlled offline
+  SSD export or retention-locked storage outside ordinary sync credentials.
+  Test restoration after losing both the primary device and Drive contents.
+
+Gate: corrupt shards up to and beyond tolerance, simulate hostile bulk edits,
+verify rollback detection and restore an earlier version without data loss.
+
+### 5. Flutter clients and direct capture
+
+Build onboarding, recovery verification, vault browser, import/export,
+device approval, integrity status, version history, restore preview and
+per-vault settings. Show precise differences between stored, uploaded and
+verified. Provide explicit camera and microphone permissions only when used.
+Prototype direct in-memory capture into encrypted chunks. For locked capture
+use an authenticated vault public key and reviewed hybrid encryption with an
+isolated incoming queue. Do not grant read access to the capture component.
+Verify camera libraries, crash files, thumbnails, OS backups, app switcher
+previews and logs for plaintext leakage. Disable unsupported secure capture.
+Test large videos, screen locks, app termination and concurrent sync.
+
+## Release and ongoing maintenance
+
+Require cross-platform restore fixtures, parser fuzzing, simulated storage
+faults, dependency and licence review, signed release provenance and external
+security review before sensitive use. Verify resource limits on real phones.
+Keep a backward reader or documented safe migration with rollback. Never
+experiment on the only copy of data.
+
+Each handoff should update this file with implemented scope, decisions,
+test commands and outcomes, remaining risks and one concrete next PR.
+Link format or trust-boundary changes to a design note and regression tests.

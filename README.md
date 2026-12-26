@@ -1,4 +1,6 @@
-# vault-core
+# Cryptofile — vault-core
+
+See [PLAN.md](PLAN.md) for the full design, release gates and next task.
 
 Experimental Rust library for a local-first encrypted vault. Use synthetic data only.
 No stable format, key recovery, cloud client, usable app or independent audit yet.
