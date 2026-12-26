@@ -38,13 +38,12 @@ case "$target" in
     export CC=clang
     openssl_flags=(-D__ANDROID_API__=24)
     ;;
-  aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-apple-ios)
-    case "$target" in aarch64-apple-ios) sdk=iphoneos; arch=arm64; ossl=ios64-xcrun ;; aarch64-apple-ios-sim) sdk=iphonesimulator; arch=arm64; ossl=iossimulator-xcrun ;; *) sdk=iphonesimulator; arch=x86_64; ossl=iossimulator-xcrun ;; esac
-    sdkpath=$(xcrun --sdk "$sdk" --show-sdk-path)
-    export CC="$(xcrun --sdk "$sdk" --find clang)" AR="$(xcrun --sdk "$sdk" --find ar)" RANLIB="$(xcrun --sdk "$sdk" --find ranlib)"
-    cmake_args+=(-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$sdkpath" -DCMAKE_OSX_ARCHITECTURES="$arch" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0)
-    openssl_flags=(-isysroot "$sdkpath" -arch "$arch" -mios-version-min=13.0)
-    if [[ $sdk == iphonesimulator ]]; then openssl_flags=(-isysroot "$sdkpath" -arch "$arch" -mios-simulator-version-min=13.0); fi
+  aarch64-apple-ios)
+    ossl=ios64-xcrun
+    sdkpath=$(xcrun --sdk iphoneos --show-sdk-path)
+    cmake_args+=(-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$sdkpath" -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0)
+    # ios64-xcrun already selects the SDK and architecture.
+    openssl_flags=(-mios-version-min=15.0)
     ;;
   *) echo "unsupported target: $target" >&2; exit 2 ;;
 esac
