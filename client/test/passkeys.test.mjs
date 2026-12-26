@@ -38,6 +38,23 @@ test('creates and gets without dropping credential lists', async () => {
   assert.equal(JSON.parse(await adapter.get(JSON.stringify(request))).id, 'credential');
 });
 
+test('serializes Chrome empty PRF JSON without losing other fields', async () => {
+  const { adapter, credentials } = setup();
+  credentials.get = async () => ({
+    getClientExtensionResults() {
+      return { prf: { results: { first: Uint8Array.from({ length: 32 }, (_, i) => 224 + i).buffer } } };
+    },
+    toJSON() { return { id: 'credential', clientExtensionResults: { prf: {}, other: true } }; },
+  });
+  assert.deepEqual(JSON.parse(await adapter.get(JSON.stringify(request))), {
+    id: 'credential',
+    clientExtensionResults: {
+      prf: { results: { first: '4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8' } },
+      other: true,
+    },
+  });
+});
+
 test('rejects mismatched origin, RP ID and invalid options', async () => {
   const { adapter, window } = setup();
   window.location.origin = 'https://other.example.com';
