@@ -38,6 +38,8 @@ jobs:
   windows-preview:
     needs: [verify, flutter]
     runs-on: windows-2022
+    env:
+      CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID }}
     steps:
       - uses: actions/checkout@v6
         with:

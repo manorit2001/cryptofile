@@ -83,9 +83,33 @@ const VAULT: &str = "cryptofile vault v1";
 const FILE: &str = "cryptofile file key v1";
 const GRANT: &str = "cryptofile grant v1";
 
+/// Permanent application scope for direct CTAP2, never a WebAuthn origin.
+pub const CTAP2_RP_ID: &str = "com.manorit.cryptofile";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrfMode {
+    #[default]
+    WebAuthn,
+    Ctap2HmacSecret,
+}
+impl PrfMode {
+    fn legacy(&self) -> bool {
+        *self == Self::WebAuthn
+    }
+    pub(crate) fn validate(self, rp: &str) -> io::Result<()> {
+        if rp.is_empty() || (self == Self::Ctap2HmacSecret && rp != CTAP2_RP_ID) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 /// A trusted adapter must verify the assertion, origin, challenge, credential, UP and UV.
 /// Return Unsupported when no WebAuthn PRF result is available.
 pub trait VerifiedPrf {
+    fn mode(&self) -> PrfMode {
+        PrfMode::WebAuthn
+    }
     fn evaluate(
         &mut self,
         rp: &str,
@@ -96,13 +120,20 @@ pub trait VerifiedPrf {
 }
 #[derive(Serialize, Deserialize)]
 struct Credential {
+    #[serde(default, skip_serializing_if = "PrfMode::legacy")]
+    mode: PrfMode,
     rp: String,
     id: Vec<u8>,
     salt: Key,
 }
 impl Credential {
     fn evaluate(&self, rp: &str, adapter: &mut (impl VerifiedPrf + ?Sized)) -> io::Result<Secret> {
-        if rp.is_empty() || rp != self.rp || self.id.is_empty() || self.id.len() > 1023 {
+        self.mode.validate(rp)?;
+        if self.mode != adapter.mode()
+            || rp != self.rp
+            || self.id.is_empty()
+            || self.id.len() > 1023
+        {
             return Err(invalid());
         }
         adapter.evaluate(rp, &self.id, &self.salt, &random()?)
@@ -218,6 +249,7 @@ impl Admin {
     ) -> io::Result<Slot> {
         self.fresh()?;
         let credential = Credential {
+            mode: adapter.mode(),
             rp: rp.into(),
             id,
             salt: random()?,
@@ -569,5 +601,33 @@ mod tests {
         assert!(
             matches!(Admin::provision_prf("example.org",vec![1],&mut Unavailable),Err(e) if e.kind()==io::ErrorKind::Unsupported)
         );
+    }
+    #[test]
+    fn direct_ctap_is_scoped_and_cannot_fall_back_to_webauthn() {
+        struct Fixture(PrfMode);
+        impl VerifiedPrf for Fixture {
+            fn mode(&self) -> PrfMode {
+                self.0
+            }
+            fn evaluate(&mut self, rp: &str, _: &[u8], _: &Key, _: &Key) -> io::Result<Secret> {
+                assert_eq!(rp, "com.manorit.cryptofile");
+                assert!(self.0 == PrfMode::Ctap2HmacSecret);
+                Ok(Zeroizing::new([11; 32]))
+            }
+        }
+        let mut direct = Fixture(PrfMode::Ctap2HmacSecret);
+        assert!(Admin::provision_prf("other.example", vec![1], &mut direct).is_err());
+        let slot = Admin::provision_prf(CTAP2_RP_ID, vec![1], &mut direct).unwrap();
+        let slot: Slot = serde_json::from_slice(&serde_json::to_vec(&slot).unwrap()).unwrap();
+        assert!(slot
+            .unlock_prf(slot.admin_id(), CTAP2_RP_ID, &mut direct)
+            .is_ok());
+        assert!(slot
+            .unlock_prf(
+                slot.admin_id(),
+                CTAP2_RP_ID,
+                &mut Fixture(PrfMode::WebAuthn)
+            )
+            .is_err());
     }
 }

@@ -1,13 +1,21 @@
-# Google Drive desktop authorization
+# Google Drive authorization
 
-Create a Google OAuth **Desktop app** client and enable the Google Drive API. `oauth::connect` opens the system browser and requests only the `drive.file` scope, using PKCE S256 and a loopback redirect. Run it on a worker thread; its callback can cancel the wait by returning an error. The listener waits at most five minutes and HTTPS requests time out after 30 seconds.
+The publisher registers a Google Desktop OAuth client per desktop platform,
+enables Drive, and supplies the public client ID to Cargo at build time via
+`CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID`, `CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID`, or
+`CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID`. The Windows preview reads the matching
+Actions repository variable. Missing configuration disables Drive. Hosts also
+need protected token storage. Mobile requires native redirects and mobile
+client registrations; desktop loopback is disabled there.
 
-The returned refresh token must be protected by the caller in an appropriate secure credential store; this module does not persist or log credentials. Call `oauth::refresh` to obtain an access token when needed. Desktop client secrets are not confidential. Google may restrict refresh-token issuance or require the application to pass verification.
+Connect Google Drive opens the system browser on request. Authorization uses
+PKCE S256, random state, an IPv4 loopback callback and only `drive.file`.
+Neither code exchange nor refresh sends a client secret. Verify both against
+the registered Google client before release: PKCE alone does not guarantee
+Google accepts an omitted secret for a particular desktop registration.
 
-Enter the Google Desktop client ID and secret in the app's settings before
-connecting. Windows protects these settings with current-user DPAPI. Use only desktop client values, never a web-server
-secret or a user token. Without them the Drive controls stay disabled. Connect
-opens the system browser only on request. Tokens are stored under per-user
-Windows DPAPI. Disconnect removes the local token; revoke the Google permission
-separately. A changed refresh token may require reconnecting. Disconnecting does
-not reset the queue’s account binding or delete local or remote files.
+Windows uses current-user DPAPI. Each vault and client registration has a
+separate token slot. Reconnect after switching clients. Previous preview
+tokens remain in their old slots; revoke obsolete grants through Google.
+Disconnect removes the current local token. It leaves the account binding,
+local files and remote files intact. Refresh token rotation may require reconnecting.

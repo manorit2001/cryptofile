@@ -38,63 +38,103 @@ void main() {
     ],
   };
 
-  testWidgets('runtime settings load and save without a vault path', (
+  testWidgets('shared capabilities control hardware without settings', (
     tester,
   ) async {
     final calls = <Map<String, Object>>[];
     await tester.pumpWidget(
       VaultApp(
         hardware: true,
-        configured: false,
         runtimeConfig: true,
-        transport: (root, request) async {
-          expect(root, p.absolute('.'));
+        transport: (_, request) async {
           calls.add(Map.of(request));
-          if (request['op'] == 'get-config') {
-            return {
-              'ok': true,
-              'rp': calls.length > 1 ? 'example.org' : '',
-              'google_id': '',
-              'google_configured': false,
-              'hardware_available': true,
-              'drive_available': true,
-            };
-          }
-          return {'ok': true};
+          return {
+            'ok': true,
+            'hardware_available': true,
+            'enrollment_available': true,
+            'drive_available': true,
+            'google_configured': true,
+          };
         },
       ),
     );
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Runtime settings'));
-    await tester.tap(find.text('Runtime settings'));
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextField, 'WebAuthn relying party'),
-      'example.org',
-    );
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Google client secret'),
-      'private',
-    );
-    await tester.ensureVisible(find.text('Save settings'));
-    await tester.tap(find.text('Save settings'));
-    await tester.pumpAndSettle();
-    expect(calls[1], {
-      'op': 'save-config',
-      'rp': 'example.org',
-      'google_id': '',
-      'google_secret': 'private',
-    });
-    expect(find.text('private'), findsNothing);
+    expect(calls, [
+      {'op': 'get-config'},
+    ]);
+    expect(find.text('Runtime settings'), findsNothing);
     expect(find.text('Unlock with primary key'), findsOneWidget);
+    expect(find.text('Restore from Google Drive recovery kit'), findsOneWidget);
   });
 
-  testWidgets('unsupported runtime settings are hidden', (tester) async {
+  testWidgets('unavailable capabilities hide hardware and Drive restore', (
+    tester,
+  ) async {
     await tester.pumpWidget(
-      VaultApp(runtimeConfig: true, transport: (_, _) async => {'ok': false}),
+      VaultApp(
+        hardware: true,
+        runtimeConfig: true,
+        transport: (_, _) async => {
+          'ok': true,
+          'hardware_available': false,
+          'enrollment_available': false,
+          'drive_available': false,
+          'google_configured': false,
+        },
+      ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Runtime settings'), findsNothing);
+    expect(find.text('Create with two security keys'), findsNothing);
+    expect(find.text('Create vault'), findsNothing);
+    expect(find.text('Restore from Google Drive recovery kit'), findsNothing);
+  });
+
+  testWidgets('Drive requires publisher setup when unavailable', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      VaultApp(
+        hardware: true,
+        runtimeConfig: true,
+        transport: (_, request) async => request['op'] == 'get-config'
+            ? {
+                'ok': true,
+                'hardware_available': true,
+                'enrollment_available': false,
+                'drive_available': false,
+                'google_configured': false,
+              }
+            : versions,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, repo);
+    await tester.tap(find.text('Unlock with primary key'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('publisher setup is required'), findsOneWidget);
+    expect(find.text('Connect Google Drive'), findsNothing);
+  });
+
+  testWidgets('legacy hardware can unlock but cannot register keys', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      VaultApp(
+        hardware: true,
+        runtimeConfig: true,
+        transport: (_, _) async => {
+          'ok': true,
+          'hardware_available': true,
+          'enrollment_available': false,
+          'drive_available': false,
+          'google_configured': false,
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Unlock with primary key'), findsOneWidget);
+    expect(find.text('Create with two security keys'), findsNothing);
+    expect(find.text('Recover with offline key'), findsOneWidget);
   });
 
   testWidgets('unconfigured Windows cannot create a recovery-only vault', (
@@ -107,7 +147,10 @@ void main() {
         transport: (_, _) async => throw StateError('unexpected request'),
       ),
     );
-    expect(find.textContaining('no configured WebAuthn'), findsOneWidget);
+    expect(
+      find.textContaining('hardware support is unavailable'),
+      findsOneWidget,
+    );
     expect(find.text('Create vault'), findsNothing);
     expect(find.text('Create with two security keys'), findsNothing);
     expect(find.text('Recover with offline key'), findsOneWidget);

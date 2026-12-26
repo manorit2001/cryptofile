@@ -219,7 +219,8 @@ impl Repository {
         adapter: &mut dyn Authenticator,
         offline: bool,
     ) -> io::Result<Option<Secret>> {
-        if root.try_exists()? || rp.is_empty() {
+        adapter.mode().validate(rp)?;
+        if root.try_exists()? {
             return Err(invalid());
         }
         let (id, public) = adapter.register(rp, &[])?;

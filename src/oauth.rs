@@ -34,7 +34,18 @@ pub enum Error {
 #[derive(Clone, Copy)]
 pub struct Config<'a> {
     pub client_id: &'a str,
-    pub client_secret: &'a str,
+}
+
+// Mobile requires the native redirect flow; never send it through desktop loopback.
+pub(crate) fn desktop_client() -> Option<&'static str> {
+    let client_id = match std::env::consts::OS {
+        "windows" => option_env!("CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID"),
+        "linux" => option_env!("CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID"),
+        "macos" => option_env!("CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID"),
+        _ => None,
+    }?;
+    Config { client_id }.validate().ok()?;
+    Some(client_id)
 }
 
 fn valid(s: &str) -> bool {
@@ -43,10 +54,7 @@ fn valid(s: &str) -> bool {
 
 impl Config<'_> {
     pub(crate) fn validate(self) -> Result<(), Error> {
-        if valid(self.client_id)
-            && self.client_id.ends_with(".apps.googleusercontent.com")
-            && valid(self.client_secret)
-        {
+        if valid(self.client_id) && self.client_id.ends_with(".apps.googleusercontent.com") {
             Ok(())
         } else {
             Err(Error::Configuration)
@@ -132,28 +140,19 @@ fn open_browser(url: &str) -> Result<(), Error> {
 /// Run on a worker thread; `check` provides cooperative cancellation.
 pub fn connect(
     client_id: &str,
-    client_secret: &str,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<Zeroizing<String>> {
-    Ok(authorize_tokens(client_id, client_secret, check)?.refresh)
+    Ok(authorize_tokens(client_id, check)?.refresh)
 }
 
 pub(crate) fn authorize_once(
     client_id: &str,
-    client_secret: &str,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<Zeroizing<String>> {
-    Ok(authorize_tokens(client_id, client_secret, check)?.access)
+    Ok(authorize_tokens(client_id, check)?.access)
 }
-fn authorize_tokens(
-    client_id: &str,
-    client_secret: &str,
-    check: impl Fn() -> io::Result<()>,
-) -> io::Result<Tokens> {
-    let config = Config {
-        client_id,
-        client_secret,
-    };
+fn authorize_tokens(client_id: &str, check: impl Fn() -> io::Result<()>) -> io::Result<Tokens> {
+    let config = Config { client_id };
     config.validate().map_err(io_error)?;
     check()?;
     let cancelled = std::cell::RefCell::new(None);
@@ -342,10 +341,7 @@ fn exchange(
     previous: Option<&str>,
 ) -> Result<Tokens, Error> {
     let start = Instant::now();
-    let mut fields = vec![
-        ("client_id", config.client_id),
-        ("client_secret", config.client_secret),
-    ];
+    let mut fields = vec![("client_id", config.client_id)];
     fields.extend_from_slice(grant);
     let bytes = Zeroizing::new(
         post(TOKEN, &fields)?
@@ -390,15 +386,8 @@ fn parse_tokens(bytes: &[u8], previous: Option<&str>, start: Instant) -> Result<
 }
 
 /// Exchange a refresh token for an access token.
-pub fn refresh(
-    client_id: &str,
-    client_secret: &str,
-    refresh_token: &str,
-) -> io::Result<Zeroizing<String>> {
-    let config = Config {
-        client_id,
-        client_secret,
-    };
+pub fn refresh(client_id: &str, refresh_token: &str) -> io::Result<Zeroizing<String>> {
+    let config = Config { client_id };
     config.validate().map_err(io_error)?;
     if !valid(refresh_token) {
         return Err(io_error(Error::Configuration));
@@ -431,6 +420,26 @@ pub fn disconnect(refresh_token: &str) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn public_client_uses_s256_and_only_drive_file() {
+        let url = authorize(
+            "app.apps.googleusercontent.com",
+            "http://127.0.0.1:1234/",
+            "nonce",
+            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        );
+        let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(
+            fields["code_challenge"],
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        assert_eq!(fields["code_challenge_method"], "S256");
+        assert_eq!(
+            fields["scope"],
+            "https://www.googleapis.com/auth/drive.file"
+        );
+        assert!(!fields.contains_key("client_secret"));
+    }
     #[test]
     fn callback_requires_matching_state_and_host() {
         let request = "GET /?code=abc&state=secret HTTP/1.1\r\nHost: 127.0.0.1:1234\r\n\r\n";

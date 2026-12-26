@@ -123,7 +123,7 @@ fn path(name: &str) -> io::Result<PathBuf> {
     Ok(base.join("Cryptofile/custody-v1").join(file))
 }
 
-fn publish(path: &Path, encrypted: &[u8], replace: bool) -> io::Result<()> {
+fn publish(path: &Path, encrypted: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(dir)?;
@@ -140,9 +140,6 @@ fn publish(path: &Path, encrypted: &[u8], replace: bool) -> io::Result<()> {
         file.write_all(encrypted)?;
         file.sync_all()?;
         drop(file);
-        if replace {
-            return fs::rename(&temp, path);
-        }
         // Creating a hard link atomically fails if another writer already published this name.
         fs::hard_link(&temp, path)
     })();
@@ -151,9 +148,6 @@ fn publish(path: &Path, encrypted: &[u8], replace: bool) -> io::Result<()> {
 }
 
 pub(crate) fn save(name: &str, bytes: &[u8]) -> io::Result<()> {
-    write_protected(name, bytes, false)
-}
-fn write_protected(name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
     let path = path(name)?;
     if bytes.len() > MAX_SECRET {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -166,7 +160,7 @@ fn write_protected(name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
     if encrypted.len() > MAX_BLOB {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    publish(&path, &encrypted, replace)
+    publish(&path, &encrypted)
 }
 
 pub(crate) fn load(name: &str) -> io::Result<Zeroizing<Vec<u8>>> {
@@ -190,9 +184,6 @@ pub(crate) fn remove(name: &str) -> io::Result<()> {
 
 pub struct Windows;
 impl vault_core::client::Custody for Windows {
-    fn replace_settings(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        write_protected(name, bytes, true)
-    }
     fn load(&self, name: &str) -> io::Result<Zeroizing<Vec<u8>>> {
         load(name)
     }
@@ -225,8 +216,6 @@ mod tests {
                 io::ErrorKind::AlreadyExists
             );
             assert_eq!(load(&name)?.as_slice(), bytes);
-            write_protected(&name, b"updated", true)?;
-            assert_eq!(load(&name)?.as_slice(), b"updated");
             remove(&name)?;
             assert_eq!(load(&name).unwrap_err().kind(), io::ErrorKind::NotFound);
         }

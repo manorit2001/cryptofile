@@ -10,9 +10,21 @@ void main() {
         'op': 'get-config',
       });
       expect(result['ok'], isTrue);
-      expect(result['hardware_available'], isTrue);
-      expect(result['drive_available'], isTrue);
-      expect(result.containsKey('google_secret'), isFalse);
+      for (final key in [
+        'hardware_available',
+        'enrollment_available',
+        'drive_available',
+        'google_configured',
+      ]) {
+        expect(result[key], isA<bool>());
+      }
+      expect(result.keys.toSet(), {
+        'ok',
+        'hardware_available',
+        'enrollment_available',
+        'drive_available',
+        'google_configured',
+      });
     });
   }
 }

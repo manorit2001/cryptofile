@@ -6,11 +6,11 @@ On Windows x64, prepare the repository, Rust toolchain and cached dependencies, 
 
 No credentials are required to build. Successful pushes to the private
 `preview/windows-desktop` branch produce a seven-day Actions artifact.
-Configure your relying-party domain and optional Google Desktop client in the
-app. Use a domain you control and retain the exact RP ID for existing keys.
-Changing settings cannot migrate an enrolled credential. Use the original ID
-again to regain access. The shared Flutter UI and Rust core rely on the host
-for protected storage and hardware access. Windows uses DPAPI and WebAuthn.
+The publisher supplies `CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID` as an Actions
+repository variable or local build environment variable. See [OAuth](oauth.md).
+The UI has no RP or Google credentials form. Existing WebAuthn credentials
+retain their original protected RP for unlock. New direct CTAP2 enrollment
+remains disabled pending native transport integration.
 
 From PowerShell at the repository root, choose a new ZIP path whose parent exists:
 

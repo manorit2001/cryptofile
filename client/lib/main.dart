@@ -94,11 +94,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       stage = TextEditingController(),
       rotationPath = TextEditingController(),
       note = TextEditingController();
-  final configRp = TextEditingController(),
-      configGoogleId = TextEditingController(),
-      configGoogleSecret = TextEditingController();
-  bool configAvailable = false, configHardware = false, configGoogle = false;
-  bool? runtimeConfigured;
+  bool? hardwareAvailable,
+      enrollmentAvailable,
+      driveAvailable,
+      googleConfigured;
+  bool get hardwareReady =>
+      hardwareAvailable ?? (!widget.runtimeConfig && widget.configured);
+  bool get driveReady => widget.runtimeConfig
+      ? driveAvailable == true && googleConfigured == true
+      : driveConfigured;
   Map<String, dynamic>? review;
   String? confirmBranch;
   String? pending, secret, ownerPin, pairingOutput, confirmation;
@@ -321,9 +325,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       pairCode,
       recoveryKit,
       recoveryPin,
-      configRp,
-      configGoogleId,
-      configGoogleSecret,
     ]) {
       field.dispose();
     }
@@ -386,7 +387,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     ]) {
       field.clear();
     }
-    configGoogleSecret.clear();
     repo.text = widget.root ?? '';
     shortLock = offlineRecovery = hardwarePending = offlineRestore = false;
     message = busy
@@ -401,51 +401,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       });
       if (!mounted ||
           result['ok'] != true ||
-          result['rp'] is! String ||
-          result['google_id'] is! String ||
           result['google_configured'] is! bool ||
           result['hardware_available'] is! bool ||
+          result['enrollment_available'] is! bool ||
           result['drive_available'] is! bool) {
         return;
       }
       setState(() {
-        configAvailable = true;
-        configHardware = result['hardware_available'] == true;
-        configGoogle = result['google_configured'] == true;
-        configRp.text = result['rp'] as String;
-        configGoogleId.text = result['google_id'] as String;
-        runtimeConfigured = configRp.text.trim().isNotEmpty;
+        hardwareAvailable = result['hardware_available'] as bool;
+        enrollmentAvailable = result['enrollment_available'] as bool;
+        driveAvailable = result['drive_available'] as bool;
+        googleConfigured = result['google_configured'] as bool;
       });
     } catch (_) {
       // Unsupported transports do not expose settings.
-    }
-  }
-
-  Future<void> saveConfig() async {
-    if (busy) return;
-    setState(() => busy = true);
-    final token = epoch;
-    final request = {
-      'op': 'save-config',
-      'rp': configRp.text.trim(),
-      'google_id': configGoogleId.text.trim(),
-      'google_secret': configGoogleSecret.text,
-    };
-    configGoogleSecret.clear();
-    try {
-      final result = await widget.transport(p.absolute('.'), request);
-      if (!mounted || token != epoch) return;
-      if (result['ok'] != true) throw const VaultError();
-      await loadConfig();
-      if (mounted && token == epoch) {
-        setState(() => message = 'Settings saved.');
-      }
-    } catch (_) {
-      if (mounted && token == epoch) {
-        setState(() => message = 'Settings could not be saved.');
-      }
-    } finally {
-      if (mounted) setState(() => busy = false);
     }
   }
 
@@ -468,7 +437,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         message = e is VaultError && e.detail.startsWith('restore-drive:')
             ? 'Drive recovery failed. Check the Google client, account, inventory fingerprint and a new destination directory.'
             : e is VaultError && e.detail.contains('Unsupported')
-            ? 'Security key unavailable. Check the configured RP, Windows WebAuthn and USB key PRF support.'
+            ? 'Security key unavailable. Check Windows WebAuthn and USB key PRF support.'
             : 'Operation failed. Check the key, vault, and file paths. Refresh before retrying.';
       }
     } finally {
@@ -679,7 +648,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           child: const Text('Show device request'),
         ),
         input(pairSnapshot, 'Trusted snapshot ID'),
-        if ((runtimeConfigured ?? widget.configured) && !offlineRestore) ...[
+        if (hardwareReady &&
+            (enrollmentAvailable ?? !widget.runtimeConfig) &&
+            !offlineRestore) ...[
           const Text(
             'Owner setup: use a separate full backup, the current head ID and the primary security key. Keep the original backup offline. Verify a new backup before editing.',
           ),
@@ -790,7 +761,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ],
         if (Platform.isWindows && widget.transport == nativeRequest)
           pairing(owner: false),
-        if (Platform.isWindows && widget.transport == nativeRequest)
+        if (driveReady)
           ExpansionTile(
             initiallyExpanded: recoveryKit.text.isNotEmpty,
             title: const Text('Restore from Google Drive recovery kit'),
@@ -845,28 +816,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               ),
             ],
           ),
-        if (configAvailable)
-          ExpansionTile(
-            title: const Text('Runtime settings'),
-            onExpansionChanged: (open) {
-              if (!open) configGoogleSecret.clear();
-            },
-            children: [
-              input(configRp, 'WebAuthn relying party'),
-              input(configGoogleId, 'Google client ID'),
-              input(configGoogleSecret, 'Google client secret', hidden: true),
-              Text(
-                configGoogle
-                    ? 'Google is configured. Leave the secret blank to keep it with the same client ID.'
-                    : 'Google is not configured. Leave both Google fields blank to disable it.',
-              ),
-              FilledButton(
-                onPressed: busy ? null : saveConfig,
-                child: const Text('Save settings'),
-              ),
-            ],
-          ),
-        if (widget.hardware || configHardware) ...[
+        if (widget.hardware || hardwareAvailable == true) ...[
           SwitchListTile(
             title: const Text('Read-only recovery from a separate backup'),
             subtitle: const Text(
@@ -875,9 +825,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             value: offlineRestore,
             onChanged: (v) => setState(() => offlineRestore = v),
           ),
-          if (!(runtimeConfigured ?? widget.configured))
+          if (!hardwareReady)
             const Text(
-              'Security key setup is unavailable: no configured WebAuthn relying party. Only explicit offline recovery is available.',
+              'Security key setup is unavailable: hardware support is unavailable in this build. Only explicit offline recovery is available.',
             )
           else ...[
             FilledButton(
@@ -888,7 +838,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               onPressed: () => run((t) => refresh(t, 'backup')),
               child: const Text('Use backup key'),
             ),
-            if (!offlineRestore) ...[
+            if (!offlineRestore &&
+                (enrollmentAvailable ?? !widget.runtimeConfig)) ...[
               const Text(
                 'New vault: have two different USB security keys ready. Register the backup first, then the primary. Each operation requires verification. Without offline recovery, losing both keys loses access.',
               ),
@@ -950,7 +901,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           hardwarePending
               ? 'Confirm recovery key'
               : pending == null
-              ? (widget.hardware || configHardware
+              ? (widget.hardware || hardwareAvailable == true
                     ? 'Recover with offline key'
                     : 'Unlock')
               : 'Confirm key and open',
@@ -989,9 +940,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       Text(repo.text, style: Theme.of(context).textTheme.titleLarge),
       const Text('Local vault • Upload status unknown'),
       if (maintenanceMessage != null) Text(maintenanceMessage!),
-      if (Platform.isWindows && !driveConfigured && writable)
-        const Text('Drive unavailable: no Google desktop client configured.'),
-      if (writable && driveConfigured)
+      if (widget.runtimeConfig && !driveReady && writable)
+        const Text(
+          'Google Drive unavailable: publisher setup is required for this build.',
+        ),
+      if (writable && driveReady)
         ExpansionTile(
           initiallyExpanded: inventoryPin != null,
           title: const Text('Google Drive'),
@@ -1111,7 +1064,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           'Offline key • restore only. Unlock with a security key to make changes.',
         ),
       if (offlineRestore) const Text('Read-only recovery • freshness unknown'),
-      if ((widget.hardware || configHardware) &&
+      if ((widget.hardware || hardwareAvailable == true) &&
           !offlineRestore &&
           !recoveryOnly) ...[
         if (needsDrill)

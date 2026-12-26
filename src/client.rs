@@ -191,10 +191,6 @@ pub fn dispatch_guarded(
 
 /// Platform key storage. Neither the credential nor the device secret enters Dart.
 pub trait Custody {
-    /// Atomically replace mutable configuration. Device keys remain create-only.
-    fn replace_settings(&self, _name: &str, _bytes: &[u8]) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
     fn load(&self, name: &str) -> io::Result<Zeroizing<Vec<u8>>>;
     fn save(&self, name: &str, bytes: &[u8]) -> io::Result<()>;
     fn remove(&self, name: &str) -> io::Result<()>;
@@ -234,20 +230,26 @@ pub fn dispatch_with_settings(
     if input.len() > MAX_REQUEST {
         return Err(invalid());
     }
-    let settings = settings::Settings::load(store)?;
     #[derive(Deserialize)]
     struct Operation<'a> {
         op: &'a str,
     }
-    match serde_json::from_slice::<Operation>(input)?.op {
-        "get-config" => return Ok(settings.public()),
-        "save-config" => {
-            check()?;
-            return settings.save(store, input);
+    let op = serde_json::from_slice::<Operation>(input)?.op;
+    let rp = settings::legacy_rp(store)?;
+    let drive = crate::oauth::desktop_client();
+    match op {
+        "get-config" => {
+            return Ok(
+                json!({"ok":true,"hardware_available":rp.is_some(),"drive_available":drive.is_some(),"google_configured":drive.is_some(),"enrollment_available":false}),
+            )
         }
+        "save-config" => return Err(io::ErrorKind::Unsupported.into()),
         _ => {}
     }
-    let hardware = (!settings.rp.is_empty()).then_some((settings.rp.as_str(), adapter));
+    let hardware = rp
+        .as_deref()
+        .filter(|_| op != "init")
+        .map(|rp| (rp, adapter));
     dispatch_configured(
         root,
         input,
@@ -256,7 +258,7 @@ pub fn dispatch_with_settings(
         Some(store),
         check,
         on_ac,
-        settings.google(),
+        drive,
     )
 }
 
@@ -269,7 +271,7 @@ fn dispatch_configured(
     custody: Option<&dyn Custody>,
     check: impl Fn() -> io::Result<()>,
     on_ac: bool,
-    drive_config: Option<(&str, &str)>,
+    drive_config: Option<&str>,
 ) -> io::Result<Value> {
     if input.len() > MAX_REQUEST || !root.is_absolute() {
         return Err(invalid());
@@ -302,14 +304,21 @@ fn dispatch_configured(
             .filter(|p| p.is_absolute())
             .ok_or_else(invalid)
     };
+    // Refresh tokens are issued to one OAuth client. Never replay a token from
+    // the user-configured preview or another platform under a new client ID.
+    let drive_slot = |repo: &Repository, client_id: &str| {
+        let mut hash = blake3::Hasher::new();
+        hash.update(repo.drive_slot().as_bytes());
+        hash.update(client_id.as_bytes());
+        format!("google-{}", hash.finalize().to_hex())
+    };
     let drive_access = |repo: &Repository| {
         let store = custody.ok_or(io::ErrorKind::Unsupported)?;
-        let (client_id, client_secret) = drive_config.ok_or(io::ErrorKind::Unsupported)?;
-        let refresh = store.load(&repo.drive_slot())?;
+        let client_id = drive_config.ok_or(io::ErrorKind::Unsupported)?;
+        let refresh = store.load(&drive_slot(repo, client_id))?;
         check()?;
         crate::oauth::refresh(
             client_id,
-            client_secret,
             std::str::from_utf8(&refresh).map_err(|_| invalid())?,
         )
     };
@@ -348,13 +357,13 @@ fn dispatch_configured(
         {
             return Err(invalid());
         }
-        let (id, secret) = drive_config.ok_or(io::ErrorKind::Unsupported)?;
+        let id = drive_config.ok_or(io::ErrorKind::Unsupported)?;
         let inventory = crate::repository::inventory::read_inventory(
             path()?,
             parse_id(req.header.ok_or_else(invalid)?)?,
         )?;
         let snapshot = inventory.snapshot;
-        let access = crate::oauth::authorize_once(id, secret, &check)?;
+        let access = crate::oauth::authorize_once(id, &check)?;
         crate::repository::restore_drive::restore_drive(
             root,
             inventory,
@@ -548,8 +557,8 @@ fn dispatch_configured(
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let store = custody.ok_or(io::ErrorKind::Unsupported)?;
-        let (client_id, client_secret) = drive_config.ok_or(io::ErrorKind::Unsupported)?;
-        let slot = repo.drive_slot();
+        let client_id = drive_config.ok_or(io::ErrorKind::Unsupported)?;
+        let slot = drive_slot(&repo, client_id);
         match req.op {
             "connect-drive" => {
                 match store.load(&slot) {
@@ -557,7 +566,7 @@ fn dispatch_configured(
                     Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                     Err(e) => return Err(e),
                 }
-                let refresh = crate::oauth::connect(client_id, client_secret, &check)?;
+                let refresh = crate::oauth::connect(client_id, &check)?;
                 check()?;
                 store.save(&slot, refresh.as_bytes())?;
             }
