@@ -11,6 +11,27 @@ impl Repository {
             Ok(())
         })
     }
+    pub(crate) fn delete_entry(&self, expected: ObjectId, name: &str) -> io::Result<ObjectId> {
+        self.revise(expected, &[expected], |d| {
+            d.files.remove(name).ok_or(io::ErrorKind::NotFound)?;
+            d.tombstones.insert(name.to_owned());
+            d.changed = name.to_owned();
+            Ok(())
+        })
+    }
+    pub(crate) fn restore_version(
+        &self,
+        expected: ObjectId,
+        previous: ObjectId,
+    ) -> io::Result<ObjectId> {
+        if previous == expected {
+            return Err(invalid());
+        }
+        self.revise(previous, &[expected], |d| {
+            d.changed.clear();
+            Ok(())
+        })
+    }
     pub fn move_entry(
         &self,
         expected: ObjectId,
@@ -50,7 +71,8 @@ impl Repository {
             .map(|r| parse_id(&r.snapshot))
             .collect::<io::Result<Vec<_>>>()?;
         if history.len() >= LIMIT
-            || !heads.contains(&chosen)
+            || (reviewed.len() > 1 && !heads.contains(&chosen))
+            || !history.iter().any(|r| r.snapshot == hex(chosen))
             || heads.len() != reviewed.len()
             || !heads.iter().all(|id| reviewed.contains(id))
         {

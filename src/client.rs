@@ -435,6 +435,15 @@ pub fn dispatch_host_with_power(
         return Ok(json!({"ok":true}));
     }
     match req.op {
+        "delete" => {
+            repo.delete_entry(snapshot()?, name()?)?;
+        }
+        "restore-version" => {
+            let [head] = req.heads.as_deref().ok_or_else(invalid)? else {
+                return Err(invalid());
+            };
+            repo.restore_version(parse_id(head)?, snapshot()?)?;
+        }
         "move" => {
             repo.move_entry(snapshot()?, name()?, req.data.ok_or_else(invalid)?)?;
         }

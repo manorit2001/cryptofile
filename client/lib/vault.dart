@@ -297,6 +297,24 @@ class Vault {
     });
   }
 
+  Future<void> deleteEntry(String secret, Version version, Entry file) async {
+    await _request('delete', secret, {
+      'snapshot': version.snapshot,
+      'name': file.name,
+    });
+  }
+
+  Future<void> restoreVersion(
+    String secret,
+    Version version,
+    Version head,
+  ) async {
+    await _request('restore-version', secret, {
+      'snapshot': version.snapshot,
+      'heads': [head.snapshot],
+    });
+  }
+
   Future<void> resolve(
     String secret,
     Version chosen,

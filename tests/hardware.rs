@@ -207,6 +207,22 @@ fn windows_dispatch_requires_checkpoint_or_explicit_read_only_restore() -> io::R
         &root,
         br#"{"op":"capture","name":"x","data":"YQ==","hardware":"primary"}"#,
     )?;
+    let original = run(&root, list)?["versions"][0]["snapshot"].clone();
+    let delete = serde_json::to_vec(
+        &serde_json::json!({"op":"delete","hardware":"primary","snapshot":original,"name":"x"}),
+    )?;
+    run(&root, &delete)?;
+    assert!(run(&root, &delete).is_err());
+    let deleted = run(&root, list)?["versions"][0].clone();
+    assert_eq!(deleted["files"], serde_json::json!([]));
+    let restore = serde_json::to_vec(
+        &serde_json::json!({"op":"restore-version","hardware":"primary","snapshot":original,"heads":[deleted["snapshot"]]}),
+    )?;
+    run(&root, &restore)?;
+    assert!(run(&root, &restore).is_err());
+    let history = run(&root, list)?;
+    assert_eq!(history["versions"].as_array().unwrap().len(), 3);
+    assert_eq!(history["versions"][0]["files"][0]["name"], "x");
     std::fs::remove_file(
         std::fs::read_dir(root.join("refs"))?
             .next()

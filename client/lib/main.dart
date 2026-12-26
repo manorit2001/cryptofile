@@ -1024,6 +1024,54 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             path.clear();
           }),
         ),
+        if (writable &&
+            ownerPin != null &&
+            !conflict &&
+            !version.head &&
+            versions.where((v) => v.head).length == 1)
+          OutlinedButton(
+            onPressed: () async {
+              final token = epoch;
+              final head = versions.singleWhere((v) => v.head);
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Restore this version as current?'),
+                  content: const Text(
+                    'This creates a new current version. Earlier versions remain available.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('Cancel'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('Restore version'),
+                    ),
+                  ],
+                ),
+              );
+              if (confirmed != true ||
+                  !mounted ||
+                  token != epoch ||
+                  selected?.snapshot != version.snapshot ||
+                  versions.where((v) => v.head).length != 1 ||
+                  versions.singleWhere((v) => v.head).snapshot !=
+                      head.snapshot ||
+                  needsDrill ||
+                  offlineRestore ||
+                  recoveryOnly ||
+                  ownerPin == null) {
+                return;
+              }
+              await run((t) async {
+                await vault.restoreVersion(secret!, version, head);
+                if (mounted && t == epoch) await refresh(t, null, true);
+              });
+            },
+            child: const Text('Restore version as current'),
+          ),
         Text(
           'Stored locally • ${verified == version.snapshot ? "Verified this session" : "Integrity unchecked"}',
         ),
@@ -1129,6 +1177,50 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 child: const Text('Save new path'),
               ),
             ],
+          ),
+        if (writable && ownerPin != null && !conflict && version.head)
+          OutlinedButton(
+            onPressed: () async {
+              final token = epoch;
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Delete this file?'),
+                  content: Text(
+                    'Delete ${target.name} from the current version? Earlier versions remain available.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('Cancel'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('Delete file'),
+                    ),
+                  ],
+                ),
+              );
+              if (confirmed != true ||
+                  !mounted ||
+                  token != epoch ||
+                  selected?.snapshot != version.snapshot ||
+                  restore != target ||
+                  versions.where((v) => v.head).length != 1 ||
+                  versions.singleWhere((v) => v.head).snapshot !=
+                      version.snapshot ||
+                  needsDrill ||
+                  offlineRestore ||
+                  recoveryOnly ||
+                  ownerPin == null) {
+                return;
+              }
+              await run((t) async {
+                await vault.deleteEntry(secret!, version, target);
+                if (mounted && t == epoch) await refresh(t, null, true);
+              });
+            },
+            child: const Text('Delete from current version'),
           ),
         if (Platform.isAndroid && destinationReady)
           FilledButton(
