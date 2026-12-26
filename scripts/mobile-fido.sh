@@ -48,7 +48,7 @@ case "$target" in
   *) echo "unsupported target: $target" >&2; exit 2 ;;
 esac
 (cd "$work/openssl-3.0.16" && ./Configure "$ossl" no-shared no-tests no-module --prefix="$prefix" --libdir=lib "${openssl_flags[@]}" && make -j"${JOBS:-4}" build_libs && make install_dev)
-cmake -S "$work/libcbor-0.12.0" -B "$work/cbor-build" "${cmake_args[@]}" -DBUILD_SHARED_LIBS=OFF -DWITH_EXAMPLES=OFF -DWITH_TESTS=OFF
+cmake -S "$work/libcbor-0.12.0" -B "$work/cbor-build" "${cmake_args[@]}" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_SHARED_LIBS=OFF -DWITH_EXAMPLES=OFF -DWITH_TESTS=OFF
 cmake --build "$work/cbor-build" --parallel "${JOBS:-4}"
 cmake --install "$work/cbor-build"
 cmake -S "$here/fido" -B "$work/fido-build" "${cmake_args[@]}" -DFIDO_SOURCE="$work/libfido2-1.17.0"
