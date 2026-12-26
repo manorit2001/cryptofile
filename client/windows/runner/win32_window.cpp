@@ -7,6 +7,8 @@
 
 namespace {
 
+constexpr UINT kRefreshSurface = WM_APP + 1;
+
 /// Window attribute that enables dark mode window decorations.
 ///
 /// Redefined in case the developer's machine has a Windows SDK older than
@@ -187,6 +189,14 @@ Win32Window::MessageHandler(HWND hwnd,
       }
       return 0;
 
+    case WM_SHOWWINDOW:
+      if (wparam) {
+        PostMessage(hwnd, kRefreshSurface, 0, 0);
+      }
+      break;
+    case WM_DISPLAYCHANGE:
+      PostMessage(hwnd, kRefreshSurface, 0, 0);
+      break;
     case WM_DPICHANGED: {
       auto newRectSize = reinterpret_cast<RECT*>(lparam);
       LONG newWidth = newRectSize->right - newRectSize->left;
@@ -194,16 +204,24 @@ Win32Window::MessageHandler(HWND hwnd,
 
       SetWindowPos(hwnd, nullptr, newRectSize->left, newRectSize->top, newWidth,
                    newHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+      PostMessage(hwnd, kRefreshSurface, 0, 0);
 
       return 0;
     }
+    case kRefreshSurface:
     case WM_SIZE: {
-      RECT rect = GetClientArea();
-      if (child_content_ != nullptr) {
-        // Size and position the child window.
-        MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
-                   rect.bottom - rect.top, TRUE);
+      if (!child_content_) {
+        return 0;
       }
+      const RECT rect = GetClientArea();
+      const int width = rect.right - rect.left;
+      const int height = rect.bottom - rect.top;
+      if (message == kRefreshSurface && width > 1 && height > 1) {
+        // A stale Flutter swap chain can be smaller than its HWND. A real
+        // size change recreates it; repainting the same bounds does not.
+        MoveWindow(child_content_, 0, 0, width - 1, height - 1, FALSE);
+      }
+      MoveWindow(child_content_, 0, 0, width, height, TRUE);
       return 0;
     }
 

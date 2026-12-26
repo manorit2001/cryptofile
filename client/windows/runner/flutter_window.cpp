@@ -1,6 +1,14 @@
 #include "flutter_window.h"
 
+#include <dbt.h>
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
 #include <optional>
+#include <wtsapi32.h>
+
+extern "C" {
+#include <hidsdi.h>
+}
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -22,6 +30,19 @@ bool FlutterWindow::OnCreate() {
       frame.right - frame.left, frame.bottom - frame.top, project_);
   // Ensure that basic setup of the controller was successful.
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
+    return false;
+  }
+  if (!WTSRegisterSessionNotification(GetHandle(), NOTIFY_FOR_THIS_SESSION)) {
+    return false;
+  }
+  DEV_BROADCAST_DEVICEINTERFACE filter{};
+  filter.dbcc_size = sizeof(filter);
+  filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+  HidD_GetHidGuid(&filter.dbcc_classguid);
+  hid_notifications_ = RegisterDeviceNotification(
+      GetHandle(), &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
+  if (!hid_notifications_) {
+    WTSUnRegisterSessionNotification(GetHandle());
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
@@ -51,6 +72,31 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Win32Window clears its HWND before calling OnDestroy.
+  if (message == WM_DESTROY && hid_notifications_) {
+    UnregisterDeviceNotification(hid_notifications_);
+    hid_notifications_ = nullptr;
+    WTSUnRegisterSessionNotification(hwnd);
+  }
+  if (message == WM_DEVICECHANGE && wparam == DBT_DEVICEREMOVECOMPLETE &&
+      lparam && flutter_controller_) {
+    const auto* device =
+        reinterpret_cast<const DEV_BROADCAST_DEVICEINTERFACE*>(lparam);
+    if (device->dbcc_devicetype == DBT_DEVTYP_DEVICEINTERFACE) {
+      // WebAuthn hides the HID path. Dart knows when setup needs a key swap.
+      flutter::MethodChannel<> channel(
+          flutter_controller_->engine()->messenger(), "cryptofile/lifecycle",
+          &flutter::StandardMethodCodec::GetInstance());
+      channel.InvokeMethod("deviceRemoved", nullptr);
+    }
+  }
+  if (message == WM_WTSSESSION_CHANGE &&
+      (wparam == WTS_SESSION_LOCK || wparam == WTS_REMOTE_DISCONNECT ||
+       wparam == WTS_CONSOLE_DISCONNECT)) {
+    // Drive the same hidden lifecycle event as a manual minimize.
+    ShowWindow(hwnd, SW_MINIMIZE);
+    return 0;
+  }
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
