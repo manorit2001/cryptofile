@@ -6,6 +6,8 @@ import 'package:cryptofile/main.dart';
 import 'package:cryptofile/native.dart';
 import 'package:cryptofile/vault.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride, TargetPlatform;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -37,6 +39,92 @@ void main() {
       },
     ],
   };
+
+  testWidgets(
+    'folder picker distinguishes existing vault and new child folder',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const folders = MethodChannel('cryptofile/folders');
+      String? choice = repo;
+      messenger.setMockMethodCallHandler(folders, (call) async {
+        expect(call.method, 'choose');
+        return choice;
+      });
+      try {
+        await tester.pumpWidget(
+          VaultApp(hardware: true, transport: (_, _) async => versions),
+        );
+        String location() => tester
+            .widget<TextField>(find.byType(TextField).first)
+            .controller!
+            .text;
+        await tester.tap(find.byTooltip('Browse folders'));
+        await tester.pumpAndSettle();
+        expect(location(), repo);
+        await tester.tap(find.text('New vault'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Choose parent folder'));
+        await tester.pumpAndSettle();
+        expect(location(), p.join(repo, 'Cryptofile Vault'));
+        choice = null;
+        await tester.tap(find.byTooltip('Choose parent folder'));
+        await tester.pumpAndSettle();
+        expect(location(), p.join(repo, 'Cryptofile Vault'));
+      } finally {
+        messenger.setMockMethodCallHandler(folders, null);
+        debugDefaultTargetPlatformOverride = null;
+      }
+    },
+  );
+
+  testWidgets('narrow screen separates setup, unlock and file actions', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final calls = <String>[];
+    await tester.pumpWidget(
+      VaultApp(
+        hardware: true,
+        transport: (_, request) async {
+          calls.add(request['op'] as String);
+          return request['op'] == 'capture' ? {'ok': true} : versions;
+        },
+      ),
+    );
+    Future<void> tap(String label) async {
+      await tester.ensureVisible(find.text(label));
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+
+    await tap('Unlock with primary key');
+    expect(find.textContaining('full path'), findsOneWidget);
+    expect(calls, isEmpty);
+    await tap('New vault');
+    expect(find.text('Unlock with primary key'), findsNothing);
+    expect(find.text('1. Register your backup key'), findsOneWidget);
+    await tap('Open vault');
+    await tester.enterText(find.byType(TextField).first, repo);
+    await tap('Unlock with primary key');
+    expect(find.text('My files'), findsOneWidget);
+    expect(find.text('Encrypt note'), findsNothing);
+    await tap('Add file');
+    expect(find.text('Import file'), findsOneWidget);
+    await tap('New note');
+    expect(find.text('Import file'), findsNothing);
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Note filename'),
+      'hello.txt',
+    );
+    await tester.enterText(find.widgetWithText(TextField, 'Note'), 'hello');
+    await tap('Encrypt note');
+    expect(calls, ['list', 'capture', 'list']);
+    expect(find.text('Encrypt note'), findsNothing);
+    await tap('Lock');
+    expect(find.text('one.txt'), findsNothing);
+  });
 
   testWidgets('shared capabilities control hardware without settings', (
     tester,
@@ -111,7 +199,8 @@ void main() {
     await tester.enterText(find.byType(TextField).first, repo);
     await tester.tap(find.text('Unlock with primary key'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('publisher setup is required'), findsOneWidget);
+    expect(find.text('My files'), findsOneWidget);
+    expect(find.text('Google Drive'), findsNothing);
     expect(find.text('Connect Google Drive'), findsNothing);
   });
 
@@ -134,6 +223,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Unlock with primary key'), findsOneWidget);
     expect(find.text('Create with two security keys'), findsNothing);
+    await tester.tap(find.text('Recovery options'));
+    await tester.pumpAndSettle();
     expect(find.text('Recover with offline key'), findsOneWidget);
   });
 
@@ -213,6 +304,7 @@ void main() {
       }
 
       await tester.enterText(find.byType(TextField).first, repo);
+      await press('New vault');
       await press('Create with two security keys');
       expect(calls.single, {'op': 'init', 'hardware': 'hardware-only'});
       await press('Unlock with primary key');
@@ -254,6 +346,8 @@ void main() {
       ),
     );
     await tester.enterText(find.byType(TextField).first, repo);
+    await tester.tap(find.text('Recovery options'));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).last, key);
     final recover = find.text('Recover with offline key');
     await tester.ensureVisible(recover);
@@ -341,6 +435,9 @@ void main() {
     );
     for (final minimize in [false, true]) {
       await tester.enterText(find.byType(TextField).first, repo);
+      await tester.tap(find.text('New vault'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Create vault'));
       await tester.tap(find.text('Create vault'));
       await tester.pumpAndSettle();
       final field = find.descendant(
@@ -394,12 +491,14 @@ void main() {
       }
 
       await tester.enterText(find.byType(TextField).first, repo);
+      await tap('New vault');
       await tap('Create vault');
       expect(find.text(key), findsOneWidget);
       await tap('Confirm key and open');
       expect(find.textContaining('does not match'), findsOneWidget);
       await tester.enterText(find.byType(TextField), key);
       await tap('Confirm key and open');
+      await tap('Version details and integrity');
       await tap('Verify snapshot');
       expect(find.textContaining('Verified this session'), findsOneWidget);
       await tap('one.txt');

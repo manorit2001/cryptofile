@@ -6,6 +6,8 @@ import 'native.dart';
 import 'documents.dart';
 import 'picker.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, TargetPlatform;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -47,7 +49,16 @@ class VaultApp extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
     title: 'Cryptofile',
     debugShowCheckedModeBanner: false,
-    theme: ThemeData(colorSchemeSeed: Colors.teal, useMaterial3: true),
+    theme: ThemeData(
+      colorSchemeSeed: const Color(0xff006b61),
+      useMaterial3: true,
+      inputDecorationTheme: const InputDecorationTheme(
+        border: OutlineInputBorder(),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+      ),
+    ),
     home: transport == null
         ? Scaffold(
             appBar: AppBar(title: const Text('Cryptofile')),
@@ -178,6 +189,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       offlineRecovery = false,
       hardwarePending = false;
   static const lifecycle = MethodChannel('cryptofile/lifecycle');
+  String? adding;
+  bool creating = false, recovering = false, justCreated = false;
   bool unlockingHardware = false, awaitingDrill = false;
   int epoch = 0;
   List<Version> versions = [];
@@ -401,6 +414,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       field.clear();
     }
     repo.text = widget.root ?? '';
+    adding = null;
+    creating = recovering = justCreated = false;
     shortLock = offlineRecovery = hardwarePending = offlineRestore = false;
     message = busy
         ? 'Locked. The outstanding operation may still finish.'
@@ -452,7 +467,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         message = e is VaultError && e.detail.startsWith('restore-drive:')
             ? 'Drive recovery failed. Check the Google client, account, inventory fingerprint and a new destination directory.'
             : e is VaultError && e.detail.contains('Unsupported')
-            ? 'Security key unavailable. Check Windows WebAuthn and USB key PRF support.'
+            ? 'Security key unavailable. Check that your key supports FIDO2 and hmac-secret, and that you have set a PIN.'
+            : creating
+            ? 'Could not create the vault. Choose a new folder name in a writable location and check your keys.'
+            : awaitingDrill
+            ? 'Could not verify the backup. Check the backup folder and use the backup security key.'
+            : secret == null && unlockingHardware
+            ? 'Could not unlock. Check the vault folder, connect the matching security key and follow the PIN prompt.'
             : 'Operation failed. Check the key, vault, and file paths. Refresh before retrying.';
       }
     } finally {
@@ -545,9 +566,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       pending = null;
       hardwarePending = false;
       key.clear();
-      message = 'Recovery confirmed. Insert the primary key to unlock.';
+      message = 'Recovery confirmed. Use your primary key to unlock.';
       return;
     }
+    justCreated = false;
     ownerPin = session.header;
     pairingOutput = null;
     peerFiles = [];
@@ -565,6 +587,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     confirmBranch = null;
     search.clear();
     destination.clear();
+    adding = null;
     versions = result;
     selected = result.firstOrNull;
     inventoryPin = null;
@@ -579,6 +602,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     String label, {
     bool hidden = false,
     int lines = 1,
+    Widget? suffix,
   }) => TextField(
     controller: controller,
     obscureText: hidden,
@@ -588,9 +612,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     enableIMEPersonalizedLearning: false,
     smartDashesType: SmartDashesType.disabled,
     smartQuotesType: SmartQuotesType.disabled,
-    decoration: InputDecoration(labelText: label),
+    decoration: InputDecoration(labelText: label, suffixIcon: suffix),
     onChanged: (_) {
       arm();
+      if (controller == key) setState(() {});
       if (controller == repo ||
           controller == pairHeader ||
           controller == pairSnapshot ||
@@ -739,30 +764,250 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     ],
   );
 
+  Widget heading(String title) => Semantics(
+    header: true,
+    child: Text(
+      title,
+      style: Theme.of(
+        context,
+      ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w600),
+    ),
+  );
+
+  Widget folder(
+    TextEditingController field,
+    String label, {
+    String? suggested,
+  }) => input(
+    field,
+    label,
+    suffix: defaultTargetPlatform == TargetPlatform.windows
+        ? IconButton(
+            tooltip: suggested == null
+                ? 'Browse folders'
+                : 'Choose parent folder',
+            icon: const Icon(Icons.folder_open_outlined),
+            onPressed: () => run((token) async {
+              final selected = await const MethodChannel(
+                'cryptofile/folders',
+              ).invokeMethod<String>('choose');
+              if (!mounted ||
+                  token != epoch ||
+                  selected == null ||
+                  !p.isAbsolute(selected)) {
+                return;
+              }
+              field.text = suggested == null
+                  ? selected
+                  : p.join(selected, suggested);
+              if (field == repo) {
+                peerFiles = [];
+                pairingOutput = confirmation = null;
+              }
+            }),
+          )
+        : null,
+  );
+
+  void withLocation(Future<void> Function(int) action) {
+    if (!p.isAbsolute(repo.text)) {
+      setState(
+        () => message = 'Choose a vault folder or enter its full path first.',
+      );
+      return;
+    }
+    run(action);
+  }
+
   List<Widget> onboarding() {
+    final hardware = widget.hardware || hardwareAvailable == true;
+    final canCreate =
+        (!widget.runtimeConfig || hardwareAvailable != null) &&
+        (!hardware ||
+            (hardwareReady && (enrollmentAvailable ?? !widget.runtimeConfig)));
     if (awaitingDrill) {
       return [
+        heading('Verify your backup'),
+        const LinearProgressIndicator(value: 1),
         Text(
           nfc
-              ? 'Use the backup NFC key to verify the local drill copy.'
-              : 'Remove the primary key and insert the backup key. Verify this copy before importing files.',
+              ? 'Hold the backup key near your phone when prompted. This checks that it can open the local copy.'
+              : 'Remove the primary key. Insert the backup key and verify that it opens the copy below.',
         ),
-        if (!nfc) input(backupPath, 'Absolute backup directory'),
+        if (!nfc) folder(backupPath, 'Backup folder'),
         verifyBackup(),
         TextButton(onPressed: lock, child: const Text('Cancel and lock')),
       ];
     }
     return [
       if (pending == null) ...[
-        const Text(
-          'Open a local vault or create one in a new directory. Keep a separate offline copy of the recovery key. Anyone with the key can read the vault.',
-        ),
-        if (widget.root == null)
-          input(repo, 'Absolute vault directory')
-        else
-          const Text(
-            'This device • app-private vault. Uninstalling removes local data.',
+        if (canCreate && !justCreated)
+          SegmentedButton<bool>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(value: false, label: Text('Open vault')),
+              ButtonSegment(value: true, label: Text('New vault')),
+            ],
+            selected: {creating},
+            onSelectionChanged: (choice) => setState(() {
+              creating = choice.single;
+              recovering = offlineRestore = offlineRecovery = false;
+              key.clear();
+              message = '';
+            }),
           ),
+        heading(
+          creating
+              ? 'Create a vault'
+              : justCreated
+              ? 'Unlock your new vault'
+              : 'Open your vault',
+        ),
+        if (widget.root == null) ...[
+          Text(
+            creating
+                ? 'Choose a location for your encrypted files. Give the vault a new folder name.'
+                : 'Choose the folder that contains your encrypted vault.',
+          ),
+          folder(
+            repo,
+            creating ? 'New vault folder' : 'Vault folder',
+            suggested: creating ? 'Cryptofile Vault' : null,
+          ),
+        ] else
+          const Text(
+            'Stored privately on this device. Uninstalling the app deletes local files.',
+          ),
+        if (creating && canCreate && hardware) ...[
+          const Divider(),
+          const Text(
+            '1. Register your backup key',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          Text(
+            nfc
+                ? 'Have two different NFC keys ready. Enter the backup PIN and hold the key near your phone.'
+                : 'Connect only your backup USB key. Enter its FIDO2 PIN and touch the key when prompted.',
+          ),
+          const Text(
+            '2. Switch to your primary key',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const Text(
+            'Wait for the next prompt before switching. You’ll use the primary key for everyday access.',
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Add an offline recovery key'),
+            subtitle: const Text(
+              'Optional. Without it, losing both security keys means losing access.',
+            ),
+            value: offlineRecovery,
+            onChanged: (v) => setState(() => offlineRecovery = v),
+          ),
+          FilledButton(
+            onPressed: () => withLocation((token) async {
+              final result = await vault.createHardware(
+                recovery: offlineRecovery,
+              );
+              if (!mounted || token != epoch) return;
+              key.clear();
+              pending = result;
+              hardwarePending = result != null;
+              creating = false;
+              justCreated = true;
+              if (result == null) {
+                message =
+                    'Both keys registered. Unlock to make and verify your backup.';
+              }
+              arm();
+            }),
+            child: const Text('Create with two security keys'),
+          ),
+        ] else if (creating && canCreate) ...[
+          const Text(
+            'You’ll receive a recovery key. Keep it safe: anyone with it can open your vault.',
+          ),
+          FilledButton(
+            onPressed: () => withLocation((token) async {
+              final result = await vault.init();
+              if (mounted && token == epoch) {
+                creating = false;
+                key.clear();
+                pending = result;
+                arm();
+              }
+            }),
+            child: const Text('Create vault'),
+          ),
+        ] else ...[
+          if (hardware && hardwareReady) ...[
+            if (offlineRestore)
+              const Text(
+                'Read-only recovery is on. This copy may be out of date.',
+              ),
+            FilledButton.icon(
+              icon: const Icon(Icons.key),
+              onPressed: () => withLocation((t) => refresh(t, 'primary')),
+              label: const Text('Unlock with primary key'),
+            ),
+            OutlinedButton(
+              onPressed: () => withLocation((t) => refresh(t, 'backup')),
+              child: const Text('Use backup key'),
+            ),
+            TextButton(
+              onPressed: () => setState(() {
+                recovering = !recovering;
+                if (!recovering) {
+                  offlineRestore = false;
+                  key.clear();
+                }
+              }),
+              child: Text(
+                recovering ? 'Hide recovery options' : 'Recovery options',
+              ),
+            ),
+          ] else if (hardware)
+            const Text(
+              'Security key hardware support is unavailable. Use your offline recovery key if you have one.',
+            ),
+          if (hardware && (recovering || !hardwareReady))
+            SwitchListTile(
+              title: const Text('Read-only recovery from a separate backup'),
+              subtitle: const Text(
+                'Skips local history checkpoints. Verify the snapshot ID independently; the backup may be old.',
+              ),
+              value: offlineRestore,
+              onChanged: (v) => setState(() => offlineRestore = v),
+            ),
+        ],
+      ] else ...[
+        heading('Save your recovery key'),
+        const Text(
+          'Save this recovery key offline, then enter it below to confirm. Locking or minimizing hides the key here. Copies may remain in clipboard history.',
+        ),
+        SelectableText(
+          pending!,
+          style: const TextStyle(fontFamily: 'monospace', fontSize: 18),
+        ),
+      ],
+      if (pending != null ||
+          (!creating && (!hardware || recovering || !hardwareReady))) ...[
+        input(key, 'Recovery key', hidden: true),
+        FilledButton(
+          onPressed: () => withLocation(refresh),
+          child: Text(
+            hardwarePending
+                ? 'Confirm recovery key'
+                : pending != null
+                ? 'Confirm key and open'
+                : hardware
+                ? 'Recover with offline key'
+                : 'Unlock',
+          ),
+        ),
+      ],
+      if (!creating && pending == null && !justCreated) ...[
         if (Platform.isAndroid) ...[
           const Text(
             'Choose a file or a new plaintext destination before unlocking. Limit: 4 MiB. Cancelling may leave an empty destination.',
@@ -833,99 +1078,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               ),
             ],
           ),
-        if (widget.hardware || hardwareAvailable == true) ...[
-          SwitchListTile(
-            title: const Text('Read-only recovery from a separate backup'),
-            subtitle: const Text(
-              'Skips local history checkpoints. Verify the snapshot ID independently; the backup may be old.',
-            ),
-            value: offlineRestore,
-            onChanged: (v) => setState(() => offlineRestore = v),
-          ),
-          if (!hardwareReady)
-            const Text(
-              'Security key setup is unavailable: hardware support is unavailable in this build. Only explicit offline recovery is available.',
-            )
-          else ...[
-            FilledButton(
-              onPressed: () => run((t) => refresh(t, 'primary')),
-              child: const Text('Unlock with primary key'),
-            ),
-            OutlinedButton(
-              onPressed: () => run((t) => refresh(t, 'backup')),
-              child: const Text('Use backup key'),
-            ),
-            if (!offlineRestore &&
-                (enrollmentAvailable ?? !widget.runtimeConfig)) ...[
-              Text(
-                nfc
-                    ? 'Use two different NFC security keys. Enter the backup key PIN first and hold the key near the phone until prompted for the primary key. Losing both keys without offline recovery loses access.'
-                    : 'New vault: have two different USB security keys ready. Register the backup first, then the primary. Each operation requires verification. Without offline recovery, losing both keys loses access.',
-              ),
-              SwitchListTile(
-                title: const Text(
-                  'Also create an independent offline recovery key',
-                ),
-                value: offlineRecovery,
-                onChanged: (v) => setState(() => offlineRecovery = v),
-              ),
-              OutlinedButton(
-                onPressed: () => run((token) async {
-                  final result = await vault.createHardware(
-                    recovery: offlineRecovery,
-                  );
-                  if (!mounted || token != epoch) return;
-                  key.clear();
-                  pending = result;
-                  hardwarePending = result != null;
-                  if (result == null) {
-                    message =
-                        'Hardware-only vault created. Unlock with the primary key.';
-                  }
-                  arm();
-                }),
-                child: const Text('Create with two security keys'),
-              ),
-            ],
-          ],
-          const Divider(),
-          const Text(
-            'Explicit offline recovery or existing recovery-only vault',
-          ),
-        ] else
-          OutlinedButton(
-            onPressed: () => run((token) async {
-              final result = await vault.init();
-              if (mounted && token == epoch) {
-                key.clear();
-                pending = result;
-                arm();
-              }
-            }),
-            child: const Text('Create vault'),
-          ),
-      ] else ...[
-        const Text(
-          'Save this recovery key offline, then enter it below to confirm. Locking or minimizing hides the key here. Copies may remain in clipboard history.',
-        ),
-        SelectableText(
-          pending!,
-          style: const TextStyle(fontFamily: 'monospace', fontSize: 18),
-        ),
       ],
-      input(key, 'Recovery key', hidden: true),
-      FilledButton(
-        onPressed: () => run(refresh),
-        child: Text(
-          hardwarePending
-              ? 'Confirm recovery key'
-              : pending == null
-              ? (widget.hardware || hardwareAvailable == true
-                    ? 'Recover with offline key'
-                    : 'Unlock')
-              : 'Confirm key and open',
-        ),
-      ),
     ];
   }
 
@@ -939,11 +1092,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     arm();
   }
 
-  Widget verifyBackup() => OutlinedButton(
+  Widget verifyBackup() => FilledButton(
     onPressed: () => run((t) async {
       await vault.drill(backupPath.text);
       if (mounted && t == epoch) {
+        final root = repo.text;
         lock();
+        repo.text = root;
         message = 'Backup verified. Unlock with the primary key.';
       }
     }),
@@ -955,14 +1110,445 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     final target = restore;
     final writable = !needsDrill && !offlineRestore && !recoveryOnly;
     final conflict = versions.where((v) => v.head).length > 1;
-    return [
-      Text(repo.text, style: Theme.of(context).textTheme.titleLarge),
-      const Text('Local vault • Upload status unknown'),
-      if (maintenanceMessage != null) Text(maintenanceMessage!),
-      if (widget.runtimeConfig && !driveReady && writable)
-        const Text(
-          'Google Drive unavailable: publisher setup is required for this build.',
+    final backup = <Widget>[
+      if ((widget.hardware || hardwareAvailable == true) &&
+          !offlineRestore &&
+          !recoveryOnly) ...[
+        if (needsDrill)
+          Text(
+            nfc
+                ? 'Before importing, verify the backup key on a local copy. Uninstalling deletes both copies. Keep a separate off-device backup.'
+                : 'Choose a new folder on a separate drive. Keep your primary key connected until the copy is complete.',
+          ),
+        if (!nfc || !needsDrill)
+          folder(
+            backupPath,
+            'New backup folder',
+            suggested: 'Cryptofile Backup',
+          ),
+        OutlinedButton(
+          onPressed: () => run((t) async {
+            await vault.backup(
+              secret!,
+              nfc && needsDrill ? drillPath : backupPath.text,
+            );
+            if (mounted && t == epoch) {
+              if (needsDrill) prepareDrill();
+              message = nfc && awaitingDrill
+                  ? 'Local drill copy ready.'
+                  : 'Backup written. Keep this copy separate.';
+            }
+          }),
+          child: Text(
+            nfc && needsDrill
+                ? 'Create local drill copy'
+                : 'Create offline backup',
+          ),
         ),
+        if (needsDrill)
+          TextButton(
+            onPressed: prepareDrill,
+            child: const Text('Verify an existing backup'),
+          ),
+      ],
+    ];
+    if (needsDrill && backup.isNotEmpty) {
+      return [
+        heading('Make a backup'),
+        const LinearProgressIndicator(value: 0.75),
+        const Text(
+          'Your vault is ready. Before adding files, check that your second key works.',
+        ),
+        ...backup,
+      ];
+    }
+    return [
+      heading(target == null ? 'My files' : 'File options'),
+      Text(
+        widget.root == null ? repo.text : 'On this device',
+        style: Theme.of(context).textTheme.bodySmall,
+      ),
+      if (maintenanceMessage != null) Text(maintenanceMessage!),
+      if (recoveryOnly)
+        const Text(
+          'Offline key • restore only. Unlock with a security key to make changes.',
+        ),
+      if (offlineRestore) const Text('Read-only recovery • freshness unknown'),
+      if (conflict) ...[
+        const Text(
+          'Conflicting versions. Review each branch before choosing which complete file list to keep as current. All prior versions remain available.',
+        ),
+        if (writable && version != null && version.head)
+          OutlinedButton(
+            onPressed: confirmBranch == version.snapshot
+                ? () => run((t) async {
+                    await vault.resolve(secret!, version, versions);
+                    if (mounted && t == epoch) await refresh(t, null, true);
+                  })
+                : () => setState(() => confirmBranch = version.snapshot),
+            child: Text(
+              confirmBranch == version.snapshot
+                  ? 'Confirm this branch as current'
+                  : 'Use selected branch',
+            ),
+          ),
+      ],
+      if (target == null && writable && !conflict) ...[
+        if (incoming case final document?)
+          FilledButton(
+            onPressed: () => run((t) async {
+              await vault.importDocument(
+                secret!,
+                document.name,
+                document.bytes,
+              );
+              if (mounted && t == epoch) {
+                clearDocuments();
+                await refresh(t, null, true);
+              }
+            }),
+            child: Text('Import ${document.name}'),
+          ),
+        Wrap(
+          spacing: 10,
+          runSpacing: 6,
+          children: [
+            FilledButton.icon(
+              icon: const Icon(Icons.file_upload_outlined),
+              label: const Text('Add file'),
+              onPressed: () =>
+                  setState(() => adding = adding == 'file' ? null : 'file'),
+            ),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.edit_note),
+              label: const Text('New note'),
+              onPressed: () =>
+                  setState(() => adding = adding == 'note' ? null : 'note'),
+            ),
+          ],
+        ),
+        if (adding == 'file') ...[
+          const Text(
+            'Choose a file to encrypt. The original stays where it is.',
+          ),
+          input(path, 'File to import'),
+          if (Platform.isWindows) browse(save: false),
+          FilledButton(
+            onPressed: () => run((token) async {
+              await vault.transfer(secret!, path.text);
+              if (mounted && token == epoch) await refresh(token, null, true);
+            }),
+            child: const Text('Import file'),
+          ),
+        ],
+        if (adding == 'note') ...[
+          input(name, 'Note filename'),
+          input(note, 'Note', lines: 3),
+          OutlinedButton(
+            onPressed: () => run((token) async {
+              await vault.capture(secret!, name.text, note.text);
+              if (mounted && token == epoch) {
+                name.clear();
+                note.clear();
+                await refresh(token, null, true);
+              }
+            }),
+            child: const Text('Encrypt note'),
+          ),
+        ],
+      ],
+      if (version == null)
+        Text(
+          writable
+              ? 'Your vault is empty. Add a file or write a note to get started.'
+              : 'There are no files in this vault.',
+        )
+      else ...[
+        DropdownButton<Version>(
+          value: version,
+          isExpanded: true,
+          items: [
+            for (final v in versions)
+              DropdownMenuItem(
+                value: v,
+                child: Text(
+                  'Version ${v.generation}${v.head ? (conflict ? " (branch ${v.snapshot.substring(0, 8)})" : " (latest)") : ""}',
+                ),
+              ),
+          ],
+          onChanged: (v) => setState(() {
+            selected = v;
+            inventoryPin = null;
+            restore = null;
+            path.clear();
+          }),
+        ),
+        if (writable &&
+            ownerPin != null &&
+            !conflict &&
+            !version.head &&
+            versions.where((v) => v.head).length == 1)
+          OutlinedButton(
+            onPressed: () async {
+              final token = epoch;
+              final head = versions.singleWhere((v) => v.head);
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Restore this version as current?'),
+                  content: const Text(
+                    'This creates a new current version. Earlier versions remain available.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('Cancel'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('Restore version'),
+                    ),
+                  ],
+                ),
+              );
+              if (confirmed != true ||
+                  !mounted ||
+                  token != epoch ||
+                  selected?.snapshot != version.snapshot ||
+                  versions.where((v) => v.head).length != 1 ||
+                  versions.singleWhere((v) => v.head).snapshot !=
+                      head.snapshot ||
+                  needsDrill ||
+                  offlineRestore ||
+                  recoveryOnly ||
+                  ownerPin == null) {
+                return;
+              }
+              await run((t) async {
+                await vault.restoreVersion(secret!, version, head);
+                if (mounted && t == epoch) await refresh(t, null, true);
+              });
+            },
+            child: const Text('Restore version as current'),
+          ),
+        if (target == null && version.files.length > 1)
+          TextField(
+            controller: search,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              labelText: 'Search names and folders',
+            ),
+          ),
+        if (target == null)
+          for (final f in version.files.where(
+            (f) => f.name.toLowerCase().contains(search.text.toLowerCase()),
+          ))
+            ListTile(
+              title: Text(f.name),
+              subtitle: Text('${f.size} bytes'),
+              leading: const Icon(Icons.insert_drive_file_outlined),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => setState(() {
+                destination.text = f.name;
+                restore = f;
+                path.clear();
+              }),
+            ),
+      ],
+      if (target != null && version != null) ...[
+        Text(
+          'Restore preview: ${target.name} • ${target.size} bytes • version ${version.generation}',
+        ),
+        const Text(
+          'Export writes an unencrypted copy. Choose a new file outside your vault.',
+        ),
+        if (writable && !conflict && version.head)
+          ExpansionTile(
+            title: const Text('Move or rename in vault'),
+            children: [
+              input(destination, 'Vault path, e.g. Work/notes.txt'),
+              OutlinedButton(
+                onPressed: () => run((t) async {
+                  await vault.moveEntry(
+                    secret!,
+                    version,
+                    target,
+                    destination.text,
+                  );
+                  if (mounted && t == epoch) await refresh(t, null, true);
+                }),
+                child: const Text('Save new path'),
+              ),
+            ],
+          ),
+        if (writable && ownerPin != null && !conflict && version.head)
+          OutlinedButton(
+            onPressed: () async {
+              final token = epoch;
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Delete this file?'),
+                  content: Text(
+                    'Delete ${target.name} from the current version? Earlier versions remain available.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('Cancel'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('Delete file'),
+                    ),
+                  ],
+                ),
+              );
+              if (confirmed != true ||
+                  !mounted ||
+                  token != epoch ||
+                  selected?.snapshot != version.snapshot ||
+                  restore != target ||
+                  versions.where((v) => v.head).length != 1 ||
+                  versions.singleWhere((v) => v.head).snapshot !=
+                      version.snapshot ||
+                  needsDrill ||
+                  offlineRestore ||
+                  recoveryOnly ||
+                  ownerPin == null) {
+                return;
+              }
+              await run((t) async {
+                await vault.deleteEntry(secret!, version, target);
+                if (mounted && t == epoch) await refresh(t, null, true);
+              });
+            },
+            child: const Text('Delete from current version'),
+          ),
+        if (Platform.isAndroid && destinationReady)
+          FilledButton(
+            onPressed: target.size > 4 * 1024 * 1024
+                ? null
+                : () => run((t) async {
+                    final bytes = await vault.exportDocument(
+                      secret!,
+                      version,
+                      target,
+                    );
+                    try {
+                      if (!mounted || t != epoch) return;
+                      destinationReady = false;
+                      await writeDestination(bytes);
+                      if (mounted && t == epoch) message = 'Document exported.';
+                    } finally {
+                      bytes.fillRange(0, bytes.length, 0);
+                    }
+                  }),
+            child: const Text('Write plaintext to selected document'),
+          ),
+        if (Platform.isAndroid && !destinationReady)
+          const Text(
+            'Lock and choose a document destination before unlocking to export through Android.',
+          ),
+        input(path, 'Save unencrypted copy to'),
+        if (Platform.isWindows) browse(save: true),
+        FilledButton(
+          onPressed: () => run((token) async {
+            await vault.transfer(
+              secret!,
+              path.text,
+              version: version,
+              name: target.name,
+            );
+            if (mounted && token == epoch) {
+              restore = null;
+              path.clear();
+              message = 'Export complete.';
+            }
+          }),
+          child: const Text('Export plaintext'),
+        ),
+        TextButton(
+          onPressed: () => setState(() {
+            if (destinationReady) clearDocuments();
+            restore = null;
+            path.clear();
+          }),
+          child: const Text('Cancel'),
+        ),
+      ],
+      if (version != null)
+        ExpansionTile(
+          key: const ValueKey('version-tools'),
+          initiallyExpanded: verified == version.snapshot,
+          title: const Text('Version details and integrity'),
+          children: [
+            Text(
+              'Stored locally • ${verified == version.snapshot ? "Verified this session" : "Integrity unchecked"}',
+            ),
+            Text(
+              version.snapshot,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            OutlinedButton(
+              onPressed: () => run((token) async {
+                setState(() {
+                  verified = null;
+                });
+                final bytes = await vault.verify(secret!, version);
+                if (mounted && token == epoch) {
+                  verified = version.snapshot;
+                  verifiedBytes = bytes;
+                }
+              }),
+              child: const Text('Verify snapshot'),
+            ),
+            if (verified == version.snapshot && verifiedBytes != null)
+              Text(
+                '$verifiedBytes encrypted bytes verified locally • Drive coverage unknown',
+              ),
+            if (!offlineRestore && !needsDrill && !conflict && !recoveryOnly)
+              ExpansionTile(
+                title: const Text('Local parity for this snapshot'),
+                children: [
+                  const Text(
+                    'Extra storage depends on padding and stripe size. A copy on this disk cannot cover device loss. Existing parity is retained.',
+                  ),
+                  DropdownButton<int>(
+                    value: parity,
+                    items: [
+                      for (final rate in [0, 10, 20, 50])
+                        DropdownMenuItem(
+                          value: rate,
+                          child: Text(rate == 0 ? 'Off' : '$rate%'),
+                        ),
+                    ],
+                    onChanged: (v) => setState(() => parity = v!),
+                  ),
+                  OutlinedButton(
+                    onPressed: parity == 0
+                        ? null
+                        : () => run((token) async {
+                            final count = await vault.protect(
+                              secret!,
+                              version,
+                              parity,
+                            );
+                            if (mounted && token == epoch) {
+                              message =
+                                  'Created $count parity layouts. Make a new offline backup.';
+                            }
+                          }),
+                    child: const Text('Add parity'),
+                  ),
+                ],
+              ),
+          ],
+        ),
+      OutlinedButton(
+        onPressed: () => run(refresh),
+        child: const Text('Refresh history'),
+      ),
       if (writable && driveReady)
         ExpansionTile(
           initiallyExpanded: inventoryPin != null,
@@ -1104,527 +1690,162 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ),
           ],
         ),
-      if (recoveryOnly)
-        const Text(
-          'Offline key • restore only. Unlock with a security key to make changes.',
-        ),
-      if (offlineRestore) const Text('Read-only recovery • freshness unknown'),
-      if ((widget.hardware || hardwareAvailable == true) &&
-          !offlineRestore &&
-          !recoveryOnly) ...[
-        if (needsDrill)
-          Text(
-            nfc
-                ? 'Before importing, verify the backup key on a local copy. Uninstalling deletes both copies. Keep a separate off-device backup.'
-                : 'Imports locked. Create a fresh backup on separate offline storage before switching keys.',
-          ),
-        if (!nfc || !needsDrill) input(backupPath, 'Absolute backup directory'),
-        OutlinedButton(
-          onPressed: () => run((t) async {
-            await vault.backup(
-              secret!,
-              nfc && needsDrill ? drillPath : backupPath.text,
-            );
-            if (mounted && t == epoch) {
-              if (needsDrill) prepareDrill();
-              message = nfc && awaitingDrill
-                  ? 'Local drill copy ready.'
-                  : 'Backup written. Keep this copy separate.';
-            }
-          }),
-          child: Text(
-            nfc && needsDrill
-                ? 'Create local drill copy'
-                : 'Create offline backup',
-          ),
-        ),
-        if (needsDrill)
-          TextButton(
-            onPressed: prepareDrill,
-            child: const Text('Verify an existing backup'),
-          ),
-      ],
+      if (backup.isNotEmpty)
+        ExpansionTile(title: const Text('Offline backup'), children: backup),
       if (writable && versions.isNotEmpty && scrubDue)
         const Text(
-          'Weekly integrity check due. Keep this device powered during the check.',
+          'Weekly integrity check due. Open Vault settings to run it.',
         ),
-      OutlinedButton(
-        onPressed: () => run((token) async {
-          final report = await vault.scrub(secret!);
-          if (mounted && token == epoch) {
-            review = null;
-            scrubDue = false;
-            message = report;
-          }
-        }),
-        child: const Text('Check all local snapshots and parity'),
-      ),
-      if (writable)
-        ExpansionTile(
-          initiallyExpanded: review != null,
-          title: const Text('Maintenance and retention'),
-          children: [
-            if (Platform.isWindows)
-              SwitchListTile(
-                title: const Text('Automatic weekly integrity check'),
-                subtitle: const Text(
-                  'Only while unlocked and on AC power, after local edits.',
-                ),
-                value: autoScrub,
-                onChanged: (value) => setState(() => autoScrub = value),
-              ),
-            OutlinedButton(
-              onPressed: () => run((t) async {
-                final r = await vault.review(secret!);
-                if (mounted && t == epoch) review = r;
-              }),
-              child: const Text('Review local protection'),
-            ),
-            if (review case final r?) ...[
-              Text(
-                r['due'] == true
-                    ? 'Weekly integrity check due.'
-                    : 'Integrity check recorded within the past week.',
-              ),
-              Text(
-                "${(r['layouts'] as List).length} parity layouts. Suggested versions to keep (nothing is deleted):",
-              ),
-              for (final v in versions)
-                if (v.head || (r['targets'] as List).contains(v.snapshot))
-                  TextButton(
-                    onPressed: () => setState(() {
-                      selected = v;
-                      inventoryPin = null;
-                      restore = null;
-                      confirmBranch = null;
-                      path.clear();
-                    }),
-                    child: Text(
-                      'View version ${v.generation} • ${v.snapshot.substring(0, 8)}',
-                    ),
-                  ),
-              if ((r['layouts'] as List).isNotEmpty) ...[
-                input(stage, 'New repair directory outside vault'),
-                OutlinedButton(
-                  onPressed: () => run((t) async {
-                    final count = await vault.stageRepair(secret!, stage.text);
-                    if (mounted && t == epoch) {
-                      message =
-                          'Reconstructed $count encrypted layouts. Original files unchanged.';
-                    }
-                  }),
-                  child: const Text('Stage encrypted repairs'),
-                ),
-              ],
-            ],
-          ],
-        ),
-      if (conflict) ...[
-        const Text(
-          'Conflicting versions. Review each branch before choosing which complete file list to keep as current. All prior versions remain available.',
-        ),
-        if (writable && version != null && version.head)
+      ExpansionTile(
+        title: const Text('Vault settings'),
+        initiallyExpanded: review != null || pairingOpen,
+        children: [
+          SwitchListTile(
+            title: const Text('Lock after 1 minute instead of 5'),
+            value: shortLock,
+            onChanged: (value) => setState(() {
+              shortLock = value;
+              arm();
+            }),
+          ),
           OutlinedButton(
-            onPressed: confirmBranch == version.snapshot
-                ? () => run((t) async {
-                    await vault.resolve(secret!, version, versions);
-                    if (mounted && t == epoch) await refresh(t, null, true);
-                  })
-                : () => setState(() => confirmBranch = version.snapshot),
-            child: Text(
-              confirmBranch == version.snapshot
-                  ? 'Confirm this branch as current'
-                  : 'Use selected branch',
-            ),
-          ),
-      ],
-      OutlinedButton(
-        onPressed: () => run(refresh),
-        child: const Text('Refresh history'),
-      ),
-      if (version == null)
-        const Text('No snapshots stored.')
-      else ...[
-        DropdownButton<Version>(
-          value: version,
-          isExpanded: true,
-          items: [
-            for (final v in versions)
-              DropdownMenuItem(
-                value: v,
-                child: Text(
-                  'Version ${v.generation}${v.head ? (conflict ? " (branch ${v.snapshot.substring(0, 8)})" : " (latest)") : ""}',
-                ),
-              ),
-          ],
-          onChanged: (v) => setState(() {
-            selected = v;
-            inventoryPin = null;
-            restore = null;
-            path.clear();
-          }),
-        ),
-        if (writable &&
-            ownerPin != null &&
-            !conflict &&
-            !version.head &&
-            versions.where((v) => v.head).length == 1)
-          OutlinedButton(
-            onPressed: () async {
-              final token = epoch;
-              final head = versions.singleWhere((v) => v.head);
-              final confirmed = await showDialog<bool>(
-                context: context,
-                builder: (context) => AlertDialog(
-                  title: const Text('Restore this version as current?'),
-                  content: const Text(
-                    'This creates a new current version. Earlier versions remain available.',
-                  ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(context, false),
-                      child: const Text('Cancel'),
-                    ),
-                    TextButton(
-                      onPressed: () => Navigator.pop(context, true),
-                      child: const Text('Restore version'),
-                    ),
-                  ],
-                ),
-              );
-              if (confirmed != true ||
-                  !mounted ||
-                  token != epoch ||
-                  selected?.snapshot != version.snapshot ||
-                  versions.where((v) => v.head).length != 1 ||
-                  versions.singleWhere((v) => v.head).snapshot !=
-                      head.snapshot ||
-                  needsDrill ||
-                  offlineRestore ||
-                  recoveryOnly ||
-                  ownerPin == null) {
-                return;
-              }
-              await run((t) async {
-                await vault.restoreVersion(secret!, version, head);
-                if (mounted && t == epoch) await refresh(t, null, true);
-              });
-            },
-            child: const Text('Restore version as current'),
-          ),
-        Text(
-          'Stored locally • ${verified == version.snapshot ? "Verified this session" : "Integrity unchecked"}',
-        ),
-        Text(version.snapshot, style: Theme.of(context).textTheme.bodySmall),
-        OutlinedButton(
-          onPressed: () => run((token) async {
-            setState(() {
-              verified = null;
-            });
-            final bytes = await vault.verify(secret!, version);
-            if (mounted && token == epoch) {
-              verified = version.snapshot;
-              verifiedBytes = bytes;
-            }
-          }),
-          child: const Text('Verify snapshot'),
-        ),
-        if (verified == version.snapshot && verifiedBytes != null)
-          Text(
-            '$verifiedBytes encrypted bytes verified locally • Drive coverage unknown',
-          ),
-        if (!offlineRestore && !needsDrill && !conflict && !recoveryOnly)
-          ExpansionTile(
-            title: const Text('Local parity for this snapshot'),
-            children: [
-              const Text(
-                'Extra storage depends on padding and stripe size. A copy on this disk cannot cover device loss. Existing parity is retained.',
-              ),
-              DropdownButton<int>(
-                value: parity,
-                items: [
-                  for (final rate in [0, 10, 20, 50])
-                    DropdownMenuItem(
-                      value: rate,
-                      child: Text(rate == 0 ? 'Off' : '$rate%'),
-                    ),
-                ],
-                onChanged: (v) => setState(() => parity = v!),
-              ),
-              OutlinedButton(
-                onPressed: parity == 0
-                    ? null
-                    : () => run((token) async {
-                        final count = await vault.protect(
-                          secret!,
-                          version,
-                          parity,
-                        );
-                        if (mounted && token == epoch) {
-                          message =
-                              'Created $count parity layouts. Make a new offline backup.';
-                        }
-                      }),
-                child: const Text('Add parity'),
-              ),
-            ],
-          ),
-        if (target == null && version.files.length > 1)
-          TextField(
-            controller: search,
-            onChanged: (_) => setState(() {}),
-            decoration: const InputDecoration(
-              labelText: 'Search names and folders',
-            ),
-          ),
-        if (target == null)
-          for (final f in version.files.where(
-            (f) => f.name.toLowerCase().contains(search.text.toLowerCase()),
-          ))
-            ListTile(
-              title: Text(f.name),
-              subtitle: Text('${f.size} bytes'),
-              trailing: const Icon(Icons.restore),
-              onTap: () => setState(() {
-                destination.text = f.name;
-                restore = f;
-                path.clear();
-              }),
-            ),
-      ],
-      if (target != null && version != null) ...[
-        Text(
-          'Restore preview: ${target.name} • ${target.size} bytes • version ${version.generation}',
-        ),
-        const Text(
-          'Export writes an unencrypted copy. Choose a new file outside your vault.',
-        ),
-        if (writable && !conflict && version.head)
-          ExpansionTile(
-            title: const Text('Move or rename in vault'),
-            children: [
-              input(destination, 'Vault path, e.g. Work/notes.txt'),
-              OutlinedButton(
-                onPressed: () => run((t) async {
-                  await vault.moveEntry(
-                    secret!,
-                    version,
-                    target,
-                    destination.text,
-                  );
-                  if (mounted && t == epoch) await refresh(t, null, true);
-                }),
-                child: const Text('Save new path'),
-              ),
-            ],
-          ),
-        if (writable && ownerPin != null && !conflict && version.head)
-          OutlinedButton(
-            onPressed: () async {
-              final token = epoch;
-              final confirmed = await showDialog<bool>(
-                context: context,
-                builder: (context) => AlertDialog(
-                  title: const Text('Delete this file?'),
-                  content: Text(
-                    'Delete ${target.name} from the current version? Earlier versions remain available.',
-                  ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(context, false),
-                      child: const Text('Cancel'),
-                    ),
-                    TextButton(
-                      onPressed: () => Navigator.pop(context, true),
-                      child: const Text('Delete file'),
-                    ),
-                  ],
-                ),
-              );
-              if (confirmed != true ||
-                  !mounted ||
-                  token != epoch ||
-                  selected?.snapshot != version.snapshot ||
-                  restore != target ||
-                  versions.where((v) => v.head).length != 1 ||
-                  versions.singleWhere((v) => v.head).snapshot !=
-                      version.snapshot ||
-                  needsDrill ||
-                  offlineRestore ||
-                  recoveryOnly ||
-                  ownerPin == null) {
-                return;
-              }
-              await run((t) async {
-                await vault.deleteEntry(secret!, version, target);
-                if (mounted && t == epoch) await refresh(t, null, true);
-              });
-            },
-            child: const Text('Delete from current version'),
-          ),
-        if (Platform.isAndroid && destinationReady)
-          FilledButton(
-            onPressed: target.size > 4 * 1024 * 1024
-                ? null
-                : () => run((t) async {
-                    final bytes = await vault.exportDocument(
-                      secret!,
-                      version,
-                      target,
-                    );
-                    try {
-                      if (!mounted || t != epoch) return;
-                      destinationReady = false;
-                      await writeDestination(bytes);
-                      if (mounted && t == epoch) message = 'Document exported.';
-                    } finally {
-                      bytes.fillRange(0, bytes.length, 0);
-                    }
-                  }),
-            child: const Text('Write plaintext to selected document'),
-          ),
-        if (Platform.isAndroid && !destinationReady)
-          const Text(
-            'Lock and choose a document destination before unlocking to export through Android.',
-          ),
-        input(path, 'Absolute destination file'),
-        if (Platform.isWindows) browse(save: true),
-        FilledButton(
-          onPressed: () => run((token) async {
-            await vault.transfer(
-              secret!,
-              path.text,
-              version: version,
-              name: target.name,
-            );
-            if (mounted && token == epoch) {
-              restore = null;
-              path.clear();
-              message = 'Export complete.';
-            }
-          }),
-          child: const Text('Export plaintext'),
-        ),
-        TextButton(
-          onPressed: () => setState(() {
-            if (destinationReady) clearDocuments();
-            restore = null;
-            path.clear();
-          }),
-          child: const Text('Cancel'),
-        ),
-      ] else if (!conflict &&
-          !needsDrill &&
-          !offlineRestore &&
-          !recoveryOnly) ...[
-        if (incoming case final document?)
-          FilledButton(
-            onPressed: () => run((t) async {
-              await vault.importDocument(
-                secret!,
-                document.name,
-                document.bytes,
-              );
-              if (mounted && t == epoch) {
-                clearDocuments();
-                await refresh(t, null, true);
+            onPressed: () => run((token) async {
+              final report = await vault.scrub(secret!);
+              if (mounted && token == epoch) {
+                review = null;
+                scrubDue = false;
+                message = report;
               }
             }),
-            child: Text('Import ${document.name}'),
+            child: const Text('Check all local snapshots and parity'),
           ),
-        input(path, 'Absolute source file'),
-        if (Platform.isWindows) browse(save: false),
-        FilledButton(
-          onPressed: () => run((token) async {
-            await vault.transfer(secret!, path.text);
-            if (mounted && token == epoch) await refresh(token, null, true);
-          }),
-          child: const Text('Import file'),
-        ),
-        const Text(
-          'Capture a text note in memory. Camera, microphone and locked capture unavailable.',
-        ),
-        input(name, 'Note filename'),
-        input(note, 'Note', lines: 3),
-        OutlinedButton(
-          onPressed: () => run((token) async {
-            await vault.capture(secret!, name.text, note.text);
-            if (mounted && token == epoch) {
-              name.clear();
-              note.clear();
-              await refresh(token, null, true);
-            }
-          }),
-          child: const Text('Encrypt note'),
-        ),
-      ],
-      const Divider(),
-      const Text('Vault settings • this session'),
-      SwitchListTile(
-        title: const Text('Lock after 1 minute instead of 5'),
-        value: shortLock,
-        onChanged: (value) => setState(() {
-          shortLock = value;
-          arm();
-        }),
-      ),
-      if (Platform.isWindows &&
-          writable &&
-          ownerPin != null &&
-          !conflict &&
-          versions.where((v) => v.head).length == 1 &&
-          version != null &&
-          version.head)
-        ExpansionTile(
-          title: const Text('Revoke all peer grants'),
-          children: [
-            input(
-              rotationPath,
-              'New absolute vault directory (must not exist)',
-            ),
-            OutlinedButton(
-              onPressed: () => run((token) async {
-                final destination = rotationPath.text.trim();
-                if (!p.isAbsolute(destination)) {
-                  message =
-                      'Enter an absolute path for the new vault directory.';
-                  return;
-                }
-                final confirmed = await showDialog<bool>(
-                  context: context,
-                  builder: (context) => AlertDialog(
-                    scrollable: true,
-                    title: const Text('Create a new vault copy?'),
-                    content: const Text(
-                      'The old directory and its history remain readable by existing peers. Stop using the old directory for writes. The new copy contains only current files, using the same hardware keys and optional recovery. You must complete a fresh backup drill, reconnect Drive, and reapprove devices.',
+          if (writable)
+            ExpansionTile(
+              initiallyExpanded: review != null,
+              title: const Text('Maintenance and retention'),
+              children: [
+                if (Platform.isWindows)
+                  SwitchListTile(
+                    title: const Text('Automatic weekly integrity check'),
+                    subtitle: const Text(
+                      'Only while unlocked and on AC power, after local edits.',
                     ),
-                    actions: [
-                      TextButton(
-                        onPressed: () => Navigator.pop(context, false),
-                        child: const Text('Cancel'),
-                      ),
-                      FilledButton(
-                        onPressed: () => Navigator.pop(context, true),
-                        child: const Text('I understand, create copy'),
-                      ),
-                    ],
+                    value: autoScrub,
+                    onChanged: (value) => setState(() => autoScrub = value),
                   ),
-                );
-                if (confirmed != true || !mounted || token != epoch) return;
-                await vault.rotate(secret!, version, destination, ownerPin!);
-                if (!mounted || token != epoch) return;
-                lock();
-                setState(() {
-                  repo.text = destination;
-                  message =
-                      'New vault copy created. Unlock it and complete a fresh backup drill.';
-                });
-              }),
-              child: const Text('Revoke grants by creating a new copy'),
+                OutlinedButton(
+                  onPressed: () => run((t) async {
+                    final r = await vault.review(secret!);
+                    if (mounted && t == epoch) review = r;
+                  }),
+                  child: const Text('Review local protection'),
+                ),
+                if (review case final r?) ...[
+                  Text(
+                    r['due'] == true
+                        ? 'Weekly integrity check due.'
+                        : 'Integrity check recorded within the past week.',
+                  ),
+                  Text(
+                    "${(r['layouts'] as List).length} parity layouts. Suggested versions to keep (nothing is deleted):",
+                  ),
+                  for (final v in versions)
+                    if (v.head || (r['targets'] as List).contains(v.snapshot))
+                      TextButton(
+                        onPressed: () => setState(() {
+                          selected = v;
+                          inventoryPin = null;
+                          restore = null;
+                          confirmBranch = null;
+                          path.clear();
+                        }),
+                        child: Text(
+                          'View version ${v.generation} • ${v.snapshot.substring(0, 8)}',
+                        ),
+                      ),
+                  if ((r['layouts'] as List).isNotEmpty) ...[
+                    input(stage, 'New repair directory outside vault'),
+                    OutlinedButton(
+                      onPressed: () => run((t) async {
+                        final count = await vault.stageRepair(
+                          secret!,
+                          stage.text,
+                        );
+                        if (mounted && t == epoch) {
+                          message =
+                              'Reconstructed $count encrypted layouts. Original files unchanged.';
+                        }
+                      }),
+                      child: const Text('Stage encrypted repairs'),
+                    ),
+                  ],
+                ],
+              ],
             ),
-          ],
-        ),
-      if (writable && ownerPin != null) pairing(owner: true),
+          if (Platform.isWindows &&
+              writable &&
+              ownerPin != null &&
+              !conflict &&
+              versions.where((v) => v.head).length == 1 &&
+              version != null &&
+              version.head)
+            ExpansionTile(
+              title: const Text('Revoke all peer grants'),
+              children: [
+                input(
+                  rotationPath,
+                  'New absolute vault directory (must not exist)',
+                ),
+                OutlinedButton(
+                  onPressed: () => run((token) async {
+                    final destination = rotationPath.text.trim();
+                    if (!p.isAbsolute(destination)) {
+                      message =
+                          'Enter an absolute path for the new vault directory.';
+                      return;
+                    }
+                    final confirmed = await showDialog<bool>(
+                      context: context,
+                      builder: (context) => AlertDialog(
+                        scrollable: true,
+                        title: const Text('Create a new vault copy?'),
+                        content: const Text(
+                          'The old directory and its history remain readable by existing peers. Stop using the old directory for writes. The new copy contains only current files, using the same hardware keys and optional recovery. You must complete a fresh backup drill, reconnect Drive, and reapprove devices.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(context, false),
+                            child: const Text('Cancel'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(context, true),
+                            child: const Text('I understand, create copy'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirmed != true || !mounted || token != epoch) return;
+                    await vault.rotate(
+                      secret!,
+                      version,
+                      destination,
+                      ownerPin!,
+                    );
+                    if (!mounted || token != epoch) return;
+                    lock();
+                    setState(() {
+                      repo.text = destination;
+                      message =
+                          'New vault copy created. Unlock it and complete a fresh backup drill.';
+                    });
+                  }),
+                  child: const Text('Revoke grants by creating a new copy'),
+                ),
+              ],
+            ),
+          if (writable && ownerPin != null) pairing(owner: true),
+        ],
+      ),
     ];
   }
 
@@ -1632,28 +1853,53 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
       title: const Text('Cryptofile'),
-      actions: [TextButton(onPressed: lock, child: const Text('Lock'))],
+      actions: [
+        if (secret != null ||
+            pending != null ||
+            busy ||
+            awaitingDrill ||
+            justCreated ||
+            recovering ||
+            key.text.isNotEmpty ||
+            pairingOpen ||
+            incoming != null ||
+            destinationReady)
+          TextButton.icon(
+            onPressed: lock,
+            icon: const Icon(Icons.lock_outline),
+            label: const Text('Lock'),
+          ),
+      ],
     ),
     body: Listener(
       onPointerDown: (_) => arm(),
       child: Align(
         alignment: Alignment.topCenter,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 680),
+          constraints: BoxConstraints(
+            maxWidth: secret == null || needsDrill ? 560 : 840,
+          ),
           child: SingleChildScrollView(
             padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 12,
-              children: [
-                if (message.isNotEmpty) Text(message, semanticsLabel: message),
-                if (busy || choosingDocument)
-                  const LinearProgressIndicator()
-                else if (secret == null)
-                  ...onboarding()
-                else
-                  ...browser(),
-              ],
+            child: Card.filled(
+              color: Theme.of(context).colorScheme.surfaceContainerLow,
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 14,
+                  children: [
+                    if (message.isNotEmpty)
+                      Semantics(liveRegion: true, child: Text(message)),
+                    if (busy || choosingDocument)
+                      const LinearProgressIndicator()
+                    else if (secret == null)
+                      ...onboarding()
+                    else
+                      ...browser(),
+                  ],
+                ),
+              ),
             ),
           ),
         ),

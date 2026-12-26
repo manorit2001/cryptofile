@@ -4,6 +4,9 @@
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
 #include <optional>
+#include <shobjidl.h>
+#include <wrl/client.h>
+#include "utils.h"
 #include <wtsapi32.h>
 
 extern "C" {
@@ -46,6 +49,38 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  flutter::MethodChannel<flutter::EncodableValue> folders(
+      flutter_controller_->engine()->messenger(), "cryptofile/folders",
+      &flutter::StandardMethodCodec::GetInstance());
+  folders.SetMethodCallHandler([this](const auto& call, auto result) {
+    if (call.method_name() != "choose") {
+      result->NotImplemented();
+      return;
+    }
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&dialog));
+    if (SUCCEEDED(hr)) {
+      hr = dialog->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+                              FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT);
+    }
+    if (SUCCEEDED(hr)) hr = dialog->Show(GetHandle());
+    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+      result->Success();
+      return;
+    }
+    Microsoft::WRL::ComPtr<IShellItem> folder;
+    if (SUCCEEDED(hr)) hr = dialog->GetResult(&folder);
+    PWSTR path = nullptr;
+    if (SUCCEEDED(hr)) hr = folder->GetDisplayName(SIGDN_FILESYSPATH, &path);
+    if (FAILED(hr)) {
+      result->Error("folder", "Cannot select this folder");
+      return;
+    }
+    const auto selected = Utf8FromUtf16(path);
+    CoTaskMemFree(path);
+    result->Success(flutter::EncodableValue(selected));
+  });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {

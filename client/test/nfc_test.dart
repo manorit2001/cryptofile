@@ -34,6 +34,7 @@ void main() {
       await tester.pumpAndSettle();
     }
 
+    await tap('New vault');
     expect(find.textContaining('two different NFC'), findsOneWidget);
     await tap('Create with two security keys');
     expect(calls.last['hardware'], 'hardware-only');
