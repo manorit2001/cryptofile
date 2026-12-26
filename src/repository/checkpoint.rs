@@ -41,10 +41,18 @@ impl Repository {
         if fs::read_dir(root.join("refs"))?.next().is_some() {
             return Err(invalid());
         }
+        Self::initialize_pin(root, base, &bytes, None)
+    }
+    pub(super) fn initialize_pin(
+        root: &Path,
+        base: &Path,
+        bytes: &[u8],
+        first: Option<ObjectId>,
+    ) -> io::Result<()> {
         let initial = Checkpoint {
-            header: ObjectId(*blake3::hash(&bytes).as_bytes()),
-            heads: vec![],
-            generation: Some(0),
+            header: ObjectId(*blake3::hash(bytes).as_bytes()),
+            heads: first.into_iter().collect(),
+            generation: Some(u64::from(first.is_some())),
             pending: false,
         };
         publish(&path(root, base)?, &serde_json::to_vec(&initial)?)

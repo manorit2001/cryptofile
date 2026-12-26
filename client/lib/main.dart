@@ -88,6 +88,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       search = TextEditingController(),
       destination = TextEditingController(),
       stage = TextEditingController(),
+      rotationPath = TextEditingController(),
       note = TextEditingController();
   Map<String, dynamic>? review;
   String? confirmBranch;
@@ -201,6 +202,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       search,
       destination,
       stage,
+      rotationPath,
       pairHeader,
       pairSnapshot,
       pairData,
@@ -253,6 +255,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       search,
       destination,
       stage,
+      rotationPath,
       pairHeader,
       pairSnapshot,
       pairData,
@@ -1056,6 +1059,62 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           arm();
         }),
       ),
+      if (Platform.isWindows &&
+          writable &&
+          ownerPin != null &&
+          !conflict &&
+          versions.where((v) => v.head).length == 1 &&
+          version != null &&
+          version.head)
+        ExpansionTile(
+          title: const Text('Revoke all peer grants'),
+          children: [
+            input(
+              rotationPath,
+              'New absolute vault directory (must not exist)',
+            ),
+            OutlinedButton(
+              onPressed: () => run((token) async {
+                final destination = rotationPath.text.trim();
+                if (!p.isAbsolute(destination)) {
+                  message =
+                      'Enter an absolute path for the new vault directory.';
+                  return;
+                }
+                final confirmed = await showDialog<bool>(
+                  context: context,
+                  builder: (context) => AlertDialog(
+                    scrollable: true,
+                    title: const Text('Create a new vault copy?'),
+                    content: const Text(
+                      'The old directory and its history remain readable by existing peers. Stop using the old directory for writes. The new copy contains only current files, using the same hardware keys and optional recovery. You must complete a fresh backup drill, reconnect Drive, and reapprove devices.',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        child: const Text('Cancel'),
+                      ),
+                      FilledButton(
+                        onPressed: () => Navigator.pop(context, true),
+                        child: const Text('I understand, create copy'),
+                      ),
+                    ],
+                  ),
+                );
+                if (confirmed != true || !mounted || token != epoch) return;
+                await vault.rotate(secret!, version, destination, ownerPin!);
+                if (!mounted || token != epoch) return;
+                lock();
+                setState(() {
+                  repo.text = destination;
+                  message =
+                      'New vault copy created. Unlock it and complete a fresh backup drill.';
+                });
+              }),
+              child: const Text('Revoke grants by creating a new copy'),
+            ),
+          ],
+        ),
       if (writable && ownerPin != null) pairing(owner: true),
     ];
   }

@@ -3,6 +3,8 @@ mod checkpoint;
 mod conflict;
 mod maintenance;
 mod peers;
+mod rekey;
+mod rotation;
 mod stream;
 mod sync;
 use crate::keys::{random, Admin, Header, Secret, Slot, VerifiedPrf};
@@ -114,6 +116,15 @@ struct HardwareHeader {
 const PROBE: &[u8] = b"Cryptofile offline recovery check v2";
 const RECEIPT: &str = "recovery-verified-v2";
 impl HardwareHeader {
+    fn encode(&self, signer: &SigningKey) -> io::Result<Vec<u8>> {
+        let body = serde_json::to_vec(self)?;
+        let sig = signer.sign(&[&b"cryptofile hardware header v2\0"[..], &body].concat());
+        let bytes = [&sig.to_bytes()[..], &body].concat();
+        if bytes.len() > HEADER_LIMIT {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    }
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         let (sig, body) = bytes.split_at_checked(64).ok_or_else(invalid)?;
         let h: Self = serde_json::from_slice(body)?;
@@ -231,17 +242,13 @@ impl Repository {
         } else {
             (None, None)
         };
-        let body = serde_json::to_vec(&HardwareHeader {
+        let bytes = HardwareHeader {
             header,
             primary,
             backup,
             recovery,
-        })?;
-        let sig = signer.sign(&[&b"cryptofile hardware header v2\0"[..], &body].concat());
-        let bytes = [&sig.to_bytes()[..], &body].concat();
-        if bytes.len() > HEADER_LIMIT {
-            return Err(invalid());
         }
+        .encode(&signer)?;
         private_root(root)?;
         publish(&root.join(HARDWARE), &bytes)?;
         Ok(secret)
@@ -282,7 +289,15 @@ impl Repository {
         })
     }
     pub(crate) fn drive_slot(&self) -> String {
-        format!("drive-{}", blake3::hash(&self.vault).to_hex())
+        // Preserve the original credential slot for v1 and first-epoch vaults.
+        let id = if self.header_name == HARDWARE
+            && HardwareHeader::decode(&self.header).is_ok_and(|h| h.header.state.epoch > 1)
+        {
+            blake3::hash(&self.header)
+        } else {
+            blake3::hash(&self.vault)
+        };
+        format!("drive-{}", id.to_hex())
     }
     pub(crate) fn recovery_only(&self) -> bool {
         self.recovery_only

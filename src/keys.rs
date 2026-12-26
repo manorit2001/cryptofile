@@ -267,6 +267,13 @@ impl Admin {
     /// Persist the new header and trusted state together, then reapprove retained devices.
     /// Old grants still unlock old copies; close existing sessions separately.
     pub fn rotate(self, header: &Header, trusted: VaultState) -> io::Result<Header> {
+        self.rotated_header(header, trusted)
+    }
+    pub(crate) fn rotated_header(
+        &self,
+        header: &Header,
+        trusted: VaultState,
+    ) -> io::Result<Header> {
         self.vault_key(header, trusted)?;
         self.header(
             trusted.id,

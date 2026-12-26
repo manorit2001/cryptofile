@@ -100,6 +100,37 @@ impl Store {
         Ok((id, digest.finalize()))
     }
 
+    pub(crate) fn rekey_file(
+        &self,
+        source: (&[u8; 32], FileVersion, ObjectId),
+        size: u64,
+        destination: (&Store, &[u8; 32], FileVersion),
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<ObjectId> {
+        let (key, version, id) = source;
+        let (target, new_key, new_version) = destination;
+        if size > MAX_STREAM {
+            return Err(invalid());
+        }
+        let mut manifest = new_version.header(size);
+        let mut copied = 0u64;
+        let (actual, _) = self.visit_file(key, version, id, |chunk| {
+            check()?;
+            copied = copied.checked_add(chunk.len() as u64).ok_or_else(invalid)?;
+            if copied > size {
+                return Err(invalid());
+            }
+            manifest.extend_from_slice(&target.put(new_key, chunk)?.0);
+            manifest.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            Ok(())
+        })?;
+        if actual != size || copied != size {
+            return Err(invalid());
+        }
+        check()?;
+        target.put(&blake3::derive_key(KEY_CONTEXT, new_key), &manifest)
+    }
+
     /// Authenticate and validate the complete manifest before opening any chunks.
     pub fn restore_file(
         &self,
@@ -146,6 +177,54 @@ impl Store {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn rekey_stream_checks_size_and_cancellation() -> io::Result<()> {
+        let source_dir = tempfile::tempdir()?;
+        let target_dir = tempfile::tempdir()?;
+        let source = Store::open(source_dir.path())?;
+        let target = Store::open(target_dir.path())?;
+        let data = vec![42; MAX_CHUNK + 1];
+        let old = source.put_file(&[1; 32], VERSION, &data)?;
+        let next = FileVersion {
+            generation: 1,
+            file_id: [3; 16],
+            ..VERSION
+        };
+        let new = source.rekey_file(
+            (&[1; 32], VERSION, old),
+            data.len() as u64,
+            (&target, &[2; 32], next),
+            &|| Ok(()),
+        )?;
+        assert_eq!(target.restore_file(&[2; 32], next, new)?, data);
+        assert!(source
+            .rekey_file(
+                (&[1; 32], VERSION, old),
+                1,
+                (&target, &[2; 32], next),
+                &|| Ok(())
+            )
+            .is_err());
+        let calls = std::cell::Cell::new(0);
+        assert!(source
+            .rekey_file(
+                (&[1; 32], VERSION, old),
+                data.len() as u64,
+                (&target, &[2; 32], next),
+                &|| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 2 {
+                        Err(io::ErrorKind::Interrupted.into())
+                    } else {
+                        Ok(())
+                    }
+                }
+            )
+            .is_err());
+        assert_eq!(calls.get(), 2);
+        Ok(())
+    }
 
     const VERSION: FileVersion = FileVersion {
         vault_id: [1; 16],

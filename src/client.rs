@@ -273,6 +273,26 @@ pub fn dispatch_host(
         }
         return Ok(json!({"secret":hex(ObjectId(*Repository::create(root)?))}));
     }
+    if req.op == "rotate" {
+        if !matches!(req.hardware, Some("primary" | "backup")) {
+            return Err(invalid());
+        }
+        let base = trusted.ok_or_else(invalid)?;
+        let (rp, adapter) = platform()?;
+        let backup = req.hardware == Some("backup");
+        let owner = Repository::open_hardware(root, rp, adapter, backup)?.checked(base)?;
+        if owner.peer_header() != req.header.ok_or_else(invalid)? {
+            return Err(invalid());
+        }
+        let id = owner.rotate_copy(
+            path()?,
+            base,
+            parse_id(req.snapshot.ok_or_else(invalid)?)?,
+            (rp, adapter, backup),
+            check,
+        )?;
+        return Ok(json!({"ok":true,"snapshot":hex(id)}));
+    }
     if req.op == "approve" {
         if input.len() > 32768 || !matches!(req.hardware, Some("primary" | "backup")) {
             return Err(invalid());

@@ -109,3 +109,47 @@ fn hardware_approval_is_fresh_and_recovery_cannot_approve() -> io::Result<()> {
     assert_eq!(hardware.calls, before + 2);
     Ok(())
 }
+
+#[test]
+fn rotation_preserves_old_history_but_excludes_old_grants() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("vault");
+    let pins = temp.path().join("pins");
+    let copy = temp.path().join("backup");
+    let dest = temp.path().join("rotated");
+    let mut hw = Hardware::default();
+    let rp = "vault.example";
+    let secret = Repository::create_hardware(&root, rp, &mut hw, true)?.unwrap();
+    Repository::initialize_checkpoint(&root, &pins)?;
+    let owner = Repository::open_hardware(&root, rp, &mut hw, false)?.checked(&pins)?;
+    owner.backup(&copy)?;
+    Repository::drill(&root, &copy, rp, &mut hw)?;
+    let old = owner.import("note", b"before")?;
+    let current = owner.import("note", b"after")?;
+    let device = Device::generate()?;
+    let hash = |root: &std::path::Path| {
+        *blake3::hash(&fs::read(root.join("header-v2")).unwrap()).as_bytes()
+    };
+    let request = Repository::peer_request(&root, hash(&root), &device)?;
+    let grant = owner.approve_peer_hardware(rp, &mut hw, false, request, request.code()?)?;
+    assert!(owner
+        .rotate_copy(&dest, &pins, old, (rp, &mut hw, false), || Ok(()))
+        .is_err());
+    assert!(!dest.exists());
+    let id = owner.rotate_copy(&dest, &pins, current, (rp, &mut hw, false), || Ok(()))?;
+    assert!(Repository::peer_list(&dest, hash(&dest), id, &device, request, &grant).is_err());
+    assert_eq!(
+        Repository::peer_restore(&root, hash(&root), old, "note", &device, request, &grant)?,
+        b"before"
+    );
+    let new = Repository::open_hardware(&dest, rp, &mut hw, true)?.checked(&pins)?;
+    assert!(new.needs_drill()?);
+    assert!(new.import("no", b"no").is_err());
+    assert_eq!(new.history(&[])?.len(), 1);
+    assert_eq!(new.restore(id, "note")?, b"after");
+    assert_eq!(
+        Repository::open(&dest, &secret)?.restore(id, "note")?,
+        b"after"
+    );
+    Ok(())
+}

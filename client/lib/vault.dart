@@ -159,6 +159,19 @@ class Vault {
     );
   }
 
+  Future<void> rotate(
+    String role,
+    Version version,
+    String destination,
+    String ownerPin,
+  ) async {
+    await _request('rotate', role, {
+      'snapshot': version.snapshot,
+      'path': destination,
+      'header': ownerPin,
+    });
+  }
+
   Future<String> approve(
     String role,
     String pin,
