@@ -22,3 +22,19 @@ From PowerShell at the repository root, choose a new ZIP path whose parent exist
 ```
 
 The script refuses an existing archive or Flutter `client/build/windows` directory rather than silently packaging old output. Move that directory aside before retrying, including after a failed build. Rust builds into a new temporary target directory, whose path is printed and retained for inspection; remove it manually when no longer needed. The script checks the same required files as CI before making the ZIP. It does not run CI's extracted-archive tests, configure credentials, or sign the result.
+
+## Offline CTAP2 package
+
+Use a dedicated, trusted native x64 SDK directory containing `lib/fido2.lib`
+and `bin/fido2.dll`. Put only the reviewed runtime DLLs required by this build
+in `bin`; all DLLs there ship with the app. Run from a fresh x64 PowerShell:
+
+```powershell
+.\.github\scripts\package-windows.ps1 -Archive C:\packages\cryptofile-ctap.zip -FidoSdk C:\sdk\fido2-x64
+```
+
+The script enables `vault-bridge/ctap2`, rejects missing files and conflicting
+DLL names, and loads the staged bridge using the package directory and System32
+before archiving. This checks linkage only. The private GitHub Actions preview pins the SHA-256 of Yubico’s signed
+1.17.0 Windows archive and uses its Win64 v143 dynamic libraries. It checks
+enrollment capability in both the build and the extracted ZIP.

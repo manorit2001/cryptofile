@@ -10,6 +10,10 @@ void main() {
         'op': 'get-config',
       });
       expect(result['ok'], isTrue);
+      if (const bool.fromEnvironment('REQUIRE_CTAP2')) {
+        expect(result['enrollment_available'], isTrue);
+        expect(result['hardware_available'], isTrue);
+      }
       for (final key in [
         'hardware_available',
         'enrollment_available',
