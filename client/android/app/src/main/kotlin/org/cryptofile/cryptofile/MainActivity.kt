@@ -2,6 +2,10 @@ package org.cryptofile.cryptofile
 
 import android.app.Activity
 import android.content.Intent
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -22,6 +26,11 @@ class MainActivity : FlutterActivity() {
     private val destroyed = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
     private var channel: MethodChannel? = null
+    private var oauthChannel: MethodChannel? = null
+    private var oauthPending: MethodChannel.Result? = null
+    private var oauthGeneration = 0
+    private var oauthUiOpen = false
+    private val driveFileScope = Scope("https://www.googleapis.com/auth/drive.file")
     private var pending: MethodChannel.Result? = null
     private var destination: Uri? = null
     private var destinationCancelled = false
@@ -36,6 +45,10 @@ class MainActivity : FlutterActivity() {
         generation.incrementAndGet()
         destination = null
         pending = null
+        oauthGeneration++
+        oauthPending = null
+        oauthChannel?.setMethodCallHandler(null)
+        oauthChannel = null
         channel?.setMethodCallHandler(null)
         channel = null
         executor.shutdown()
@@ -44,6 +57,47 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        oauthChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "cryptofile/oauth")
+        oauthChannel?.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "authorize" -> {
+                    if (call.arguments != "google-drive-file") {
+                        result.error("invalid_request", "Unsupported authorization request", null)
+                    } else if (oauthPending != null || oauthUiOpen) {
+                        result.error("busy", "Authorization is already in progress", null)
+                    } else {
+                        val token = ++oauthGeneration
+                        oauthPending = result
+                        val request = AuthorizationRequest.builder().setRequestedScopes(listOf(driveFileScope)).build()
+                        Identity.getAuthorizationClient(this).authorize(request)
+                            .addOnSuccessListener { authorization ->
+                                if (token != oauthGeneration || destroyed.get()) return@addOnSuccessListener
+                                if (authorization.hasResolution()) {
+                                    try {
+                                        oauthUiOpen = true
+                                        startIntentSenderForResult(authorization.pendingIntent!!.intentSender, 3, null, 0, 0, 0)
+                                    } catch (_: Exception) {
+                                        oauthUiOpen = false
+                                        finishAuthorization(null)
+                                    }
+                                } else {
+                                    finishAuthorization(authorization)
+                                }
+                            }
+                            .addOnFailureListener {
+                                if (token == oauthGeneration && !destroyed.get()) finishAuthorization(null)
+                            }
+                    }
+                }
+                "cancel" -> {
+                    oauthGeneration++
+                    oauthPending?.error("cancelled", "Authorization cancelled", null)
+                    oauthPending = null
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "cryptofile/documents")
         channel?.setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -118,9 +172,32 @@ class MainActivity : FlutterActivity() {
             }
     }
 
+    private fun finishAuthorization(authorization: AuthorizationResult?) {
+        val result = oauthPending ?: return
+        oauthPending = null
+        val token = authorization?.accessToken
+        if (token.isNullOrEmpty() || authorization.grantedScopes?.contains(driveFileScope.scopeUri) != true) {
+            result.error("authorization_failed", "Authorization failed or requested scope was not granted", null)
+        } else {
+            result.success(token)
+        }
+    }
+
     @Deprecated("Android activity result API")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 3) {
+            oauthUiOpen = false
+            if (oauthPending != null) {
+                val authorization = try {
+                    if (resultCode == Activity.RESULT_OK) Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data) else null
+                } catch (_: Exception) {
+                    null
+                }
+                finishAuthorization(authorization)
+            }
+            return
+        }
         if (requestCode != 1 && requestCode != 2) return
         val result = pending ?: return
         pending = null

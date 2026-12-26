@@ -221,7 +221,7 @@ pub fn dispatch_host_with_power(
     if request.0.op == "get-config" && cfg!(any(target_os = "ios", target_os = "android")) {
         let ready = mobile.is_some();
         return Ok(
-            json!({"ok":true,"hardware_available":false,"enrollment_available":false,"drive_available":ready,"google_configured":ready,"mobile_oauth":ready}),
+            json!({"ok":true,"hardware_available":false,"enrollment_available":false,"drive_available":ready,"google_configured":ready,"mobile_oauth":ready,"play_services":cfg!(target_os="android")}),
         );
     }
     dispatch_configured(

@@ -103,7 +103,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   bool get driveReady => widget.runtimeConfig
       ? driveAvailable == true && googleConfigured == true
       : driveConfigured;
-  bool mobileOAuth = false, authorizingDrive = false;
+  bool mobileOAuth = false, authorizingDrive = false, playServices = false;
   static const oauth = MethodChannel('cryptofile/oauth');
   Map<String, dynamic>? review;
   String? confirmBranch;
@@ -424,6 +424,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         driveAvailable = result['drive_available'] as bool;
         googleConfigured = result['google_configured'] as bool;
         mobileOAuth = result['mobile_oauth'] == true;
+        playServices = result['play_services'] == true;
       });
     } catch (_) {
       // Unsupported transports do not expose settings.
@@ -962,7 +963,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           title: const Text('Google Drive'),
           children: [
             Text(
-              mobileOAuth
+              playServices
+                  ? 'Google Play services handles consent. If the vault locks during consent, unlock and connect again. Access clears on lock.'
+                  : mobileOAuth
                   ? 'Connect in your browser. Upload keeps local data. Drive authorization lasts only until the vault locks. Manage Google permissions separately.'
                   : 'Connect in your browser. Upload keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
             ),

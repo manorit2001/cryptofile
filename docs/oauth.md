@@ -31,8 +31,11 @@ PKCE verifier and access token in memory. Lock or disconnect clears them;
 reconnect after expiry. No offline access is requested on iOS. A live grant
 and callback must still be verified with the publisher registration.
 
-Android requires a Google Android client registered for the package name and
-signing certificate SHA-1. Use Google Play services AuthorizationClient and its
-activity result for Drive authorization. The Android adapter is unavailable in
-this build; the iOS private scheme is never registered on Android. The Android
-SDK dependency and publisher registration are outstanding.
+Android uses Play services `AuthorizationClient` for `drive.file`. Register
+`org.cryptofile.cryptofile` and each signing certificate SHA-1 as an Android
+client in the publisher project. Play services identifies the caller; no
+client secret or private URL scheme is distributed. The access token stays
+in memory for at most 50 minutes or until lock, and may expire sooner.
+If Google consent backgrounds the app, the vault locks and drops that result.
+After consent, unlock and reconnect to use the already granted permission.
+Disconnect clears the local session. Revoke grants separately through Google.

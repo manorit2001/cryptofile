@@ -2,10 +2,14 @@
 use super::*;
 use std::sync::Mutex;
 
+// Play services identifies this app by package and signing certificate. This
+// local slot namespace is never sent as a client ID to Google.
+const ANDROID: &str = "android:org.cryptofile.cryptofile";
+const PLAY_REQUEST: &str = "google-drive-file";
 pub(crate) fn client() -> Option<&'static str> {
     let client_id = match std::env::consts::OS {
         "ios" => option_env!("CRYPTOFILE_GOOGLE_IOS_CLIENT_ID"),
-        // Android needs Google's native AuthorizationClient, not an iOS URL scheme.
+        "android" => return Some(ANDROID),
         _ => None,
     }?;
     redirect_uri(client_id).ok()?;
@@ -59,6 +63,7 @@ impl Pending {
 }
 // A new request, disconnect or lock invalidates any in-flight exchange.
 enum Session {
+    Android(Instant),
     Waiting(Pending),
     Exchanging(Zeroizing<String>),
     Connected(Tokens),
@@ -72,11 +77,16 @@ pub(crate) fn begin(
     id: &str,
     check: &impl Fn() -> io::Result<()>,
 ) -> io::Result<String> {
-    let (pending, url) = Pending::start(id).map_err(io_error)?;
+    let (pending, url) = if id == ANDROID {
+        (Session::Android(Instant::now()), PLAY_REQUEST.to_owned())
+    } else {
+        let (pending, url) = Pending::start(id).map_err(io_error)?;
+        (Session::Waiting(pending), url.to_string())
+    };
     let mut session = SESSION.lock().map_err(|_| io_error(Error::Cancelled))?;
     check()?;
-    *session = Some((slot, Session::Waiting(pending)));
-    Ok(url.into())
+    *session = Some((slot, pending));
+    Ok(url)
 }
 pub(crate) fn finish(
     slot: &str,
@@ -88,6 +98,27 @@ pub(crate) fn finish(
     let pending = {
         let mut session = SESSION.lock().map_err(|_| cancelled())?;
         check()?;
+        if id == ANDROID {
+            let Some((owner, Session::Android(start))) = session.as_ref() else {
+                return Err(cancelled());
+            };
+            if owner != slot
+                || start.elapsed() >= WAIT
+                || !valid(callback)
+                || callback.contains(['?', '#', ':'])
+            {
+                return Err(cancelled());
+            }
+            // AuthorizationClient returns a bearer token, never a redirect or
+            // refresh token. Limit local reuse even if Play services caches it.
+            let tokens = Tokens {
+                access: Zeroizing::new(callback.to_owned()),
+                refresh: Zeroizing::default(),
+                expires: Instant::now() + Duration::from_secs(3000),
+            };
+            *session = Some((slot.to_owned(), Session::Connected(tokens)));
+            return Ok(());
+        }
         let Some((owner, Session::Waiting(p))) = session.as_ref() else {
             return Err(cancelled());
         };
@@ -209,6 +240,17 @@ mod tests {
         .is_err());
         clear();
         assert!(finish("vault-a", ID, &callback, &|| Ok(())).is_err());
+        assert_eq!(
+            begin("android".into(), ANDROID, &|| Ok(())).unwrap(),
+            PLAY_REQUEST
+        );
+        assert!(finish("android", ANDROID, &callback, &|| Ok(())).is_err());
+        assert!(finish("wrong", ANDROID, "fixture", &|| Ok(())).is_err());
+        finish("android", ANDROID, "fixture", &|| Ok(())).unwrap();
+        assert_eq!(access("android").unwrap().as_str(), "fixture");
+        assert!(finish("android", ANDROID, "replay", &|| Ok(())).is_err());
+        clear();
+        assert!(access("android").is_err());
         assert!(access("vault-a").is_err());
     }
 }

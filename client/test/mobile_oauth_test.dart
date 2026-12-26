@@ -7,9 +7,20 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
-  for (final lockDuringAuthorization in [false, true]) {
+  for (final (android, lockDuringAuthorization) in [
+    (false, false),
+    (false, true),
+    (true, false),
+    (true, true),
+  ]) {
+    final requestValue = android
+        ? 'google-drive-file'
+        : 'https://example.test/authorize';
+    final response = android
+        ? 'fixture-token'
+        : 'http://localhost/callback?code=test';
     testWidgets(
-      'mobile OAuth ${lockDuringAuthorization ? 'cancels on lock' : 'finishes with callback'}',
+      'mobile OAuth android=$android ${lockDuringAuthorization ? 'cancels on lock' : 'finishes with callback'}',
       (tester) async {
         const channel = MethodChannel('cryptofile/oauth');
         final calls = <Map<String, Object>>[];
@@ -41,6 +52,7 @@ void main() {
                   return {
                     'ok': true,
                     'mobile_oauth': true,
+                    'play_services': android,
                     'hardware_available': false,
                     'enrollment_available': false,
                     'drive_available': true,
@@ -49,7 +61,7 @@ void main() {
                 case 'list':
                   return {'ok': true, 'versions': <Object>[]};
                 case 'begin-drive':
-                  return {'ok': true, 'url': 'https://example.test/authorize'};
+                  return {'ok': true, 'url': requestValue};
                 default:
                   return {'ok': true};
               }
@@ -73,7 +85,7 @@ void main() {
         await tester.tap(find.text('Connect Google Drive'));
         await tester.pump();
         expect(methods.single.method, 'authorize');
-        expect(methods.single.arguments, 'https://example.test/authorize');
+        expect(methods.single.arguments, requestValue);
         if (lockDuringAuthorization) {
           tester.binding.handleAppLifecycleStateChanged(
             AppLifecycleState.hidden,
@@ -81,7 +93,7 @@ void main() {
           await tester.pump();
           expect(methods.last.method, 'cancel');
         }
-        callback.complete('http://localhost/callback?code=test');
+        callback.complete(response);
         await tester.pumpAndSettle();
         expect(
           calls.where((c) => c['op'] == 'begin-drive').single['secret'],
@@ -94,7 +106,7 @@ void main() {
           expect(finish.single, {
             'op': 'finish-drive',
             'secret': key,
-            'path': 'http://localhost/callback?code=test',
+            'path': response,
           });
           expect(methods.length, 1);
         }
