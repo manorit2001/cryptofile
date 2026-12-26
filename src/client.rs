@@ -45,7 +45,7 @@ pub fn export_file(
 pub fn export(root: &Path, dest: &Path, bytes: Zeroizing<Vec<u8>>) -> io::Result<()> {
     export_guarded(root, dest, |f| f.write_all(&bytes), || Ok(()))
 }
-fn export_guarded(
+pub(crate) fn export_guarded(
     root: &Path,
     dest: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
@@ -219,6 +219,36 @@ pub fn dispatch_host(
             .filter(|p| p.is_absolute())
             .ok_or_else(invalid)
     };
+    let drive_config = option_env!("CRYPTOFILE_GOOGLE_CLIENT_ID")
+        .filter(|s| !s.is_empty())
+        .zip(option_env!("CRYPTOFILE_GOOGLE_CLIENT_SECRET").filter(|s| !s.is_empty()));
+    if req.op == "restore-drive" {
+        if custody.is_none()
+            || root.try_exists()?
+            || req.secret.is_some()
+            || req.session.is_some()
+            || req.hardware.is_some()
+        {
+            return Err(invalid());
+        }
+        let (id, secret) = drive_config.ok_or(io::ErrorKind::Unsupported)?;
+        let inventory = crate::repository::inventory::read_inventory(
+            path()?,
+            parse_id(req.header.ok_or_else(invalid)?)?,
+        )?;
+        let snapshot = inventory.snapshot;
+        let access = crate::oauth::authorize_once(id, secret, &check)?;
+        crate::repository::restore_drive::restore_drive(
+            root,
+            inventory,
+            &crate::sync::Drive::new(&access),
+            check,
+        )?;
+        return Ok(json!({"ok":true,"snapshot":hex(snapshot)}));
+    }
+    if !req.offline_restore && root.join("pinned-snapshot").try_exists()? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     if matches!(req.op, "peer-request" | "peer-list" | "peer-export") {
         if input.len() > 32768
             || req.hardware.is_some()
@@ -341,9 +371,6 @@ pub fn dispatch_host(
             .map(|t| t.as_secs())
             .map_err(|_| invalid())
     };
-    let drive_config = option_env!("CRYPTOFILE_GOOGLE_CLIENT_ID")
-        .filter(|s| !s.is_empty())
-        .zip(option_env!("CRYPTOFILE_GOOGLE_CLIENT_SECRET").filter(|s| !s.is_empty()));
     if matches!(
         req.op,
         "connect-drive" | "disconnect-drive" | "sync-drive" | "check-drive"
@@ -425,6 +452,13 @@ pub fn dispatch_host(
                 });
             }
             return Ok(response);
+        }
+        "inventory" => {
+            if repo.recovery_only() || repo.needs_drill()? {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let pin = repo.write_inventory_guarded(snapshot()?, path()?, check)?;
+            return Ok(json!({"ok":true,"pin":pin}));
         }
         "backup" => repo.backup(path()?)?,
         "verify" => {

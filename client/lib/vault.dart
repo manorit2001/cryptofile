@@ -211,6 +211,20 @@ class Vault {
     return response;
   }
 
+  Future<String> saveInventory(
+    String secret,
+    Version version,
+    String path,
+  ) async {
+    final result = await _request('inventory', secret, {
+      'snapshot': version.snapshot,
+      'path': path,
+    });
+    final pin = result['pin'];
+    if (pin is! String || !validKey(pin)) throw const VaultError();
+    return pin;
+  }
+
   Future<void> connectDrive(String secret) async {
     await _request('connect-drive', secret, {});
   }

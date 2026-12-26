@@ -135,6 +135,21 @@ pub fn connect(
     client_secret: &str,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<Zeroizing<String>> {
+    Ok(authorize_tokens(client_id, client_secret, check)?.refresh)
+}
+
+pub(crate) fn authorize_once(
+    client_id: &str,
+    client_secret: &str,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<Zeroizing<String>> {
+    Ok(authorize_tokens(client_id, client_secret, check)?.access)
+}
+fn authorize_tokens(
+    client_id: &str,
+    client_secret: &str,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<Tokens> {
     let config = Config {
         client_id,
         client_secret,
@@ -150,7 +165,7 @@ pub fn connect(
         }
     };
     match connect_inner(config, &checked) {
-        Ok(tokens) => Ok(tokens.refresh),
+        Ok(tokens) => Ok(tokens),
         Err(Error::Cancelled) => Err(cancelled
             .into_inner()
             .unwrap_or_else(|| io_error(Error::Cancelled))),

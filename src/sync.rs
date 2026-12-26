@@ -1,4 +1,5 @@
 //! Blocking Drive replication for authenticated lists of encrypted Store objects.
+mod discovery;
 use super::{ObjectId, Store, HEADER, MAX_CHUNK, PREFIX, TAG};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305};

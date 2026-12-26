@@ -1,9 +1,11 @@
 //! Immutable encrypted directory snapshots. The local administrator owns the signing seed.
 mod checkpoint;
 mod conflict;
+pub(crate) mod inventory;
 mod maintenance;
 mod peers;
 mod rekey;
+pub(crate) mod restore_drive;
 mod rotation;
 mod stream;
 mod sync;
@@ -205,7 +207,7 @@ impl Repository {
         };
         let admin = slot.recover(header.state.admin, &Zeroizing::new(*secret))?;
         let mut repo = Self::unlocked(root, name, bytes, header, admin)?;
-        repo.recovery_only = name == HARDWARE;
+        repo.recovery_only |= name == HARDWARE;
         Ok(repo)
     }
     /// Create only after both external keys have independently reopened their slots.
@@ -283,7 +285,7 @@ impl Repository {
             key,
             signing,
             checkpoint: None,
-            recovery_only: false,
+            recovery_only: root.join("pinned-snapshot").try_exists()?,
             header_name: name,
             header: bytes,
         })
@@ -325,6 +327,22 @@ impl Repository {
     }
     /// Rebuild from immutable publication markers. Require independently retained checkpoints.
     pub fn history(&self, checkpoints: &[ObjectId]) -> io::Result<Vec<Revision>> {
+        let marker = self.store.0.join("pinned-snapshot");
+        if marker.try_exists()? {
+            if !self.recovery_only
+                || self.checkpoint.is_some()
+                || fs::read_dir(self.store.0.join("refs"))?.next().is_some()
+            {
+                return Err(invalid());
+            }
+            let mut raw = Vec::new();
+            File::open(marker)?.take(33).read_to_end(&mut raw)?;
+            let id = ObjectId(raw.try_into().map_err(|_| invalid())?);
+            if checkpoints.iter().any(|p| *p != id) {
+                return Err(invalid());
+            }
+            return Ok(vec![self.load(id)?.revision(id, true)]);
+        }
         Ok(self.scan(checkpoints)?.0)
     }
     fn scan(&self, checkpoints: &[ObjectId]) -> io::Result<(Vec<Revision>, usize)> {
@@ -346,23 +364,7 @@ impl Repository {
             remaining = remaining.checked_sub(object_size).ok_or_else(invalid)?;
             let d = self.load(id)?;
             parents.extend(d.parents.iter().copied());
-            let r = Revision {
-                snapshot: hex(id),
-                generation: d.generation,
-                files: d
-                    .files
-                    .iter()
-                    .map(|(name, e)| FileInfo {
-                        name: name.clone(),
-                        size: e.size,
-                    })
-                    .collect(),
-                parents: d.parents.iter().copied().map(hex).collect(),
-                deleted: d.tombstones.into_iter().collect(),
-                head: false,
-                timestamp: d.timestamp,
-                changed: d.changed,
-            };
+            let r = d.revision(id, false);
             if revisions.insert(id, r).is_some() {
                 return Err(invalid());
             }
@@ -782,6 +784,27 @@ fn snapshot_key(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(blake3::derive_key("cryptofile directory v1", key))
 }
 impl Directory {
+    fn revision(self, id: ObjectId, head: bool) -> Revision {
+        let d = self;
+        Revision {
+            snapshot: hex(id),
+            generation: d.generation,
+            files: d
+                .files
+                .iter()
+                .map(|(name, e)| FileInfo {
+                    name: name.clone(),
+                    size: e.size,
+                })
+                .collect(),
+            parents: d.parents.iter().copied().map(hex).collect(),
+            deleted: d.tombstones.into_iter().collect(),
+            head,
+            timestamp: d.timestamp,
+            changed: d.changed,
+        }
+    }
+
     fn read(
         store: &Store,
         key: &[u8; 32],

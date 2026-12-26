@@ -23,6 +23,27 @@ clients, or reconcile completed mappings. A zero pending count is not evidence o
 remote coverage, freshness, or absence of conflicts. Exchange trusted heads and
 inventory independently and reconcile remote objects before relying on them.
 
+## Recover one version on another Windows PC
+
+1. Upload the selected version, finish the queue, then download and verify the
+   remote objects. Save its recovery inventory outside the vault. Treat it as
+   private: it contains a wrapped header and the encrypted object IDs. Store its
+   fingerprint separately on a trusted channel. Repeat for each version you need.
+2. On the other PC use a build with the same Google desktop client and WebAuthn
+   RP. Enter a new destination directory, select the inventory, supply the trusted
+   fingerprint and sign into the same Google account. The app checks the pin
+   before opening the browser and does not save this sign-in locally.
+3. The app lists matching objects, rejects ambiguous names and checks downloaded
+   bytes against the pinned hashes before publishing the header. If interrupted,
+   choose another fresh directory; partial ciphertext may remain. Unlock in
+   read-only recovery mode with an enrolled key or the optional recovery secret.
+   Check the snapshot ID, verify and export to new files.
+
+The inventory selects exactly one version. It does not include parent history,
+parity, the unwrap key or evidence that no newer version exists. Keep an offline
+backup: an inaccessible account, missing objects or expired access can block
+recovery. Large restores cannot currently resume after an expired sign-in.
+
 ## API
 
 1. `Queue::open(&store, &vault_key)` takes an exclusive file lock.

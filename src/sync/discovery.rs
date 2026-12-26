@@ -42,7 +42,7 @@ fn page(
         None => Ok(None),
         Some(v) => {
             let token = v.as_str().ok_or(Error::InvalidResponse)?;
-            if token.len() > MAX_TOKEN || validate_id(token).is_err() {
+            if token.is_empty() || token.len() > MAX_TOKEN || token.chars().any(char::is_control) {
                 return Err(Error::InvalidResponse);
             }
             Ok(Some(token.into()))
@@ -58,7 +58,7 @@ impl Drive {
     ) -> Result<BTreeMap<ObjectId, String>> {
         let names: BTreeMap<_, _> = wanted.iter().map(|id| (name(*id), *id)).collect();
         let mut found = BTreeMap::new();
-        let mut token = None;
+        let mut token: Option<String> = None;
         let mut seen = BTreeSet::new();
         if wanted.is_empty() {
             return Ok(found);
@@ -113,10 +113,10 @@ mod tests {
         let id = ObjectId([1; 32]);
         let wanted = BTreeMap::from([(name(id), id)]);
         let mut found = BTreeMap::new();
-        let data = json!({"files": [{"id":"other", "name":"unrelated"}, {"id":"good_1", "name":name(id)}], "nextPageToken":"next-1"});
+        let data = json!({"files": [{"id":"other", "name":"unrelated"}, {"id":"good_1", "name":name(id)}], "nextPageToken":"next+/="});
         assert_eq!(
             page(&data, &wanted, &mut found).unwrap().as_deref(),
-            Some("next-1")
+            Some("next+/=")
         );
         assert_eq!(found.get(&id).unwrap(), "good_1");
         assert!(page(
@@ -134,7 +134,7 @@ mod tests {
             json!({}),
             json!({"files":[], "error":{}}),
             json!({"files":[], "incompleteSearch":true}),
-            json!({"files":[], "nextPageToken":"bad/token"}),
+            json!({"files":[], "nextPageToken":"bad\ntoken"}),
             json!({"files":[{"id":"../bad", "name":"x"}]}),
             json!({"files":[{"id":"ok"}]}),
         ] {

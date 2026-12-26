@@ -1,7 +1,7 @@
 use super::*;
 use crate::sync::{Drive, Error, Queue};
 
-fn sync_error(error: Error) -> io::Error {
+pub(super) fn sync_error(error: Error) -> io::Error {
     match error {
         Error::Local(error) => error,
         Error::Unauthorized | Error::AccountMismatch => {

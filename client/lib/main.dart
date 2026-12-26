@@ -100,6 +100,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       pairCode = TextEditingController();
   List<String> peerFiles = [];
   bool pairingOpen = false;
+  final recoveryKit = TextEditingController(),
+      recoveryPin = TextEditingController();
+  String? inventoryPin;
   bool driveConfigured = false,
       choosingDocument = false,
       destinationReady = false;
@@ -207,6 +210,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       pairSnapshot,
       pairData,
       pairCode,
+      recoveryKit,
+      recoveryPin,
     ]) {
       field.dispose();
     }
@@ -231,7 +236,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (widget.transport == nativeRequest) lockNative();
     epoch++;
     clearDocuments();
-    ownerPin = pairingOutput = confirmation = null;
+    ownerPin = pairingOutput = confirmation = inventoryPin = null;
     pairingOpen = false;
     peerFiles = [];
     driveConfigured = false;
@@ -260,6 +265,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       pairSnapshot,
       pairData,
       pairCode,
+      recoveryKit,
+      recoveryPin,
     ]) {
       field.clear();
     }
@@ -286,7 +293,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       await task(token);
     } catch (e) {
       if (mounted && token == epoch) {
-        message = e is VaultError && e.detail.contains('Unsupported')
+        message = e is VaultError && e.detail.startsWith('restore-drive:')
+            ? 'Drive recovery failed. Check the Google client, account, inventory fingerprint and a new destination directory.'
+            : e is VaultError && e.detail.contains('Unsupported')
             ? 'Security key unavailable. Check the configured RP, Windows WebAuthn and USB key PRF support.'
             : 'Operation failed. Check the key, vault, and file paths. Refresh before retrying.';
       }
@@ -349,6 +358,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     destination.clear();
     versions = result;
     selected = result.firstOrNull;
+    inventoryPin = null;
     restore = null;
     verified = null;
     path.clear();
@@ -538,6 +548,61 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ],
         if (Platform.isWindows && widget.transport == nativeRequest)
           pairing(owner: false),
+        if (Platform.isWindows && widget.transport == nativeRequest)
+          ExpansionTile(
+            initiallyExpanded: recoveryKit.text.isNotEmpty,
+            title: const Text('Restore from Google Drive recovery kit'),
+            children: [
+              const Text(
+                'Choose an offline recovery kit and enter its fingerprint from an independent trusted source. The vault directory above must be an absolute path to a new, non-existing directory.',
+              ),
+              input(recoveryKit, 'Recovery inventory file'),
+              OutlinedButton(
+                onPressed: () => run((token) async {
+                  final file = await pickFile(save: false);
+                  if (mounted && token == epoch && file != null) {
+                    recoveryKit.text = file;
+                  }
+                }),
+                child: const Text('Choose recovery inventory'),
+              ),
+              input(recoveryPin, 'Trusted inventory fingerprint'),
+              FilledButton(
+                onPressed: () => run((token) async {
+                  final root = repo.text.trim(),
+                      kit = recoveryKit.text.trim(),
+                      pin = recoveryPin.text.trim();
+                  if (!p.isAbsolute(root) ||
+                      !p.isAbsolute(kit) ||
+                      !validKey(pin) ||
+                      await FileSystemEntity.type(root, followLinks: false) !=
+                          FileSystemEntityType.notFound) {
+                    throw const VaultError();
+                  }
+                  if (!mounted || token != epoch) return;
+                  final result = await widget.transport(root, {
+                    'op': 'restore-drive',
+                    'path': kit,
+                    'header': pin,
+                  });
+                  if (!mounted || token != epoch) return;
+                  final snapshot = result['snapshot'];
+                  if (result['ok'] != true ||
+                      snapshot is! String ||
+                      !validKey(snapshot)) {
+                    throw const VaultError();
+                  }
+                  repo.text = root;
+                  offlineRestore = true;
+                  recoveryKit.clear();
+                  recoveryPin.clear();
+                  message =
+                      'Restored snapshot $snapshot. Unlock read-only and verify the snapshot independently.';
+                }),
+                child: const Text('Authorize browser and restore from Drive'),
+              ),
+            ],
+          ),
         if (widget.hardware) ...[
           SwitchListTile(
             title: const Text('Read-only recovery from a separate backup'),
@@ -664,6 +729,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ),
       if (writable && driveConfigured)
         ExpansionTile(
+          initiallyExpanded: inventoryPin != null,
           title: const Text('Google Drive'),
           children: [
             const Text(
@@ -700,6 +766,38 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 }),
                 child: const Text('Upload or resume'),
               ),
+            if (Platform.isWindows && version != null) ...[
+              const Text(
+                'Upload and verify the remote objects first. Save the recovery kit offline and keep its fingerprint independently.',
+              ),
+              OutlinedButton(
+                onPressed: () => run((t) async {
+                  final file = await pickFile(save: true);
+                  if (!mounted ||
+                      t != epoch ||
+                      selected?.snapshot != version.snapshot ||
+                      file == null) {
+                    return;
+                  }
+                  final pin = await vault.saveInventory(secret!, version, file);
+                  if (!mounted ||
+                      t != epoch ||
+                      selected?.snapshot != version.snapshot) {
+                    return;
+                  }
+                  inventoryPin = pin;
+                  message =
+                      'Recovery inventory saved. Keep its fingerprint separately.';
+                }),
+                child: const Text(
+                  'Save offline recovery inventory to a new file',
+                ),
+              ),
+              if (inventoryPin != null) ...[
+                const Text('Recovery inventory fingerprint (keep separately)'),
+                SelectableText(inventoryPin!),
+              ],
+            ],
             TextButton(
               onPressed: () => run((t) async {
                 await vault.disconnectDrive(secret!);
@@ -779,6 +877,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   TextButton(
                     onPressed: () => setState(() {
                       selected = v;
+                      inventoryPin = null;
                       restore = null;
                       confirmBranch = null;
                       path.clear();
@@ -843,6 +942,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ],
           onChanged: (v) => setState(() {
             selected = v;
+            inventoryPin = null;
             restore = null;
             path.clear();
           }),
