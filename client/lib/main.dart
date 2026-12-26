@@ -182,7 +182,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   Future<void> startReplica(int token) async {
     final pin = ownerPin!;
-    final yes = await showDialog<bool>(
+    final version = selected;
+    final canReview =
+        version != null && version.head && verified == version.snapshot;
+    final choice = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
         scrollable: true,
@@ -192,19 +195,30 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(context),
             child: const Text('Cancel'),
           ),
+          if (canReview)
+            TextButton(
+              onPressed: () => Navigator.pop(context, 'reviewed'),
+              child: Text(
+                'I reviewed replacements and deletions in version ${version.generation}. Approve this version and sync all history.',
+              ),
+            ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(context, 'sync'),
             child: const Text('Sync all versions'),
           ),
         ],
       ),
     );
-    if (!mounted || token != epoch || yes != true) return;
+    if (!mounted || token != epoch || choice == null) return;
     final session = vault;
-    final handle = await session.startReplica(secret!, pin);
+    final handle = await session.startReplica(
+      secret!,
+      pin,
+      reviewed: choice == 'reviewed' ? version!.snapshot : null,
+    );
     if (!mounted || token != epoch) return;
     autoUpload = false;
     Future<void> tick(int t) async {
@@ -212,6 +226,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         final result = await session.replicaTick(handle);
         if (!mounted || t != epoch) return;
         switch (result['status']) {
+          case 'review':
+            endReplica(
+              'Sync paused for bulk changes. Unlock, review replacements and deletions, verify the current version, then start sync and explicitly approve that version.',
+            );
+            return;
           case 'changed':
             endReplica('Incoming versions verified. Unlock to review.');
             return;

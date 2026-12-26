@@ -22,6 +22,7 @@ impl Repository {
     }
     pub(crate) fn bind_replica(&self, token: &str) -> io::Result<()> {
         let drive = Drive::new(token);
+        let _lock = self.store.lock("write.lock")?;
         let mut queue = Queue::open(&self.store, &self.key)?;
         queue
             .bind_account(drive.permission_id().map_err(sync_error)?)
@@ -30,6 +31,15 @@ impl Repository {
     pub(crate) fn replicate(
         &self,
         token: &str,
+        reviewed: Option<ObjectId>,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<(&'static str, usize)> {
+        self.replication_pass(&Drive::new(token), reviewed, check)
+    }
+    fn replication_pass(
+        &self,
+        drive: &Drive,
+        reviewed: Option<ObjectId>,
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<(&'static str, usize)> {
         self.require_writer()?;
@@ -38,9 +48,8 @@ impl Repository {
         }
         let _lock = self.store.lock("write.lock")?;
         let mut queue = Queue::open(&self.store, &self.key)?;
-        let drive = Drive::new(token);
         check()?;
-        queue.check_account(&drive).map_err(sync_error)?;
+        queue.check_account(drive).map_err(sync_error)?;
         let prefix = format!("cf-head-v1-{}-", blake3::hash(&self.header).to_hex());
         let announcements = drive.announcements(&prefix, &check).map_err(sync_error)?;
         if announcements.len() > LIMIT {
@@ -118,8 +127,8 @@ impl Repository {
         if announced.contains(&id) {
             return Ok(("current", 0));
         }
-        if needs_review(&history) {
-            return Err(io::ErrorKind::PermissionDenied.into());
+        if needs_review(&history) && reviewed != Some(id) {
+            return Ok(("review", queue.pending()));
         }
         let ids = all.iter().copied().collect::<Vec<_>>();
         if !queue.contains_only_uploads(&ids) {
@@ -138,7 +147,7 @@ impl Repository {
                     return Ok(("pending", reusable.len() - i));
                 }
                 queue
-                    .adopt(&drive, *obj, &existing[obj])
+                    .adopt(drive, *obj, &existing[obj])
                     .map_err(sync_error)?;
                 budget -= 1;
             }
@@ -146,7 +155,7 @@ impl Repository {
         queue.publish(&ids, id)?;
         for _ in 0..budget {
             check()?;
-            if queue.step(&drive, |_| None).map_err(sync_error)?.is_none() {
+            if queue.step(drive, |_| None).map_err(sync_error)?.is_none() {
                 break;
             }
         }
@@ -156,7 +165,7 @@ impl Repository {
         check()?;
         let digest = self.seal_announcement(id, &all)?;
         drive
-            .announce(&prefix, &self.store, digest)
+            .announce(&prefix, &self.store, digest, &check)
             .map_err(sync_error)?;
         Ok(("current", 0))
     }
@@ -225,6 +234,81 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_two_owner_replication() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let pins = tmp.path().join("pins");
+        let secret = Repository::create(&a)?;
+        Repository::initialize_checkpoint(&a, &pins)?;
+        let first = Repository::open(&a, &secret)?.checked(&pins)?;
+        let base = first.import("memo", b"base")?;
+        first.backup(&b)?;
+        Repository::initialize_pin(&b, &pins, &first.header, Some(base))?;
+        let second = Repository::open(&b, &secret)?.checked(&pins)?;
+        let drive = Drive::offline();
+        let fixture = drive.fixture.as_ref().unwrap();
+        for repo in [&first, &second] {
+            Queue::open(&repo.store, &repo.key)?
+                .bind_account("fixture")
+                .map_err(sync_error)?;
+        }
+        let tick = |repo: &Repository| {
+            repo.replication_pass(&drive, None, || {
+                if fixture.lock().unwrap().locked {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let edited = first.import("new", b"edited")?;
+        fixture.lock().unwrap().interrupt_upload = true;
+        assert!(tick(&first).is_err());
+        assert!(drive.announcements("", &|| Ok(())).unwrap().is_empty());
+        assert_eq!(
+            tick(&Repository::open(&a, &secret)?.checked(&pins)?)?,
+            ("current", 0)
+        );
+        assert!(fixture.lock().unwrap().resumed);
+        fixture.lock().unwrap().interrupt_download = true;
+        assert!(tick(&second).is_err());
+        fixture.lock().unwrap().lock_on_download = true;
+        assert_eq!(
+            tick(&second).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(second.history(&[])?.len(), 1);
+        fixture.lock().unwrap().locked = false;
+        assert_eq!(tick(&second)?, ("changed", 0));
+        assert_eq!(second.restore(edited, "new")?, b"edited");
+        let other = first.import("left", b"left")?;
+        let branch = second.import("right", b"concurrent")?;
+        assert_eq!(tick(&first)?, ("current", 0));
+        assert_eq!(tick(&second)?, ("conflict", 0));
+        let merged = second.resolve(branch, &[branch, other])?;
+        assert_eq!(tick(&second)?, ("current", 0));
+        assert_eq!(tick(&first)?, ("changed", 0));
+        assert_eq!(first.restore(merged, "right")?, b"concurrent");
+        assert_eq!(tick(&first)?, ("current", 0));
+        let replacement = first.import("memo", b"replacement")?;
+        assert_eq!(tick(&first)?, ("review", 0));
+        assert_eq!(tick(&second)?, ("current", 0));
+        assert_eq!(
+            first.replication_pass(&drive, Some(merged), || Ok(()))?.0,
+            "review"
+        );
+        assert_eq!(
+            first
+                .replication_pass(&drive, Some(replacement), || Ok(()))?
+                .0,
+            "current"
+        );
+        assert_eq!(tick(&second)?.0, "changed");
+        assert_eq!(second.restore(replacement, "memo")?, b"replacement");
+        Ok(())
+    }
     #[test]
     fn signed_replica_preserves_delete_edit_conflict_across_restart() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;

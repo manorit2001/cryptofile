@@ -509,13 +509,33 @@ fn check(mut response: Response<Body>) -> Result<Response<Body>> {
     })
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Fixture {
+    files: BTreeMap<String, (String, Vec<u8>)>,
+    pub interrupt_upload: bool,
+    pub interrupt_download: bool,
+    pub resumed: bool,
+    pub locked: bool,
+    pub lock_on_download: bool,
+}
+
 pub struct Drive {
+    #[cfg(test)]
+    pub(crate) fixture: Option<std::sync::Mutex<Fixture>>,
     agent: ureq::Agent,
     auth: Zeroizing<String>,
     permission: OnceLock<String>,
     base: String,
 }
 impl Drive {
+    #[cfg(test)]
+    pub(crate) fn offline() -> Self {
+        let mut drive = Self::new("fixture");
+        drive.permission.set("fixture".into()).unwrap();
+        drive.fixture = Some(Default::default());
+        drive
+    }
     pub fn new(access_token: &str) -> Self {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -529,6 +549,8 @@ impl Drive {
             auth: Zeroizing::new(format!("Bearer {access_token}")),
             permission: OnceLock::new(),
             base: BASE.into(),
+            #[cfg(test)]
+            fixture: None,
         }
     }
     /// The token is immutable for this client. Verify every replacement token afresh.
@@ -556,6 +578,11 @@ impl Drive {
         Ok(self.permission.get_or_init(|| id.into()))
     }
     fn generate_id(&self) -> Result<String> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            return Ok(format!("file{}", fixture.lock().unwrap().files.len()));
+        }
+
         let mut res = check(
             self.agent
                 .get(format!("{}/drive/v3/files/generateIds?count=1", self.base))
@@ -578,10 +605,19 @@ impl Drive {
         }
         Ok(url)
     }
-    pub(crate) fn announce(&self, prefix: &str, store: &Store, id: ObjectId) -> Result<()> {
+    pub(crate) fn announce(
+        &self,
+        prefix: &str,
+        store: &Store,
+        id: ObjectId,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> Result<()> {
         let bytes = read(store, id)?;
+        check()?;
         let remote = self.generate_id()?;
+        check()?;
         let url = self.start_named(&remote, &format!("{prefix}{}", name(id)), bytes.len())?;
+        check()?;
         self.upload(&url, &remote, &bytes, false)?;
         self.download(&remote, id, &mut Vec::new())
     }
@@ -589,6 +625,19 @@ impl Drive {
         self.start_named(remote, &name(id), len)
     }
     fn start_named(&self, remote: &str, filename: &str, len: usize) -> Result<String> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            fixture
+                .lock()
+                .unwrap()
+                .files
+                .insert(remote.into(), (filename.into(), Vec::new()));
+            return Ok(format!(
+                "{}/upload/drive/v3/files?upload_id={remote}",
+                self.base
+            ));
+        }
+
         let res = check(
             self.agent
                 .post(format!(
@@ -611,6 +660,21 @@ impl Drive {
         Ok(self.session_url(location)?.into())
     }
     fn upload(&self, url: &str, remote: &str, data: &[u8], mut probe: bool) -> Result<()> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            let mut f = fixture.lock().unwrap();
+            assert_eq!(
+                self.session_url(url)?.query(),
+                Some(format!("upload_id={remote}").as_str())
+            );
+            if std::mem::take(&mut f.interrupt_upload) {
+                return Err(Error::Http(403));
+            }
+            f.resumed |= probe;
+            f.files.get_mut(remote).unwrap().1 = data.to_vec();
+            return Ok(());
+        }
+
         let url = self.session_url(url)?;
         let len = data.len();
         let mut offset = 0;
@@ -653,6 +717,21 @@ impl Drive {
         Err(Error::Transient)
     }
     fn download(&self, remote: &str, id: ObjectId, partial: &mut Vec<u8>) -> Result<()> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            let mut f = fixture.lock().unwrap();
+            let bytes = &f.files[remote].1;
+            partial.extend_from_slice(&bytes[partial.len()..]);
+            if std::mem::take(&mut f.interrupt_download) {
+                partial.truncate(partial.len() / 2);
+                return Err(Error::Http(403));
+            }
+            if std::mem::take(&mut f.lock_on_download) {
+                f.locked = true;
+            }
+            return verify(id, partial);
+        }
+
         validate_id(remote)?;
         let mut req = self
             .agent

@@ -243,8 +243,15 @@ class Vault {
     await _request('enroll-copy', 'primary', {'header': pin, 'snapshot': head});
   }
 
-  Future<String> startReplica(String role, String pin) async {
-    final result = await _request('start-replica', role, {'header': pin});
+  Future<String> startReplica(
+    String role,
+    String pin, {
+    String? reviewed,
+  }) async {
+    final result = await _request('start-replica', role, {
+      'header': pin,
+      'snapshot': ?reviewed,
+    });
     final handle = result['replica'];
     if (handle is! String || !validKey(handle)) throw const VaultError();
     return handle;

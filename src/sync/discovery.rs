@@ -95,6 +95,21 @@ impl Drive {
         ) -> Result<Option<String>>,
     ) -> Result<BTreeMap<ObjectId, String>> {
         let mut found = BTreeMap::new();
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            check_cancelled()?;
+            let f = fixture.lock().unwrap();
+            let files = f
+                .files
+                .iter()
+                .filter(|(_, (_, bytes))| !bytes.is_empty())
+                .map(|(id, (name, _))| serde_json::json!({"id":id,"name":name}))
+                .collect::<Vec<_>>();
+            for page in files.chunks(PAGE_SIZE) {
+                parse_page(&serde_json::json!({"files":page}), &mut found)?;
+            }
+            return Ok(found);
+        }
         let mut token: Option<String> = None;
         let mut seen = BTreeSet::new();
         for _ in 0..MAX_PAGES {

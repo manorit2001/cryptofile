@@ -15,6 +15,7 @@ void main() {
       await vault.enrollCopy(header, head);
       final session = await vault.startReplica('backup', header);
       expect((await vault.replicaTick(session))['status'], 'conflict');
+      await vault.startReplica('primary', header, reviewed: head);
       expect(requests, [
         {
           'op': 'enroll-copy',
@@ -24,6 +25,12 @@ void main() {
         },
         {'op': 'start-replica', 'hardware': 'backup', 'header': header},
         {'op': 'replica-tick', 'session': handle},
+        {
+          'op': 'start-replica',
+          'hardware': 'primary',
+          'header': header,
+          'snapshot': head,
+        },
       ]);
     },
   );

@@ -133,6 +133,7 @@ struct Session {
 }
 static SESSION: std::sync::Mutex<Option<Session>> = std::sync::Mutex::new(None);
 struct ReplicaSession {
+    reviewed: Option<ObjectId>,
     root: std::path::PathBuf,
     handle: Zeroizing<[u8; 32]>,
     repo: std::sync::Arc<Repository>,
@@ -259,7 +260,7 @@ pub fn dispatch_host_with_power(
     };
     if req.op == "replica-tick" {
         let handle = key(req.session.ok_or_else(invalid)?)?;
-        let repo = {
+        let (repo, reviewed) = {
             let mut slot = REPLICA.lock().map_err(|_| invalid())?;
             let current = slot.as_mut().ok_or_else(invalid)?;
             if current.last.elapsed() >= std::time::Duration::from_secs(300) {
@@ -274,12 +275,12 @@ pub fn dispatch_host_with_power(
                 return Err(invalid());
             }
             current.last = std::time::Instant::now();
-            current.repo.clone()
+            (current.repo.clone(), current.reviewed)
         };
         if !on_ac {
             return Ok(json!({"ok":true,"status":"battery","pending":0}));
         }
-        let (status, pending) = repo.replicate(&drive_access(&repo)?, &check)?;
+        let (status, pending) = repo.replicate(&drive_access(&repo)?, reviewed, &check)?;
         check()?;
         return Ok(json!({"ok":true,"status":status,"pending":pending}));
     }
@@ -450,12 +451,25 @@ pub fn dispatch_host_with_power(
         {
             return Err(invalid());
         }
+        let reviewed = req.snapshot.map(parse_id).transpose()?;
+        if let Some(id) = reviewed {
+            let history = repo.history(&[id])?;
+            if history
+                .iter()
+                .filter(|r| r.head)
+                .map(|r| &r.snapshot)
+                .ne([&hex(id)])
+            {
+                return Err(invalid());
+            }
+        }
         repo.bind_replica(&drive_access(&repo)?)?;
         let handle = Zeroizing::new(crate::keys::random()?);
         let response = json!({"ok":true,"replica":hex(ObjectId(*handle))});
         let mut slot = REPLICA.lock().map_err(|_| invalid())?;
         check()?;
         *slot = Some(ReplicaSession {
+            reviewed,
             root: root.to_owned(),
             handle,
             repo: std::sync::Arc::new(repo),
@@ -655,4 +669,50 @@ pub fn dispatch_host_with_power(
         _ => return Err(invalid()),
     }
     Ok(json!({"ok":true}))
+}
+
+#[cfg(test)]
+#[test]
+fn lock_revokes_replica_handle_even_on_battery() -> io::Result<()> {
+    struct NoSecrets;
+    impl Custody for NoSecrets {
+        fn load(&self, _: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+            panic!("unexpected credential access")
+        }
+        fn save(&self, _: &str, _: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+        fn remove(&self, _: &str) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let secret = Repository::create(&root)?;
+    let repo = std::sync::Arc::new(Repository::open(&root, &secret)?);
+    let weak = std::sync::Arc::downgrade(&repo);
+    *REPLICA.lock().unwrap() = Some(ReplicaSession {
+        reviewed: None,
+        root: root.clone(),
+        handle: Zeroizing::new([7; 32]),
+        repo,
+        last: std::time::Instant::now(),
+    });
+    let input = serde_json::to_vec(&json!({"op":"replica-tick","session":"07".repeat(32)}))?;
+    let tick = || {
+        dispatch_host_with_power(
+            &root,
+            &input,
+            None,
+            Some(tmp.path()),
+            Some(&NoSecrets),
+            || Ok(()),
+            false,
+        )
+    };
+    assert_eq!(tick()?["status"], "battery");
+    lock_session();
+    assert!(weak.upgrade().is_none());
+    assert!(tick().is_err());
+    Ok(())
 }

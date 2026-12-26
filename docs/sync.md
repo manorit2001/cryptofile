@@ -35,6 +35,10 @@ This shares **all history**, including deleted content. A hardware authorization
 opens a session for this vault. The app checks immediately and every two minutes
 while unlocked and on AC power. Checks skip busy periods and do not extend the
 inactivity timer. Lock or stop ends the session; an in-flight request may finish.
+If bulk-change protection pauses publication, review the replacements and
+deletions, verify the selected current version and explicitly approve it in the
+sync confirmation dialog. Approval applies only to that exact head for this
+session. A single replacement can trigger the 5% threshold in small vaults.
 There is no Windows service or sync while locked or closed.
 
 Each announcement is a signed inventory bound to the vault header and encrypted
