@@ -3,6 +3,30 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
+  test(
+    'owner setup pins both IDs and recurring sync uses only its session',
+    () async {
+      final requests = <Map<String, Object>>[];
+      final handle = 'ac' * 32, header = 'ab' * 32, head = 'de' * 32;
+      final vault = Vault(p.absolute('vault'), (_, request) async {
+        requests.add(request);
+        return {'ok': true, 'replica': handle, 'status': 'conflict'};
+      });
+      await vault.enrollCopy(header, head);
+      final session = await vault.startReplica('backup', header);
+      expect((await vault.replicaTick(session))['status'], 'conflict');
+      expect(requests, [
+        {
+          'op': 'enroll-copy',
+          'hardware': 'primary',
+          'header': header,
+          'snapshot': head,
+        },
+        {'op': 'start-replica', 'hardware': 'backup', 'header': header},
+        {'op': 'replica-tick', 'session': handle},
+      ]);
+    },
+  );
   test('list sends maintenance options only when enabled', () async {
     final requests = <Map<String, Object>>[];
     final vault = Vault(p.absolute('vault'), (_, request) async {

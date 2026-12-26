@@ -169,7 +169,83 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   String? verified;
   int? verifiedBytes;
   int parity = 0;
-  Timer? timer;
+  Timer? timer, replicaTimer;
+  String? replicaStatus;
+  void endReplica(String reason) {
+    final root = repo.text;
+    lock();
+    setState(() {
+      repo.text = root;
+      message = reason;
+    });
+  }
+
+  Future<void> startReplica(int token) async {
+    final pin = ownerPin!;
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('Sync all versions with Drive?'),
+        content: const Text(
+          'This includes deleted files and earlier versions. Bind this vault to the connected Google account. Rust keeps this vault unlocked until lock or stop. On AC power, sync runs every two minutes. Incoming changes lock the vault for review.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Sync all versions'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || token != epoch || yes != true) return;
+    final session = vault;
+    final handle = await session.startReplica(secret!, pin);
+    if (!mounted || token != epoch) return;
+    autoUpload = false;
+    Future<void> tick(int t) async {
+      try {
+        final result = await session.replicaTick(handle);
+        if (!mounted || t != epoch) return;
+        switch (result['status']) {
+          case 'changed':
+            endReplica('Incoming versions verified. Unlock to review.');
+            return;
+          case 'conflict':
+            endReplica(
+              'Conflicting versions preserved. Unlock to review both branches.',
+            );
+            return;
+          case 'battery':
+            replicaStatus = 'Sync paused until AC power is confirmed.';
+          case 'pending':
+            replicaStatus =
+                '${result["pending"]} objects pending. Sync will continue while unlocked.';
+          case 'current':
+            replicaStatus =
+                'Sync checked. Remote backup coverage is unverified.';
+          default:
+            throw const VaultError();
+        }
+      } catch (_) {
+        if (mounted && t == epoch) {
+          endReplica(
+            'Sync stopped. Check Drive access, account binding and local history before retrying.',
+          );
+        }
+      }
+    }
+
+    replicaTimer = Timer.periodic(const Duration(minutes: 2), (_) {
+      if (mounted && token == epoch && !busy) run(tick);
+    });
+    await tick(token);
+  }
+
   Vault get vault =>
       Vault(repo.text, widget.transport, offlineRestore: offlineRestore);
 
@@ -194,6 +270,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (widget.transport == nativeRequest) lockNative();
     if (widget.hardware) lifecycle.setMethodCallHandler(null);
     clearDocuments();
+    replicaTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     timer?.cancel();
     for (final field in [
@@ -242,6 +319,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     peerFiles = [];
     driveConfigured = autoScrub = autoUpload = false;
     maintenanceMessage = null;
+    replicaTimer?.cancel();
+    replicaTimer = null;
+    replicaStatus = null;
     timer?.cancel();
     pending = secret = verified = null;
     awaitingDrill = recoveryOnly = needsDrill = false;
@@ -466,9 +546,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     initiallyExpanded: pairingOpen,
     onExpansionChanged: (open) => pairingOpen = open,
     title: Text(
-      owner
-          ? 'Approve another Windows device'
-          : 'Restore on a paired Windows device',
+      owner ? 'Approve another Windows device' : 'Set up another Windows PC',
     ),
     children: [
       if (owner) ...[
@@ -511,6 +589,25 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           child: const Text('Show device request'),
         ),
         input(pairSnapshot, 'Trusted snapshot ID'),
+        if (widget.configured && !offlineRestore) ...[
+          const Text(
+            'Owner setup: use a separate full backup, the current head ID and the primary security key. Keep the original backup offline. Verify a new backup before editing.',
+          ),
+          OutlinedButton(
+            onPressed: () => run((t) async {
+              final pin = pairHeader.text.trim(),
+                  head = pairSnapshot.text.trim();
+              if (!validKey(pin) || !validKey(head)) throw const VaultError();
+              await vault.enrollCopy(pin, head);
+              if (mounted && t == epoch) {
+                endReplica(
+                  'Owner copy verified. Unlock with your primary key and complete the backup check.',
+                );
+              }
+            }),
+            child: const Text('Register full backup as an owner copy'),
+          ),
+        ],
         input(pairData, 'Grant from owner', lines: 3),
         OutlinedButton(
           onPressed: () => run((t) async {
@@ -791,6 +888,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             const Text(
               'Connect in your browser. Upload keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
             ),
+            if (Platform.isWindows &&
+                ownerPin != null &&
+                !conflict &&
+                replicaTimer == null)
+              OutlinedButton(
+                onPressed: () => run(startReplica),
+                child: const Text('Start two-way sync while unlocked'),
+              ),
+            if (replicaTimer != null) ...[
+              Text(replicaStatus ?? 'Checking Drive…'),
+              OutlinedButton(
+                onPressed: () => endReplica('Sync stopped. Vault locked.'),
+                child: const Text('Stop sync and lock'),
+              ),
+            ],
             if (Platform.isWindows)
               SwitchListTile(
                 title: const Text(
@@ -800,7 +912,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   'Upload manually first to bind your Google account. While unlocked on AC power, upload up to 64 objects per edit. Resume pending uploads manually.',
                 ),
                 value: autoUpload,
-                onChanged: (value) => setState(() => autoUpload = value),
+                onChanged: replicaTimer != null
+                    ? null
+                    : (value) => setState(() => autoUpload = value),
               ),
             OutlinedButton(
               onPressed: () => run((t) async {
@@ -868,6 +982,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             TextButton(
               onPressed: () => run((t) async {
                 await vault.disconnectDrive(secret!);
+                if (mounted && t == epoch && replicaTimer != null) {
+                  endReplica("Drive disconnected. Vault locked.");
+                  return;
+                }
                 if (mounted && t == epoch) {
                   autoUpload = false;
                   message = 'Drive disconnected locally.';

@@ -239,6 +239,20 @@ class Vault {
     return pin;
   }
 
+  Future<void> enrollCopy(String pin, String head) async {
+    await _request('enroll-copy', 'primary', {'header': pin, 'snapshot': head});
+  }
+
+  Future<String> startReplica(String role, String pin) async {
+    final result = await _request('start-replica', role, {'header': pin});
+    final handle = result['replica'];
+    if (handle is! String || !validKey(handle)) throw const VaultError();
+    return handle;
+  }
+
+  Future<Map<String, dynamic>> replicaTick(String handle) =>
+      _request('replica-tick', 'session:$handle', {});
+
   Future<void> connectDrive(String secret) async {
     await _request('connect-drive', secret, {});
   }

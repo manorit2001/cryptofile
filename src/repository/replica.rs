@@ -1,0 +1,285 @@
+//! Drive listings are hints. Only a complete, signed ancestry may advance a checkpoint.
+use super::{sync::sync_error, *};
+use crate::sync::{Drive, Queue};
+
+impl Repository {
+    fn announcement_key(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(blake3::derive_key(
+            "cryptofile Drive announcements v1",
+            &*self.key,
+        ))
+    }
+    fn seal_announcement(
+        &self,
+        id: ObjectId,
+        objects: &BTreeSet<ObjectId>,
+    ) -> io::Result<ObjectId> {
+        self.store
+            .put(&self.announcement_key(), &self.announcement(id, objects)?)
+    }
+    fn open_announcement(&self, digest: ObjectId) -> io::Result<(ObjectId, BTreeSet<ObjectId>)> {
+        self.read_announcement(&self.store.get(&self.announcement_key(), digest)?)
+    }
+    pub(crate) fn bind_replica(&self, token: &str) -> io::Result<()> {
+        let drive = Drive::new(token);
+        let mut queue = Queue::open(&self.store, &self.key)?;
+        queue
+            .bind_account(drive.permission_id().map_err(sync_error)?)
+            .map_err(sync_error)
+    }
+    pub(crate) fn replicate(
+        &self,
+        token: &str,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<(&'static str, usize)> {
+        self.require_writer()?;
+        if self.checkpoint.is_none() || self.needs_drill()? {
+            return Err(invalid());
+        }
+        let _lock = self.store.lock("write.lock")?;
+        let mut queue = Queue::open(&self.store, &self.key)?;
+        let drive = Drive::new(token);
+        check()?;
+        queue.check_account(&drive).map_err(sync_error)?;
+        let prefix = format!("cf-head-v1-{}-", blake3::hash(&self.header).to_hex());
+        let announcements = drive.announcements(&prefix, &check).map_err(sync_error)?;
+        if announcements.len() > LIMIT {
+            return Err(invalid());
+        }
+        let mut known = self
+            .history(&[])?
+            .into_iter()
+            .map(|r| r.snapshot)
+            .collect::<BTreeSet<_>>();
+        let mut announced = BTreeSet::new();
+        let mut objects = None;
+        let mut changed = false;
+        let mut budget = 64;
+        for (&digest, remote) in &announcements {
+            check()?;
+            let cache = self.store.path(digest);
+            if !cache.try_exists()? {
+                let bytes = drive.retrieve(digest, remote).map_err(sync_error)?;
+                crate::publish_guarded(&cache, |f| std::io::Write::write_all(f, &bytes), &check)?;
+            }
+            let (id, wanted) = self.open_announcement(digest)?;
+            announced.insert(id);
+            if known.contains(&hex(id)) {
+                continue;
+            }
+            if objects.is_none() {
+                objects = Some(drive.announcements("", &check).map_err(sync_error)?);
+            }
+            let available = objects.as_ref().ok_or_else(invalid)?;
+            let missing: Vec<_> = wanted
+                .iter()
+                .filter(|&&obj| !self.store.path(obj).exists())
+                .copied()
+                .collect();
+            for (i, &obj) in missing.iter().enumerate() {
+                check()?;
+                if budget == 0 {
+                    return Ok((
+                        if changed { "changed" } else { "pending" },
+                        missing.len() - i,
+                    ));
+                }
+                let bytes = drive
+                    .retrieve(obj, available.get(&obj).ok_or_else(invalid)?)
+                    .map_err(sync_error)?;
+                crate::publish_guarded(
+                    &self.store.path(obj),
+                    |f| std::io::Write::write_all(f, &bytes),
+                    &check,
+                )?;
+                budget -= 1;
+            }
+            self.integrate(id, &wanted, &check)?;
+            changed = true;
+            known.extend(self.history(&[])?.into_iter().map(|r| r.snapshot));
+        }
+        let history = self.history(&[])?;
+        let mut heads = history.iter().filter(|r| r.head);
+        let Some(head) = heads.next() else {
+            return Ok(("current", 0));
+        };
+        if heads.next().is_some() {
+            return Ok(("conflict", 0));
+        }
+        if changed {
+            return Ok(("changed", 0));
+        }
+        let id = parse_id(&head.snapshot)?;
+        let mut all = BTreeSet::new();
+        for r in history.iter().rev() {
+            check()?;
+            all.extend(self.verify(parse_id(&r.snapshot)?)?);
+        }
+        if announced.contains(&id) {
+            return Ok(("current", 0));
+        }
+        if needs_review(&history) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let ids = all.iter().copied().collect::<Vec<_>>();
+        if !queue.contains_only_uploads(&ids) {
+            return Err(invalid());
+        }
+        if queue.pending() == 0 {
+            let existing = drive.announcements("", &check).map_err(sync_error)?;
+            let reusable: Vec<_> = ids
+                .iter()
+                .filter(|&&obj| queue.remote_id(obj).is_none() && existing.contains_key(&obj))
+                .copied()
+                .collect();
+            for (i, obj) in reusable.iter().enumerate() {
+                check()?;
+                if budget == 0 {
+                    return Ok(("pending", reusable.len() - i));
+                }
+                queue
+                    .adopt(&drive, *obj, &existing[obj])
+                    .map_err(sync_error)?;
+                budget -= 1;
+            }
+        }
+        queue.publish(&ids, id)?;
+        for _ in 0..budget {
+            check()?;
+            if queue.step(&drive, |_| None).map_err(sync_error)?.is_none() {
+                break;
+            }
+        }
+        if queue.pending() != 0 {
+            return Ok(("pending", queue.pending()));
+        }
+        check()?;
+        let digest = self.seal_announcement(id, &all)?;
+        drive
+            .announce(&prefix, &self.store, digest)
+            .map_err(sync_error)?;
+        Ok(("current", 0))
+    }
+
+    fn integrate(
+        &self,
+        head: ObjectId,
+        wanted: &BTreeSet<ObjectId>,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (mut history, mut remaining) = self.scan(&[])?;
+        let known = history
+            .iter()
+            .map(|r| parse_id(&r.snapshot))
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        let mut pending = vec![head];
+        let mut generations = BTreeMap::new();
+        let mut verified = BTreeSet::new();
+        let mut incoming = Vec::new();
+        while let Some(id) = pending.pop() {
+            check()?;
+            if generations.contains_key(&id) {
+                continue;
+            }
+            if !wanted.contains(&id) || generations.len() >= LIMIT {
+                return Err(invalid());
+            }
+            let d = self.load(id)?;
+            generations.insert(id, d.generation);
+            pending.extend(d.parents.iter().copied());
+            verified.extend(self.verify(id)?);
+            if !known.contains(&id) {
+                remaining = remaining
+                    .checked_sub(
+                        usize::try_from(self.store.path(id).metadata()?.len())
+                            .map_err(|_| invalid())?,
+                    )
+                    .ok_or_else(invalid)?;
+                incoming.push((d.generation, id));
+            }
+        }
+        if &verified != wanted || incoming.len() + known.len() > LIMIT {
+            return Err(invalid());
+        }
+        incoming.sort_unstable();
+        for &(generation, id) in &incoming {
+            let d = self.load(id)?;
+            let mut latest = 0;
+            for parent in &d.parents {
+                latest = latest.max(*generations.get(parent).ok_or_else(invalid)?);
+            }
+            if latest.checked_add(1) != Some(generation) {
+                return Err(invalid());
+            }
+        }
+        for (_, id) in incoming {
+            check()?;
+            let d = self.load(id)?;
+            self.publish_replica(id, &d, &history)?;
+            history = self.history(&[])?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signed_replica_preserves_delete_edit_conflict_across_restart() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("local");
+        let other = tmp.path().join("remote");
+        let pins = tmp.path().join("pins");
+        let secret = Repository::create(&root)?;
+        Repository::initialize_checkpoint(&root, &pins)?;
+        let local = Repository::open(&root, &secret)?.checked(&pins)?;
+        let base = local.import("memo", b"base")?;
+        local.backup(&other)?;
+        let remote = Repository::open(&other, &secret)?;
+        let deletion = local.tombstone("memo")?;
+        let edit = remote.import("memo", b"edit")?;
+        let latest = remote.import("second", b"other")?;
+        let mut ids = BTreeSet::new();
+        for snapshot in [base, edit, latest] {
+            ids.extend(remote.verify(snapshot)?);
+        }
+        let digest = remote.seal_announcement(latest, &ids)?;
+        let bytes = crate::sync::read(&remote.store, digest).map_err(sync_error)?;
+        assert!(!bytes.windows(32).any(|w| w == latest.0));
+        publish(&local.store.path(digest), &bytes)?;
+        let (head, wanted) = local.open_announcement(digest)?;
+        assert!(local.integrate(head, &wanted, &|| Ok(())).is_err());
+        for &id in ids.iter().rev() {
+            if !local.store.path(id).exists() {
+                fs::copy(remote.store.path(id), local.store.path(id))?;
+            }
+        }
+        let mut incomplete = wanted.clone();
+        incomplete.remove(&edit);
+        assert!(local.integrate(head, &incomplete, &|| Ok(())).is_err());
+        assert!(local
+            .integrate(head, &wanted, &|| Err(io::ErrorKind::Interrupted.into()))
+            .is_err());
+        assert_eq!(local.history(&[])?.len(), 2);
+        local.integrate(head, &wanted, &|| Ok(()))?;
+        let reopened = Repository::open(&root, &secret)?.checked(&pins)?;
+        let heads = reopened
+            .history(&[])?
+            .into_iter()
+            .filter(|r| r.head)
+            .map(|r| parse_id(&r.snapshot))
+            .collect::<io::Result<Vec<_>>>()?;
+        assert_eq!(heads, vec![latest, deletion]);
+        assert!(reopened.import("memo", b"overwrite").is_err());
+        let resolved = reopened.resolve(latest, &heads)?;
+        assert_eq!(reopened.restore(resolved, "memo")?, b"edit");
+        reopened.integrate(head, &wanted, &|| Ok(()))?;
+        let final_history = Repository::open(&root, &secret)?
+            .checked(&pins)?
+            .history(&[])?;
+        assert_eq!(final_history.len(), 5);
+        assert_eq!(final_history[0].snapshot, hex(resolved));
+        Ok(())
+    }
+}

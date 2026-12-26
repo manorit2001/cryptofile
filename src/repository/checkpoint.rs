@@ -10,6 +10,15 @@ struct Checkpoint {
     generation: Option<u64>,
     #[serde(default)]
     pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replica: Option<ReplicaIntent>,
+}
+#[derive(Serialize, Deserialize)]
+struct ReplicaIntent {
+    id: ObjectId,
+    heads: Vec<ObjectId>,
+    generation: Option<u64>,
+    latest: u64,
 }
 fn path(root: &Path, base: &Path) -> io::Result<PathBuf> {
     if !base.is_absolute() {
@@ -54,8 +63,49 @@ impl Repository {
             heads: first.into_iter().collect(),
             generation: Some(u64::from(first.is_some())),
             pending: false,
+            replica: None,
         };
         publish(&path(root, base)?, &serde_json::to_vec(&initial)?)
+    }
+    /// Only an independently pinned full backup can become a second writer.
+    pub(crate) fn enroll_copy(
+        root: &Path,
+        base: &Path,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        header: ObjectId,
+        head: ObjectId,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let pin = path(root, base)?;
+        let (kind, bytes) = read_header(root)?;
+        if pin.try_exists()?
+            || kind != HARDWARE
+            || blake3::hash(&bytes).as_bytes() != &header.0
+            || !root.join("drill-v2").is_file()
+        {
+            return Err(invalid());
+        }
+        let repo = Self::open_hardware(root, rp, adapter, false)?;
+        repo.require_writer()?;
+        let _lock = repo.store.lock("write.lock")?;
+        if repo.header != bytes {
+            return Err(invalid());
+        }
+        let history = repo.history(&[head])?;
+        validate_heads(&history, &[head], None)?;
+        for r in &history {
+            check()?;
+            repo.verify(parse_id(&r.snapshot)?)?;
+        }
+        let value = Checkpoint {
+            header,
+            heads: vec![head],
+            generation: Some(history[0].generation),
+            pending: false,
+            replica: None,
+        };
+        crate::publish_guarded(&pin, |f| f.write_all(&serde_json::to_vec(&value)?), check)
     }
     pub fn checked(mut self, base: &Path) -> io::Result<Self> {
         let path = path(&self.store.0, base)?;
@@ -65,20 +115,43 @@ impl Repository {
             Some(self.store.lock("write.lock")?)
         };
         let mut pin = self.current_pin(&path)?;
+        if !pin.pending && pin.replica.is_some() {
+            return Err(invalid());
+        }
         if pin.pending {
             self.require_writer()?;
             // The intent is durable before the marker. Only finish that exact signed write.
-            let [id] = pin.heads[..] else {
-                return Err(invalid());
+            let id = if let Some(intent) = &pin.replica {
+                let d = self.load(intent.id)?;
+                let (heads, generation) =
+                    replica_heads(&intent.heads, intent.latest, intent.id, &d)?;
+                if pin.heads != heads || pin.generation != Some(generation) {
+                    return Err(invalid());
+                }
+                if !self.marker(intent.id).try_exists()? {
+                    let history = self.history(&intent.heads)?;
+                    validate_heads(&history, &intent.heads, intent.generation)?;
+                    if history.first().map_or(0, |r| r.generation) != intent.latest {
+                        return Err(invalid());
+                    }
+                }
+                intent.id
+            } else {
+                let [id] = pin.heads[..] else {
+                    return Err(invalid());
+                };
+                id
             };
             let d = self.load(id)?;
-            if pin.generation != Some(d.generation) {
+            if pin.replica.is_none() && pin.generation != Some(d.generation) {
                 return Err(invalid());
             }
             let marker = self.marker(id);
             if !marker.try_exists()? {
-                let history = self.history(&d.parents)?;
-                validate_heads(&history, &d.parents, Some(d.generation - 1))?;
+                if pin.replica.is_none() {
+                    let history = self.history(&d.parents)?;
+                    validate_heads(&history, &d.parents, Some(d.generation - 1))?;
+                }
                 publish(&marker, b"")?;
             }
         }
@@ -86,6 +159,7 @@ impl Repository {
         validate_heads(&history, &pin.heads, pin.generation)?;
         if pin.pending {
             pin.pending = false;
+            pin.replica = None;
             pin.save(&path)?;
         }
         self.checkpoint = Some(path);
@@ -103,7 +177,7 @@ impl Repository {
             return Ok(());
         };
         let pin = self.current_pin(path)?;
-        if pin.pending {
+        if pin.pending || pin.replica.is_some() {
             return Err(invalid());
         }
         validate_heads(history, &pin.heads, pin.generation)
@@ -122,6 +196,37 @@ impl Repository {
     fn marker(&self, id: ObjectId) -> PathBuf {
         self.store.0.join("refs").join(format!("{}.ref", hex(id)))
     }
+    pub(super) fn publish_replica(
+        &self,
+        id: ObjectId,
+        d: &Directory,
+        history: &[Revision],
+    ) -> io::Result<()> {
+        let marker = self.marker(id);
+        let Some(path) = &self.checkpoint else {
+            return publish(&marker, b"");
+        };
+        let mut pin = self.current_pin(path)?;
+        if pin.pending || pin.replica.is_some() || marker.try_exists()? {
+            return Err(invalid());
+        }
+        validate_heads(history, &pin.heads, pin.generation)?;
+        let latest = history.first().map_or(0, |r| r.generation);
+        let (heads, generation) = replica_heads(&pin.heads, latest, id, d)?;
+        pin.replica = Some(ReplicaIntent {
+            id,
+            heads: std::mem::replace(&mut pin.heads, heads),
+            generation: pin.generation,
+            latest,
+        });
+        pin.generation = Some(generation);
+        pin.pending = true;
+        pin.save(path)?;
+        publish(&marker, b"")?;
+        pin.pending = false;
+        pin.replica = None;
+        pin.save(path)
+    }
     pub(super) fn publish_head(&self, id: ObjectId, d: &Directory) -> io::Result<()> {
         let marker = self.marker(id);
         let Some(path) = &self.checkpoint else {
@@ -129,7 +234,9 @@ impl Repository {
         };
         let mut pin = self.current_pin(path)?;
         if pin.pending
-            || pin.heads != d.parents
+            || pin.replica.is_some()
+            || pin.heads.len() != d.parents.len()
+            || !pin.heads.iter().all(|id| d.parents.contains(id))
             || pin.generation.is_some_and(|g| g != d.generation - 1)
         {
             return Err(invalid());
@@ -144,6 +251,22 @@ impl Repository {
     }
 }
 
+fn replica_heads(
+    prior: &[ObjectId],
+    latest: u64,
+    id: ObjectId,
+    d: &Directory,
+) -> io::Result<(Vec<ObjectId>, u64)> {
+    let mut heads: BTreeSet<_> = prior.iter().copied().collect();
+    if heads.len() != prior.len() || heads.contains(&id) || d.parents.contains(&id) {
+        return Err(invalid());
+    }
+    for parent in &d.parents {
+        heads.remove(parent);
+    }
+    heads.insert(id);
+    Ok((heads.into_iter().collect(), latest.max(d.generation)))
+}
 fn validate_heads(
     history: &[Revision],
     heads: &[ObjectId],

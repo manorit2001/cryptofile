@@ -1,10 +1,12 @@
 //! Immutable encrypted directory snapshots. The local administrator owns the signing seed.
+mod announcement;
 mod checkpoint;
 mod conflict;
 pub(crate) mod inventory;
 mod maintenance;
 mod peers;
 mod rekey;
+mod replica;
 pub(crate) mod restore_drive;
 mod rotation;
 mod stream;

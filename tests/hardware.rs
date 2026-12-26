@@ -223,6 +223,26 @@ fn windows_dispatch_requires_checkpoint_or_explicit_read_only_restore() -> io::R
     let history = run(&root, list)?;
     assert_eq!(history["versions"].as_array().unwrap().len(), 3);
     assert_eq!(history["versions"][0]["files"][0]["name"], "x");
+    let second = tmp.path().join("second-pc");
+    run(
+        &root,
+        &serde_json::to_vec(
+            &serde_json::json!({"op":"backup","hardware":"primary","path":second}),
+        )?,
+    )?;
+    let header = blake3::hash(&std::fs::read(second.join("header-v2"))?)
+        .to_hex()
+        .to_string();
+    let enroll = |snapshot: &serde_json::Value| {
+        serde_json::to_vec(
+            &serde_json::json!({"op":"enroll-copy","hardware":"primary","header":header,"snapshot":snapshot}),
+        )
+    };
+    assert!(run(&second, &enroll(&original)?).is_err());
+    let setup = enroll(&history["versions"][0]["snapshot"])?;
+    run(&second, &setup)?;
+    assert!(run(&second, &setup).is_err());
+    assert_eq!(run(&second, list)?["needsDrill"], true);
     std::fs::remove_file(
         std::fs::read_dir(root.join("refs"))?
             .next()

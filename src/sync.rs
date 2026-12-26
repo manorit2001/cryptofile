@@ -54,7 +54,7 @@ fn verify(id: ObjectId, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-fn read(store: &Store, id: ObjectId) -> Result<Vec<u8>> {
+pub(crate) fn read(store: &Store, id: ObjectId) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(store.path(id))?
         .take((LIMIT + 1) as u64)
@@ -251,6 +251,13 @@ impl<'a> Queue<'a> {
     }
     pub fn remote_id(&self, id: ObjectId) -> Option<&str> {
         self.state.completed.get(&name(id)).map(String::as_str)
+    }
+    /// A second owner can reuse existing ciphertext only after downloading and hashing it.
+    pub(crate) fn adopt(&mut self, drive: &Drive, id: ObjectId, remote: &str) -> Result<()> {
+        drive.retrieve(id, remote)?;
+        self.state.completed.insert(name(id), remote.to_owned());
+        self.save()?;
+        Ok(())
     }
     /// Check actual remote bytes. Forget stale mappings only on confirmed loss or corruption.
     pub fn reconcile(&mut self, drive: &Drive, id: ObjectId) -> Result<bool> {
@@ -571,7 +578,17 @@ impl Drive {
         }
         Ok(url)
     }
+    pub(crate) fn announce(&self, prefix: &str, store: &Store, id: ObjectId) -> Result<()> {
+        let bytes = read(store, id)?;
+        let remote = self.generate_id()?;
+        let url = self.start_named(&remote, &format!("{prefix}{}", name(id)), bytes.len())?;
+        self.upload(&url, &remote, &bytes, false)?;
+        self.download(&remote, id, &mut Vec::new())
+    }
     fn start(&self, remote: &str, id: ObjectId, len: usize) -> Result<String> {
+        self.start_named(remote, &name(id), len)
+    }
+    fn start_named(&self, remote: &str, filename: &str, len: usize) -> Result<String> {
         let res = check(
             self.agent
                 .post(format!(
@@ -581,7 +598,7 @@ impl Drive {
                 .header("Authorization", self.auth.as_str())
                 .header("X-Upload-Content-Type", "application/octet-stream")
                 .header("X-Upload-Content-Length", len.to_string())
-                .send_json(serde_json::json!({"id":remote,"name":name(id)}))?,
+                .send_json(serde_json::json!({"id":remote,"name":filename}))?,
         )?;
         if res.status() != 200 {
             return Err(Error::InvalidResponse);

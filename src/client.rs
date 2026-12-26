@@ -132,7 +132,15 @@ struct Session {
     last: std::time::Instant,
 }
 static SESSION: std::sync::Mutex<Option<Session>> = std::sync::Mutex::new(None);
+struct ReplicaSession {
+    root: std::path::PathBuf,
+    handle: Zeroizing<[u8; 32]>,
+    repo: std::sync::Arc<Repository>,
+    last: std::time::Instant,
+}
+static REPLICA: std::sync::Mutex<Option<ReplicaSession>> = std::sync::Mutex::new(None);
 pub fn lock_session() {
+    *REPLICA.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 fn resume(root: &Path, handle: &str, read_only: bool) -> io::Result<Zeroizing<[u8; 32]>> {
@@ -238,6 +246,43 @@ pub fn dispatch_host_with_power(
     let drive_config = option_env!("CRYPTOFILE_GOOGLE_CLIENT_ID")
         .filter(|s| !s.is_empty())
         .zip(option_env!("CRYPTOFILE_GOOGLE_CLIENT_SECRET").filter(|s| !s.is_empty()));
+    let drive_access = |repo: &Repository| {
+        let store = custody.ok_or(io::ErrorKind::Unsupported)?;
+        let (client_id, client_secret) = drive_config.ok_or(io::ErrorKind::Unsupported)?;
+        let refresh = store.load(&repo.drive_slot())?;
+        check()?;
+        crate::oauth::refresh(
+            client_id,
+            client_secret,
+            std::str::from_utf8(&refresh).map_err(|_| invalid())?,
+        )
+    };
+    if req.op == "replica-tick" {
+        let handle = key(req.session.ok_or_else(invalid)?)?;
+        let repo = {
+            let mut slot = REPLICA.lock().map_err(|_| invalid())?;
+            let current = slot.as_mut().ok_or_else(invalid)?;
+            if current.last.elapsed() >= std::time::Duration::from_secs(300) {
+                *slot = None;
+                return Err(invalid());
+            }
+            if current.root != root
+                || current.handle != handle
+                || trusted.is_none()
+                || custody.is_none()
+            {
+                return Err(invalid());
+            }
+            current.last = std::time::Instant::now();
+            current.repo.clone()
+        };
+        if !on_ac {
+            return Ok(json!({"ok":true,"status":"battery","pending":0}));
+        }
+        let (status, pending) = repo.replicate(&drive_access(&repo)?, &check)?;
+        check()?;
+        return Ok(json!({"ok":true,"status":status,"pending":pending}));
+    }
     if req.op == "restore-drive" {
         if custody.is_none()
             || root.try_exists()?
@@ -279,6 +324,22 @@ pub fn dispatch_host_with_power(
             custody.ok_or(io::ErrorKind::Unsupported)?,
             check,
         );
+    }
+    if req.op == "enroll-copy" {
+        if req.hardware != Some("primary") {
+            return Err(invalid());
+        }
+        let (rp, adapter) = hardware.ok_or(io::ErrorKind::Unsupported)?;
+        Repository::enroll_copy(
+            root,
+            trusted.ok_or_else(invalid)?,
+            rp,
+            adapter,
+            parse_id(req.header.ok_or_else(invalid)?)?,
+            parse_id(req.snapshot.ok_or_else(invalid)?)?,
+            check,
+        )?;
+        return Ok(json!({"ok":true}));
     }
     if let Some(base) = trusted {
         if req.op != "init" && !req.offline_restore {
@@ -379,6 +440,29 @@ pub fn dispatch_host_with_power(
         _ => repo,
     };
     check()?;
+    if req.op == "start-replica" {
+        if req.hardware.is_none()
+            || trusted.is_none()
+            || repo.recovery_only()
+            || repo.needs_drill()?
+            || req.header != Some(repo.peer_header().as_str())
+            || drive_config.is_none()
+        {
+            return Err(invalid());
+        }
+        repo.bind_replica(&drive_access(&repo)?)?;
+        let handle = Zeroizing::new(crate::keys::random()?);
+        let response = json!({"ok":true,"replica":hex(ObjectId(*handle))});
+        let mut slot = REPLICA.lock().map_err(|_| invalid())?;
+        check()?;
+        *slot = Some(ReplicaSession {
+            root: root.to_owned(),
+            handle,
+            repo: std::sync::Arc::new(repo),
+            last: std::time::Instant::now(),
+        });
+        return Ok(response);
+    }
     let name = || req.name.as_deref().ok_or_else(invalid);
     let snapshot = || parse_id(req.snapshot.ok_or_else(invalid)?);
     let now = || {
@@ -386,17 +470,6 @@ pub fn dispatch_host_with_power(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|t| t.as_secs())
             .map_err(|_| invalid())
-    };
-    let drive_access = || {
-        let store = custody.ok_or(io::ErrorKind::Unsupported)?;
-        let (client_id, client_secret) = drive_config.ok_or(io::ErrorKind::Unsupported)?;
-        let refresh = store.load(&repo.drive_slot())?;
-        check()?;
-        crate::oauth::refresh(
-            client_id,
-            client_secret,
-            std::str::from_utf8(&refresh).map_err(|_| invalid())?,
-        )
     };
     if matches!(
         req.op,
@@ -422,7 +495,7 @@ pub fn dispatch_host_with_power(
             "disconnect-drive" => store.remove(&slot)?,
             _ => {
                 let id = snapshot()?;
-                let access = drive_access()?;
+                let access = drive_access(&repo)?;
                 check()?;
                 if req.op == "check-drive" {
                     let (verified, total) = repo.check_drive(id, &access, check)?;
@@ -492,7 +565,7 @@ pub fn dispatch_host_with_power(
                     }
                     if req.auto_upload {
                         let id = parse_id(&head.snapshot)?;
-                        let pending = repo.sync_current(id, &drive_access()?, &check)?;
+                        let pending = repo.sync_current(id, &drive_access(&repo)?, &check)?;
                         return Ok((
                             if pending == 0 { "uploaded" } else { "pending" },
                             Some(pending),

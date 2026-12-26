@@ -9,6 +9,17 @@ fn page(
     wanted: &BTreeMap<String, ObjectId>,
     found: &mut BTreeMap<ObjectId, String>,
 ) -> Result<Option<String>> {
+    page_matching(value, found, false, |filename| {
+        wanted.get(filename).copied()
+    })
+}
+
+fn page_matching(
+    value: &serde_json::Value,
+    found: &mut BTreeMap<ObjectId, String>,
+    allow_duplicates: bool,
+    identify: impl Fn(&str) -> Option<ObjectId>,
+) -> Result<Option<String>> {
     let files = value
         .get("files")
         .and_then(|v| v.as_array())
@@ -32,8 +43,10 @@ fn page(
             .get("name")
             .and_then(|v| v.as_str())
             .ok_or(Error::InvalidResponse)?;
-        if let Some(id) = wanted.get(filename) {
-            if found.insert(*id, remote.into()).is_some() {
+        if let Some(id) = identify(filename) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = found.entry(id) {
+                entry.insert(remote.into());
+            } else if !allow_duplicates {
                 return Err(Error::InvalidResponse);
             }
         }
@@ -51,18 +64,39 @@ fn page(
 }
 
 impl Drive {
+    pub(crate) fn announcements(
+        &self,
+        prefix: &str,
+        check_cancelled: &impl Fn() -> io::Result<()>,
+    ) -> Result<BTreeMap<ObjectId, String>> {
+        self.list_pages(check_cancelled, |value, found| {
+            page_matching(value, found, true, |filename| {
+                announcement_id(filename, prefix)
+            })
+        })
+    }
     pub fn discover(
         &self,
         wanted: &BTreeSet<ObjectId>,
         check_cancelled: impl Fn() -> io::Result<()>,
     ) -> Result<BTreeMap<ObjectId, String>> {
         let names: BTreeMap<_, _> = wanted.iter().map(|id| (name(*id), *id)).collect();
+        if wanted.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.list_pages(&check_cancelled, |value, found| page(value, &names, found))
+    }
+    fn list_pages(
+        &self,
+        check_cancelled: &impl Fn() -> io::Result<()>,
+        parse_page: impl Fn(
+            &serde_json::Value,
+            &mut BTreeMap<ObjectId, String>,
+        ) -> Result<Option<String>>,
+    ) -> Result<BTreeMap<ObjectId, String>> {
         let mut found = BTreeMap::new();
         let mut token: Option<String> = None;
         let mut seen = BTreeSet::new();
-        if wanted.is_empty() {
-            return Ok(found);
-        }
         for _ in 0..MAX_PAGES {
             check_cancelled()?;
             let mut url = Url::parse(&format!("{}/drive/v3/files", self.base))
@@ -86,7 +120,10 @@ impl Drive {
             if response.status() != 200 {
                 return Err(Error::InvalidResponse);
             }
-            token = page(&json(&mut response)?, &names, &mut found)?;
+            token = parse_page(&json(&mut response)?, &mut found)?;
+            if found.len() > 131072 {
+                return Err(Error::InvalidResponse);
+            }
             match &token {
                 None => return Ok(found),
                 Some(t) if !seen.insert(t.clone()) => return Err(Error::InvalidResponse),
@@ -103,6 +140,22 @@ impl Drive {
     }
 }
 
+fn announcement_id(filename: &str, prefix: &str) -> Option<ObjectId> {
+    let digest = filename.strip_prefix(prefix)?.as_bytes();
+    if digest.len() != 64
+        || !digest
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (byte, pair) in bytes.iter_mut().zip(digest.chunks_exact(2)) {
+        let nibble = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+        *byte = nibble(pair[0]) << 4 | nibble(pair[1]);
+    }
+    Some(ObjectId(bytes))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +180,40 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn announcement_pages_validate_names_and_allow_retries() {
+        let id = ObjectId([0xab; 32]);
+        let filename = format!("announce-{}", name(id));
+        let mut found = BTreeMap::new();
+        let parse = |v: &serde_json::Value, found: &mut BTreeMap<ObjectId, String>| {
+            page_matching(v, found, true, |name| announcement_id(name, "announce-"))
+        };
+        assert_eq!(
+            parse(
+                &json!({"files":[
+            {"id":"first", "name":filename},
+            {"id":"ignored", "name":format!("announce-{}", name(id).to_uppercase())},
+            {"id":"short", "name":"announce-ab"}
+        ], "nextPageToken":"next"}),
+                &mut found
+            )
+            .unwrap()
+            .as_deref(),
+            Some("next")
+        );
+        parse(
+            &json!({"files":[{"id":"retry", "name":filename}]}),
+            &mut found,
+        )
+        .unwrap();
+        assert_eq!(found, BTreeMap::from([(id, "first".into())]));
+        assert!(parse(&json!({"files":[], "incompleteSearch":true}), &mut found).is_err());
+        assert!(parse(
+            &json!({"files":[{"id":"../bad", "name":filename}]}),
+            &mut found
+        )
+        .is_err());
+    }
     #[test]
     fn malformed_pages_are_rejected() {
         let wanted = BTreeMap::new();

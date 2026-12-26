@@ -18,10 +18,32 @@ it cannot interrupt a request already in progress. Unrelated queued work blocks
 the operation rather than bypassing its review. The writer lock is held through
 the foreground request.
 
-This does not discover or authenticate remote heads, detect changes made by other
+The manual upload does not discover or authenticate remote heads, detect changes made by other
 clients, or reconcile completed mappings. A zero pending count is not evidence of
 remote coverage, freshness, or absence of conflicts. Exchange trusted heads and
 inventory independently and reconcile remote objects before relying on them.
+
+## Windows two-way sync (experimental)
+
+On a second PC, register a separate full backup using the primary hardware key
+and the current header fingerprint and sole head ID obtained directly from the
+owner. Registration refuses existing checkpoints. Keep the original backup
+separate and complete the backup drill before editing the new copy.
+
+Connect the same Drive account on each PC and explicitly start two-way sync.
+This shares **all history**, including deleted content. A hardware authorization
+opens a session for this vault. The app checks immediately and every two minutes
+while unlocked and on AC power. Checks skip busy periods and do not extend the
+inactivity timer. Lock or stop ends the session; an in-flight request may finish.
+There is no Windows service or sync while locked or closed.
+
+Each announcement is a signed inventory bound to the vault header and encrypted
+as a vault chunk. Incoming branches require complete, verified ancestry before
+publication. Concurrent edits retain separate heads; unlock to review and resolve
+them. A provider can hide announcements or delete objects. Check backup coverage
+separately. A failed check stops the session; restart after addressing the error.
+The implementation limits history to 4,096 snapshots and each announcement to
+one 4 MiB plaintext chunk. Large histories require repeated reads and verification.
 
 ## Optional maintenance after a Windows save
 
@@ -140,10 +162,7 @@ head and publication marker are supplied independently. This exercises one
 snapshot on a local filesystem; a fresh-device recovery drill is still required.
 
 System OAuth, protected token lifecycle, live `drive.file` access, cross-client
-visibility and provider session behavior remain untested. The [Windows OAuth flow](oauth.md) supports manual upload and download-based checks of known object IDs. The app must still
-exchange authenticated mappings and heads, schedule
-reconciliation and retries, enforce conflict and rollback policy, and display
-coverage separately from pending transfers. Platform power-loss tests, low-space
+visibility and provider session behavior remain untested. The [Windows OAuth flow](oauth.md) supports manual upload and download-based checks of known object IDs. Platform power-loss tests, low-space
 warnings, network/charging controls and selective sync UI remain open. The queue
 rewrites up to 32 MiB of serialized state per checkpoint, including any base64
 prefix. Measure it before large deployments.
