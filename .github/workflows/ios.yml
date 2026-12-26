@@ -21,10 +21,20 @@ jobs:
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - name: Compile and link the Core NFC adapter
         working-directory: client
+        env:
+          CRYPTOFILE_GOOGLE_IOS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_IOS_CLIENT_ID }}
         run: |
+          id="$CRYPTOFILE_GOOGLE_IOS_CLIENT_ID"
+          if [[ -n $id && ! $id =~ ^[0-9]+-[A-Za-z0-9-]+\.apps\.googleusercontent\.com$ ]]; then
+            echo 'Invalid publisher iOS OAuth client ID' >&2
+            exit 1
+          fi
           flutter pub get --enforce-lockfile
           flutter build ios --release --config-only --no-codesign --no-pub
           xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            "CRYPTOFILE_GOOGLE_IOS_CLIENT_ID=$id" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
-          nm -gU "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app/Runner" | grep '_vault_request_at$'
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app/Runner"
+          if [[ -n $id ]]; then LC_ALL=C grep -aFq -- "$id" "$app"; fi
+          nm -gU "$app" | grep '_vault_request_at$'

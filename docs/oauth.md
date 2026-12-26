@@ -23,7 +23,10 @@ local files and remote files intact. Refresh token rotation may require reconnec
 
 For iOS, register the signed app’s bundle ID (currently `org.cryptofile.cryptofile`)
 and pass `CRYPTOFILE_GOOGLE_IOS_CLIENT_ID` as an Xcode build setting to the
-Rust build phase. Use an iOS client, never a Desktop or Web client. The system
+Rust build phase. The unsigned device workflow takes the same name as an
+Actions repository variable and checks that the built executable contains
+the configured public ID. Leaving it empty keeps Drive disabled on iOS.
+Use an iOS client, never a Desktop or Web client. The system
 `ASWebAuthenticationSession` owns the callback for the reversed client ID,
 `com.googleusercontent.apps.<prefix>:/oauth2redirect`. The app checks the exact
 redirect, one-time state, active vault and five-minute deadline. Rust keeps the
