@@ -1,11 +1,10 @@
 # Flutter vault client (prototype)
 
-Use disposable data only. The UI is Dart. Android's generated `MainActivity`
-launches Flutter. `client/lib/native.dart` calls `bridge/src/lib.rs` via Dart FFI
+Use disposable data only. The UI is Dart. Android's `MainActivity` launches Flutter and handles the system document picker. `client/lib/native.dart` calls `bridge/src/lib.rs` via Dart FFI
 on a worker isolate. Only the bridge owns raw pointers; the Rust core forbids
-unsafe code. A missing library disables access unless a desktop CLI was configured.
+unsafe code. Windows requires the native bridge. Other desktop builds may configure a CLI fallback.
 Protect the library, executable and parent directories: both transports receive
-secrets. No iOS packaging or platform secure key store is configured yet.
+secrets. See [Apple packaging](apple.md). The Windows bridge uses current-user DPAPI for device keys and Drive refresh tokens.
 
 ## Android (Linux build host)
 
@@ -47,13 +46,18 @@ flutter run --release -d linux --dart-define="VAULT_LIBRARY=$lib"
 
 ## Windows x64 preview
 
-Open **Actions → Core checks** on the preview branch. Check the Rust jobs and
-both Flutter jobs for the same commit. Download `cryptofile-windows-x64` from
-that run within seven days. Extract the entire ZIP into a trusted local folder
-and launch `cryptofile.exe`. Keep `data`, `flutter_windows.dll` and
-`vault_bridge.dll` beside it. The included `vault.exe` runs the offline CLI.
-The app loads its bridge from its own directory. The preview is unsigned and
-requires the Microsoft Visual C++ x64 runtime. No Flutter or Rust SDK is needed.
+The Windows job in `.github/workflows/check.yml` builds the Rust workspace,
+builds Flutter and stages `vault_bridge.dll` and `vault.exe` alongside
+`cryptofile.exe`. It tests an extracted archive, including startup, resize and
+both transports. Artifact upload requires a manual dispatch, a configured
+`CRYPTOFILE_RP_ID` and `CRYPTOFILE_PREVIEW_SHA` equal to the reviewed commit.
+Keep the entire extracted folder together. The preview is unsigned and needs
+the Microsoft Visual C++ x64 runtime. The old `79fbbd0` build has no PRF support.
+
+Set `CRYPTOFILE_RP_ID` **before compiling Rust** only to the approved app-owned
+DNS name. The adapter constructs the exact HTTPS origin from it. No identity
+has been selected. Without one Windows still exposes explicit recovery and
+legacy access. An RP setting alone cannot establish device support.
 
 To reproduce from source in PowerShell with the Windows Flutter toolchain:
 
@@ -67,18 +71,25 @@ flutter build windows --release
 Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Release
 ```
 
-For a smoke test, create a fresh vault under a local, non-synced parent folder.
-Capture a synthetic note, lock, reopen, verify and export it to a new path outside
-the vault. Compare the exported text. Never pass a recovery key as a build option.
-
 ## Workflow
 
-- Enter an absolute local vault directory. Create a vault, record the displayed
-  key offline immediately and retype it. Locking during setup can leave an
-  inaccessible vault. Reopening with the recorded key checks local access;
-  test a separate restore before relying on a backup.
-- Import by absolute source path, or enter a UTF-8 note and a filename. Notes
-  travel in memory as base64 to the CLI. Import leaves the original intact.
+- Windows creates a new directory with two USB credentials. Register and
+  reconnect the backup first, then the primary. Keep the same RP across builds.
+  Each authenticated hardware request requires an assertion. If selected, the
+  independent recovery key must be saved offline immediately. Its confirmation
+  checks the slot, then returns to primary unlock. Copies may remain in clipboard
+  history. Hardware-only vaults have no software recovery slot.
+- Create an offline backup before import. The app locks before the key swap.
+  Verify the copy with the backup key, then unlock the original again. If
+  interrupted, use **Verify an existing backup**. Use separate physical media;
+  the check establishes distinct directories and cannot prove physical separation.
+  The first copy contains a test file. Make fresh backups after adding data.
+- An independent recovery key on a hardware vault allows restoration. Use the
+  explicit read-only backup mode for a moved copy or missing checkpoint. Verify
+  the snapshot ID independently. Legacy recovery-only vaults retain write access.
+  Other platforms still create legacy vaults; losing their only key loses access.
+- Import with the Windows file dialog or by absolute source path, or enter a UTF-8 note and a filename. Notes
+  travel in memory as base64 to Rust. Import leaves the original intact.
 - Select a generation to inspect its file names and sizes. Verification checks
   that snapshot locally. Refresh clears the verification indicator. Upload and
   remote verification status are unknown. Device approval is unavailable.
@@ -88,7 +99,10 @@ the vault. Compare the exported text. Never pass a recovery key as a build optio
   this check cannot prevent concurrent filesystem changes.
 - The current vault session locks after five minutes of inactivity (optionally
   one), on Flutter hidden/paused events or on manual lock. A running CLI command
-  may finish after lock, including export. Lock discards late results.
+  may finish after lock, including export. Lock discards late results. The native bridge clears its recovery session;
+  in-flight work can still finish. Windows HID removal locks active hardware
+  sessions and cancels pending unlock results. Unrelated HID removals can also
+  lock the app. Setup deliberately permits the requested token changes.
 
 ## Boundaries
 
@@ -96,14 +110,34 @@ Dart's `Process.run` cannot supply stdin. `Process.start` invokes the CLI
 without a shell with arguments `client` and the vault directory (visible in
 process listings). Each command sends one JSON object to stdin, closes the pipe,
 reads stdout, discards stderr and requires exit code zero. Errors shown in the
-UI omit request data. The app stores no session preferences, keys or notes on
-disk. Mutable request buffers are cleared where possible; Dart strings, input
+UI omit request data. The app does not persist recovery sessions or plaintext notes. Mutable request buffers are cleared where possible; Dart strings, input
 methods, clipboard history, swap, crash dumps, screenshots and OS previews can
 retain sensitive data. OS screen locks may not trigger Flutter lifecycle events.
 Lock manually before leaving the device.
 
 No camera or microphone permissions are requested. Camera, audio and locked
 capture remain disabled pending leakage tests and an isolated write-only
-capture design. The CLI and JSON bridge buffer data in memory. Large media,
+capture design. Path-based file transfers stream through Rust. Inline notes and Android documents use memory buffers. Large media,
 concurrent sync, forced termination, physical device security, backup exclusion
 and platform-specific leakage tests remain release blockers.
+
+## Local workflow additions
+
+Move or rename an entry in the restore preview, using `/` between virtual folders.
+Names are metadata; export always takes an explicit destination. Only the current
+head can be renamed. Selecting a branch as current preserves every other version
+in history. Maintenance shows the weekly check status and retention suggestions;
+no automatic deletion occurs. Staged repair creates a new ciphertext directory.
+
+On Android, choose a document or destination while locked, then unlock to finish.
+Transfers through the picker are capped at 4 MiB. A cancelled export can leave
+an empty document; failure after the provider starts writing may leave a partial
+copy. Providers can store data remotely. Choose a trusted destination.
+
+For Windows pairing, open a separate copy on the recipient PC. Exchange the
+header fingerprint and snapshot ID independently of the copy. Send the device
+request to the owner and compare the full confirmation code on a trusted channel.
+The owner approves with fresh hardware verification. Keep the returned grant to
+reopen the copy on that Windows account. DPAPI protects the local device key;
+it does not isolate other processes running as that user. A grant shares the
+vault epoch key, even though the UI reads one pinned snapshot. Peer export streams to a fresh path. There is no integrated rotation or revocation workflow yet.

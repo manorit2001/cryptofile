@@ -1,7 +1,9 @@
 # Key custody and offline pairing (experimental v1)
 
-Use disposable data. This Rust prototype has no independent cryptographic review,
-platform adapters, protected state database or production import gate. `Repository` uses the recovery slot and header. An approved `Vault` can call
+Use disposable data. Independent review and protected state storage remain open.
+`Repository` reads legacy recovery slots and signed hardware headers. The
+Windows adapter in `bridge/src` uses the native WebAuthn PRF path; the USB
+hardware matrix below remains unverified. An approved `Vault` can call
 `restore_snapshot` with a trusted snapshot ID. Raw `Store` callers manage their
 own keys and do not acquire these controls.
 
@@ -46,7 +48,7 @@ AEAD verification checks reproducibility. No positive hardware result is claimed
 
 | YubiKey 5C NFC target | OS version | Browser/API | Firmware | PRF / repeat unlock |
 | --- | --- | --- | --- | --- |
-| Windows USB | untested | untested | unknown | unknown |
+| Windows USB | runtime queried | WebAuthn API 9 reported | unknown | unknown |
 | Android USB | untested | untested | unknown | unknown |
 | Android NFC | untested | untested | unknown | unknown |
 | iPad USB-C | untested | untested | unknown | unknown |

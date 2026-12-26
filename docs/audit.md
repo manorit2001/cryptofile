@@ -1,5 +1,7 @@
 # Prototype review — 2026-12-26
 
+Historical baseline. See [current Windows follow-up](windows-workflow-audit.md#local-follow-up) for subsequent changes.
+
 What this repo does: The Rust engine stores selected files as encrypted objects,
 signs immutable directory snapshots and restores individual versions offline.
 Flutter calls it from Dart. This review assumes one person using an app-private

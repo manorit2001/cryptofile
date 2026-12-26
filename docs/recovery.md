@@ -1,5 +1,12 @@
 # Offline recovery drill
 
+Windows hardware vaults need `header-v2` and the complete backup. Use the
+[Windows flow](client.md#windows-x64-preview) for USB credentials. The CLI can
+restore with an explicitly provisioned offline key; it cannot unlock a
+hardware-only vault or certify that an offline copy is current.
+
+## Legacy recovery-only CLI
+
 Use disposable data and private directories. Build with `cargo build --locked
 --release --bin vault`. `vault init ROOT` creates a **new** directory and emits
 a JSON object containing `secret`. Record this 64-digit hex value offline;

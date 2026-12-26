@@ -3,9 +3,10 @@
 See [PLAN.md](PLAN.md) for the full design, release gates and next task.
 
 Experimental local-first vault with a Rust core, offline recovery CLI and Flutter
-client. **Use synthetic data only.** Formats may change. Hardware key support,
+client. **Use synthetic data only.** Formats may change. Physical verification of the Windows security-key flow,
 live Google authorization and independent security review are outstanding.
 
+- [Windows workflow audit and current gates](docs/windows-workflow-audit.md)
 - [Build and exercise the Flutter client](docs/client.md)
 - [Create, back up and restore a repository](docs/recovery.md)
 - [Keys and pairing](docs/keys.md) · [Drive transport](docs/sync.md) · [Parity](docs/redundancy.md)
@@ -41,7 +42,8 @@ erasure. Directory durability after power loss needs platform testing.
 
 ## Single-file restore (experimental v1)
 
-`Store::put_file` writes up to 64 MiB in 4 MiB chunks, then stores an encrypted
+Path-based import and restore stream in 4 MiB chunks, bounded by the v1 manifest.
+The in-memory `Store::put_file` API writes up to 64 MiB in 4 MiB chunks, then stores an encrypted
 manifest in the same chunk envelope. The manifest key is derived from the
 random file key using `blake3::derive_key` with context `cryptofile file manifest v1`.
 Keep the returned manifest ID, expected `FileVersion` and file key separately

@@ -15,26 +15,27 @@ stable format. Keep keys, personal data and real vaults outside Git.
 | Phase | Implemented | Open gates |
 |---|---|---|
 | 0 | Encrypted immutable chunks and corruption tests | Real storage faults and power loss |
-| 1 | File manifests, signed encrypted flat snapshots, immutable history, offline CLI and backup | Large histories, portable migration fixtures, nested metadata, durable independent checkpoints |
-| 2 | Wrapped recovery keys, PRF adapter interface, approval codes, signed device grants, paired offline restore and key rotation primitives | Hardware PRF, protected credential storage, device management UI, revocation and recovery drills on hardware |
-| 3 | Persistent upload/download queue, Drive HTTP transport, mock failure tests, conflict detection and pinned history checks | System OAuth, authenticated remote discovery, conflict resolution, background scheduling and live cross-client recovery |
-| 4 | Ciphertext parity and staged repair, verified backup, retention and scrub helpers, publication pause | Independent layout storage, scheduling, review workflow, capacity and power measurements |
-| 5 | Flutter browser, backup-key confirmation, history, restore, verification, note capture, idle lock, Rust FFI and CLI | Platform file pickers, hardware unlock, Apple integration, media capture and physical device tests |
+| 1 | File manifests, streaming path transfers, virtual folders, signed encrypted snapshots, immutable history, offline CLI and backup | Large histories, extended metadata, power-loss testing and rollback-resistant checkpoint storage |
+| 2 | Wrapped recovery keys, Windows USB WebAuthn PRF adapter and software fixtures, Windows DPAPI device pairing, signed grants, paired offline restore and key rotation primitives | Physical PRF validation, mobile credential storage, device management UI, revocation and recovery drills on hardware |
+| 3 | Persistent upload/download queue, Windows desktop OAuth, manual upload, remote object checks, local branch selection and pinned history checks | Authenticated remote discovery, background scheduling and live cross-client recovery |
+| 4 | Ciphertext parity and staged repair, verified backup, retention review and signed scrub timestamps, publication pause | Independent media loss drills, scheduling, review workflow, capacity and power measurements |
+| 5 | Flutter browser, backup-key confirmation, history, restore, verification, note capture, idle lock, Rust FFI and CLI | Native picker and hardware validation, iOS providers, Apple builds, media capture and physical device tests |
 
-See [README.md](README.md) and [the audit](docs/audit.md) for the tested scope.
-Linux passed 21 Rust tests, formatting and strict Clippy. Flutter analysis,
-five host tests and one Android emulator integration test passed. The debug
-APK contains ARM64 and x86-64 libraries. Remote CI and physical devices were
-not verified. The roadmap below retains the full acceptance criteria.
+See [README.md](README.md), [Windows workflow audit](docs/windows-workflow-audit.md)
+and [offline dependency review](docs/dependency-review.md). The earlier preview's
+CI and emulator results do not cover the current changes. The roadmap below
+retains the full acceptance criteria.
 
     cargo fmt --all --check
     cargo clippy --workspace --locked --all-targets -- -D warnings
     cargo test --workspace --locked
 
-**Next PR: independent trusted checkpoints.** Bind a verified vault identity,
-epoch and reviewed heads to protected platform storage. Check before listing,
-writing and syncing. Exercise rollback, reinstall, offline pairing and explicit
-recovery from older backups. The current caller-supplied pins are optional.
+**Next acceptance gate: Windows hardware and recovery.** An approved app-owned
+RP ID, two distinct compatible tokens and permission to enroll disposable
+credentials are prerequisites. Validate the extracted build with both tokens,
+including reconnect, interrupted setup, cancellation and offline restore. The
+per-user checkpoint is outside the vault but remains writable by the same user.
+Protected epoch storage, migration and approved peer enrollment remain open.
 
 ## Boundaries and design decisions
 

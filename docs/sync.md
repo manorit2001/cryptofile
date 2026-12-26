@@ -6,24 +6,56 @@ The caller must authenticate the snapshot, its complete dependency list and the
 remote ID mapping independently. Drive names, listings and queue state establish
 neither authority nor freshness. A snapshot here is an encrypted Store object.
 
+## Repository foreground sync
+
+`Repository::sync_drive(snapshot, token, check)` validates the local signed history,
+conflict and bulk-review guards, and all snapshot dependencies before queueing.
+It binds a previously unbound queue to the token's Drive permission ID, so callers
+must have the user confirm the selected account before the first call. Every call
+checks the account and advances at most 64 transfers; repeat while the returned
+pending count is nonzero. `check` can cancel before queueing and before transfer;
+it cannot interrupt a request already in progress. Unrelated queued work blocks
+the operation rather than bypassing its review. The writer lock is held through
+the foreground request.
+
+This does not discover or authenticate remote heads, detect changes made by other
+clients, or reconcile completed mappings. A zero pending count is not evidence of
+remote coverage, freshness, or absence of conflicts. Exchange trusted heads and
+inventory independently and reconcile remote objects before relying on them.
+
 ## API
 
-1. `Queue::open(&store)` takes an exclusive file lock. `publish(&ids, snapshot)`
-   appends an offline upload batch. Include the full set of required ciphertext
+1. `Queue::open(&store, &vault_key)` takes an exclusive file lock.
+   `publish(&ids, snapshot)` appends an offline upload batch. Include the full set of required ciphertext
    objects (including manifests). The queue deduplicates uploads and puts the
-   snapshot last. `fetch(&[(id, drive_file_id)])` queues downloads in caller order.
+   snapshot last. After account binding, `fetch(&[(id, drive_file_id)])`
+   queues downloads in caller order.
    `pending()` counts queued transfers, including the current one.
 2. When online, create `Drive::new(access_token)` with a short-lived OAuth token
-   from platform storage. Run `queue.step(&drive, |id| ...)` on a worker thread
+   from platform storage. On account selection, confirm the account with the user
+   and pin its Drive `user.permissionId` with `queue.bind_account(permission_id)`.
+   `drive.permission_id()` uses `about.get` and caches the result for that immutable
+   token. Each new client checks the token identity before any queued transfer or
+   remote verification. `AccountMismatch` blocks unbound or mismatched accounts;
+   use a separate Store for a different account. Offline publication can precede
+   binding. Run `queue.step(&drive, |id| ...)` on a worker thread
    until `Ok(None)` or an error. Each `Ok(Some(id))` retires one job. The callback
    supplies `Some([u8; 32])` with the actual Store key for a download when unlocked,
-   or `None` while locked. A manifest can require a different key from its chunks.
+   or `None` for digest-only staging. Opening the queue requires the vault key.
+   A manifest can require a different key from its chunks.
    Reads check the ciphertext size, prefix and BLAKE3 digest. Downloads publish
    without overwriting existing files, then call `Store::get` when a key is
    supplied. An AEAD failure leaves the digest-matched file and the job in place.
 3. `remote_id(id)` returns the recorded Drive file ID. This is a local record of
    prior transfers, not a current cloud inventory. An existing verified local
-   download target skips network access. There is no remote deletion or eviction.
+   download target skips the media request and does not establish a new mapping.
+   Call `queue.reconcile(&drive, id)` for every authenticated dependency and the
+   snapshot before relying on prior transfers. It returns `true` for matching
+   remote bytes, `false` for absent mappings, 404/410 or corrupt bytes, and removes
+   stale mappings in the latter cases. A 404 can also mean lost visibility.
+   Authorization failures and transient errors preserve mappings. Review losses,
+   then call `publish` again with the complete verified batch to requeue missing
+   uploads before the pending snapshot. No remote deletion or local eviction.
 4. Call `coverage(&store, snapshot, &ids, key_lookup)` offline, including after
    restart. It reopens and authenticates each distinct object plus the snapshot.
    `verified_bytes` counts encoded bytes; `pending` lists IDs with error kinds
@@ -34,9 +66,14 @@ neither authority nor freshness. A snapshot here is an encrypted Store object.
 
 ## Failure handling
 
-`replication-v1.json` stores the FIFO, completed mappings, generated Drive IDs and
-resumable session URLs. Protect these URLs as credentials. The queue stores no
-OAuth token or vault key. State changes use same-directory temporary files,
+`replication-v2` stores the account ID, FIFO, completed mappings, generated IDs,
+resumable session URLs and interrupted download prefix. XChaCha20-Poly1305 seals
+this state with a fresh nonce and a key derived from the vault key. No OAuth token
+or vault key is stored in it. Protect session URLs as credentials. Encryption does
+not prevent replay or deletion of state. Preserve and isolate legacy plaintext
+`replication-v1.json` outside the Store before opening; do not import its jobs.
+Unbound queues with existing remote state cannot be adopted. Rebuild from trusted
+inventory in a separate Store. State changes use same-directory temporary files,
 file sync, atomic replacement and Unix directory sync. Reopen after any local
 I/O error and re-enqueue unacknowledged batches. A corrupt state file prevents
 the queue from opening; preserve it for investigation. Interrupted local edits before
@@ -47,8 +84,10 @@ sending bytes and probe the committed offset after interruption. An expired
 session restarts with the same ID. On a create conflict the client downloads
 and checks the existing ciphertext before acknowledging it. Redirects are off;
 session URLs must use the configured Google origin and upload path. Downloads
-resume with a byte range within a step; after restart they begin the current
-object again (at most 4 MiB plus framing).
+checkpoint a partial ciphertext on transport failure and resume by byte range
+across retries and restarts. The client checks `Content-Range` and the final digest;
+a full 200 response replaces the prefix. A crash during a request loses progress
+since the last checkpoint (at most 4 MiB plus framing).
 
 A step retries transport errors, rate limits, 408 and 5xx twice with 250/500 ms
 backoff and a 60-second per-request timeout. `RetryAfter` passes a 429/503
@@ -60,11 +99,19 @@ local data stays in place.
 
 ## Remaining gates
 
-`cargo test sync` uses a loopback mock and synthetic keys. Live `drive.file`
-OAuth, token refresh/revocation, cross-client visibility, session URL compatibility
-and provider-specific error behavior remain untested. The app must bind account
-identity, exchange authenticated mappings and heads, reconcile missing remote
-objects, enforce conflict and rollback policy, and schedule retries. Still needed:
-platform power-loss tests, low-space warnings, network/charging controls, selective
-sync UI, and a complete offline restore drill on a fresh device. The JSON queue
-rewrites its full state per checkpoint; measure it before large deployments.
+`cargo test --offline -p vault-core --lib sync::` uses loopback and synthetic keys.
+The restore test stages a signed snapshot, manifest and chunk in reverse order,
+simulates account loss, stops the server, deletes the source, reopens the replica
+and verifies history, coverage and restored bytes. Removing a chunk then fails
+coverage and restore despite an empty queue. The recovery secret, header, trusted
+head and publication marker are supplied independently. This exercises one
+snapshot on a local filesystem; a fresh-device recovery drill is still required.
+
+System OAuth, protected token lifecycle, live `drive.file` access, cross-client
+visibility and provider session behavior remain untested. The [Windows OAuth flow](oauth.md) supports manual upload and download-based checks of known object IDs. The app must still
+exchange authenticated mappings and heads, schedule
+reconciliation and retries, enforce conflict and rollback policy, and display
+coverage separately from pending transfers. Platform power-loss tests, low-space
+warnings, network/charging controls and selective sync UI remain open. The queue
+rewrites up to 32 MiB of serialized state per checkpoint, including any base64
+prefix. Measure it before large deployments.
