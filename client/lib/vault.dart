@@ -264,6 +264,16 @@ class Vault {
     await _request('connect-drive', secret, {});
   }
 
+  Future<String> beginDrive(String secret) async {
+    final url = (await _request('begin-drive', secret, {}))['url'];
+    if (url is! String || url.isEmpty) throw const VaultError();
+    return url;
+  }
+
+  Future<void> finishDrive(String secret, String callbackUrl) async {
+    await _request('finish-drive', secret, {'path': callbackUrl});
+  }
+
   Future<void> disconnectDrive(String secret) async {
     await _request('disconnect-drive', secret, {});
   }

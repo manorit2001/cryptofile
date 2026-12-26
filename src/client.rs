@@ -143,6 +143,7 @@ struct ReplicaSession {
 }
 static REPLICA: std::sync::Mutex<Option<ReplicaSession>> = std::sync::Mutex::new(None);
 pub fn lock_session() {
+    crate::oauth::mobile::clear();
     *REPLICA.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -215,15 +216,16 @@ pub fn dispatch_host_with_power(
     check: impl Fn() -> io::Result<()>,
     on_ac: bool,
 ) -> io::Result<Value> {
+    let request = parse_request(root, input)?;
+    let mobile = crate::oauth::mobile::client();
+    if request.0.op == "get-config" && cfg!(any(target_os = "ios", target_os = "android")) {
+        let ready = mobile.is_some();
+        return Ok(
+            json!({"ok":true,"hardware_available":false,"enrollment_available":false,"drive_available":ready,"google_configured":ready,"mobile_oauth":ready}),
+        );
+    }
     dispatch_configured(
-        root,
-        parse_request(root, input)?,
-        hardware,
-        trusted,
-        custody,
-        check,
-        on_ac,
-        None,
+        root, request, hardware, trusted, custody, check, on_ac, mobile,
     )
 }
 
@@ -337,8 +339,10 @@ fn dispatch_configured(
         format!("google-{}", hash.finalize().to_hex())
     };
     let drive_access = |repo: &Repository| {
-        let store = custody.ok_or(io::ErrorKind::Unsupported)?;
         let client_id = drive_config.ok_or(io::ErrorKind::Unsupported)?;
+        let Some(store) = custody else {
+            return crate::oauth::mobile::access(&drive_slot(repo, client_id));
+        };
         let refresh = store.load(&drive_slot(repo, client_id))?;
         check()?;
         crate::oauth::refresh(
@@ -571,16 +575,33 @@ fn dispatch_configured(
     };
     if matches!(
         req.op,
-        "connect-drive" | "disconnect-drive" | "sync-drive" | "check-drive"
+        "connect-drive"
+            | "disconnect-drive"
+            | "sync-drive"
+            | "check-drive"
+            | "begin-drive"
+            | "finish-drive"
     ) {
         if repo.recovery_only() || repo.needs_drill()? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let store = custody.ok_or(io::ErrorKind::Unsupported)?;
         let client_id = drive_config.ok_or(io::ErrorKind::Unsupported)?;
         let slot = drive_slot(&repo, client_id);
         match req.op {
+            "begin-drive" if custody.is_none() => {
+                return Ok(
+                    json!({"url":crate::oauth::mobile::begin(slot,client_id,&check)?,"ok":true}),
+                )
+            }
+            "finish-drive" if custody.is_none() => crate::oauth::mobile::finish(
+                &slot,
+                client_id,
+                req.path.as_deref().ok_or_else(invalid)?,
+                &check,
+            )?,
+            "begin-drive" | "finish-drive" => return Err(invalid()),
             "connect-drive" => {
+                let store = custody.ok_or(io::ErrorKind::Unsupported)?;
                 match store.load(&slot) {
                     Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -590,7 +611,13 @@ fn dispatch_configured(
                 check()?;
                 store.save(&slot, refresh.as_bytes())?;
             }
-            "disconnect-drive" => store.remove(&slot)?,
+            "disconnect-drive" => {
+                if let Some(store) = custody {
+                    store.remove(&slot)?
+                } else {
+                    crate::oauth::mobile::clear()
+                }
+            }
             _ => {
                 let id = snapshot()?;
                 let access = drive_access(&repo)?;
@@ -685,7 +712,7 @@ fn dispatch_configured(
             if !req.offline_restore && !repo.recovery_only() {
                 response["scrubDue"] = json!(repo.weekly_check_due(now()?));
             }
-            response["driveConfigured"] = json!(custody.is_some() && drive_config.is_some());
+            response["driveConfigured"] = json!(drive_config.is_some());
             if req.op == "unlock" {
                 let handle = Zeroizing::new(crate::keys::random()?);
                 let mut state = SESSION.lock().map_err(|_| invalid())?;

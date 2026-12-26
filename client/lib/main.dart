@@ -103,6 +103,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   bool get driveReady => widget.runtimeConfig
       ? driveAvailable == true && googleConfigured == true
       : driveConfigured;
+  bool mobileOAuth = false, authorizingDrive = false;
+  static const oauth = MethodChannel('cryptofile/oauth');
   Map<String, dynamic>? review;
   String? confirmBranch;
   String? pending, secret, ownerPin, pairingOutput, confirmation;
@@ -300,6 +302,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    epoch++;
+    cancelDriveAuthorization();
     if (widget.transport == nativeRequest) lockNative();
     if (widget.hardware || widget.runtimeConfig) {
       lifecycle.setMethodCallHandler(null);
@@ -345,7 +349,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
   }
 
+  void cancelDriveAuthorization() {
+    if (!authorizingDrive) return;
+    authorizingDrive = false;
+    unawaited(oauth.invokeMethod<void>('cancel').catchError((_) {}));
+  }
+
   void lock() => setState(() {
+    cancelDriveAuthorization();
     if (widget.transport == nativeRequest) lockNative();
     epoch++;
     clearDocuments();
@@ -412,6 +423,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         enrollmentAvailable = result['enrollment_available'] as bool;
         driveAvailable = result['drive_available'] as bool;
         googleConfigured = result['google_configured'] as bool;
+        mobileOAuth = result['mobile_oauth'] == true;
       });
     } catch (_) {
       // Unsupported transports do not expose settings.
@@ -761,7 +773,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ],
         if (Platform.isWindows && widget.transport == nativeRequest)
           pairing(owner: false),
-        if (driveReady)
+        if (driveReady && !mobileOAuth)
           ExpansionTile(
             initiallyExpanded: recoveryKit.text.isNotEmpty,
             title: const Text('Restore from Google Drive recovery kit'),
@@ -949,8 +961,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           initiallyExpanded: inventoryPin != null,
           title: const Text('Google Drive'),
           children: [
-            const Text(
-              'Connect in your browser. Upload keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
+            Text(
+              mobileOAuth
+                  ? 'Connect in your browser. Upload keeps local data. Drive authorization lasts only until the vault locks. Manage Google permissions separately.'
+                  : 'Connect in your browser. Upload keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
             ),
             if (Platform.isWindows &&
                 ownerPin != null &&
@@ -982,7 +996,29 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               ),
             OutlinedButton(
               onPressed: () => run((t) async {
-                await vault.connectDrive(secret!);
+                if (mobileOAuth) {
+                  final url = await vault.beginDrive(secret!);
+                  if (!mounted || t != epoch) return;
+                  authorizingDrive = true;
+                  String? callbackUrl;
+                  try {
+                    callbackUrl = await oauth.invokeMethod<String>(
+                      'authorize',
+                      url,
+                    );
+                  } finally {
+                    if (t == epoch) authorizingDrive = false;
+                  }
+                  if (!mounted ||
+                      t != epoch ||
+                      callbackUrl == null ||
+                      callbackUrl.isEmpty) {
+                    return;
+                  }
+                  await vault.finishDrive(secret!, callbackUrl);
+                } else {
+                  await vault.connectDrive(secret!);
+                }
                 if (mounted && t == epoch) {
                   message = 'Google Drive connected. No upload started.';
                 }

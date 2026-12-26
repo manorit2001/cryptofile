@@ -12,6 +12,8 @@ use std::{
 use url::{form_urlencoded, Url};
 use zeroize::Zeroizing;
 
+pub(crate) mod mobile;
+
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const WAIT: Duration = Duration::from_secs(300);
@@ -54,7 +56,16 @@ fn valid(s: &str) -> bool {
 
 impl Config<'_> {
     pub(crate) fn validate(self) -> Result<(), Error> {
-        if valid(self.client_id) && self.client_id.ends_with(".apps.googleusercontent.com") {
+        if self
+            .client_id
+            .strip_suffix(".apps.googleusercontent.com")
+            .is_some_and(|prefix| {
+                (1..=128).contains(&prefix.len())
+                    && prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
             Ok(())
         } else {
             Err(Error::Configuration)
@@ -95,7 +106,6 @@ fn authorize(client: &str, redirect: &str, state: &str, verifier: &str) -> Url {
         ("response_type", "code"),
         ("redirect_uri", redirect),
         ("scope", SCOPE),
-        ("access_type", "offline"),
         ("prompt", "consent"),
         ("state", state),
         ("code_challenge_method", "S256"),
@@ -184,7 +194,8 @@ fn connect_inner(config: Config<'_>, check: &impl Fn() -> io::Result<()>) -> Res
     let redirect = format!("http://{host}/");
     let state = random()?;
     let verifier = random()?;
-    let url = authorize(config.client_id, &redirect, &state, &verifier);
+    let mut url = authorize(config.client_id, &redirect, &state, &verifier);
+    url.query_pairs_mut().append_pair("access_type", "offline");
     open_browser(url.as_str())?;
     let start = Instant::now();
     let code = loop {
@@ -228,7 +239,7 @@ fn connect_inner(config: Config<'_>, check: &impl Fn() -> io::Result<()>) -> Res
             ("redirect_uri", &redirect),
             ("code_verifier", &verifier),
         ],
-        None,
+        Grant::Desktop,
     )?;
     if check().is_err() {
         return Err(Error::Cancelled);
@@ -288,7 +299,14 @@ fn callback(request: &str, host: &str, expected: &str) -> Result<Zeroizing<Strin
             seen_host = true;
         }
     }
-    if !seen_host || !valid(query) || query.contains('#') {
+    if !seen_host {
+        return Err(bad);
+    }
+    callback_query(query, expected)
+}
+fn callback_query(query: &str, expected: &str) -> Result<Zeroizing<String>, Error> {
+    let bad = Error::InvalidCallback;
+    if !valid(query) || query.contains('#') {
         return Err(bad);
     }
     let (mut state, mut code, mut denied) = (false, None, false);
@@ -335,11 +353,13 @@ fn post(endpoint: &str, fields: &[(&str, &str)]) -> Result<ureq::Body, Error> {
     Ok(response.into_body())
 }
 
-fn exchange(
-    config: Config<'_>,
-    grant: &[(&str, &str)],
-    previous: Option<&str>,
-) -> Result<Tokens, Error> {
+#[derive(Clone, Copy)]
+enum Grant<'a> {
+    Desktop,
+    Session,
+    Refresh(&'a str),
+}
+fn exchange(config: Config<'_>, grant: &[(&str, &str)], kind: Grant<'_>) -> Result<Tokens, Error> {
     let start = Instant::now();
     let mut fields = vec![("client_id", config.client_id)];
     fields.extend_from_slice(grant);
@@ -350,10 +370,10 @@ fn exchange(
             .read_to_vec()
             .map_err(|_| Error::Transport)?,
     );
-    parse_tokens(&bytes, previous, start)
+    parse_tokens(&bytes, kind, start)
 }
 
-fn parse_tokens(bytes: &[u8], previous: Option<&str>, start: Instant) -> Result<Tokens, Error> {
+fn parse_tokens(bytes: &[u8], kind: Grant<'_>, start: Instant) -> Result<Tokens, Error> {
     #[derive(Deserialize)]
     struct Response<'a> {
         access_token: &'a str,
@@ -363,18 +383,20 @@ fn parse_tokens(bytes: &[u8], previous: Option<&str>, start: Instant) -> Result<
         scope: Option<&'a str>,
     }
     let reply: Response<'_> = serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse)?;
-    let refresh = reply
-        .refresh_token
-        .or(previous)
-        .ok_or(Error::InvalidResponse)?;
+    let refresh = match kind {
+        Grant::Session => "",
+        Grant::Refresh(previous) => reply.refresh_token.unwrap_or(previous),
+        Grant::Desktop => reply.refresh_token.ok_or(Error::InvalidResponse)?,
+    };
     let expires = start
         .checked_add(Duration::from_secs(reply.expires_in))
         .ok_or(Error::InvalidResponse)?;
     if !reply.token_type.eq_ignore_ascii_case("bearer")
         || !valid(reply.access_token)
-        || !valid(refresh)
+        || (!matches!(kind, Grant::Session) && !valid(refresh))
         || expires <= Instant::now()
-        || (reply.scope != Some(SCOPE) && !(reply.scope.is_none() && previous.is_some()))
+        || (reply.scope != Some(SCOPE)
+            && !(reply.scope.is_none() && matches!(kind, Grant::Refresh(_))))
     {
         return Err(Error::InvalidResponse);
     }
@@ -398,7 +420,7 @@ pub fn refresh(client_id: &str, refresh_token: &str) -> io::Result<Zeroizing<Str
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
         ],
-        Some(refresh_token),
+        Grant::Refresh(refresh_token),
     )
     .map(|tokens| tokens.access)
     .map_err(io_error)
