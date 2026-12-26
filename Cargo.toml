@@ -9,3 +9,20 @@ blake3 = "1"
 tempfile = "3"
 chacha20poly1305 = "0.10"
 getrandom = "0.2"
+zeroize = "1"
+ed25519-dalek = "3"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+url = "2"
+reed-solomon-simd = "3.1"
+base64 = "0.23"
+
+[workspace]
+members = ["bridge"]
+default-members = [".", "bridge"]
+resolver = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

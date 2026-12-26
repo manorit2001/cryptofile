@@ -1,4 +1,4 @@
-//! Experimental encrypted chunk store. Use a private, trusted local directory.
+//! Experimental encrypted file and chunk store. Use a private, trusted local directory.
 #![forbid(unsafe_code)]
 use chacha20poly1305::{
     aead::{Aead, Payload},
@@ -11,13 +11,23 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub mod client;
+pub mod keys;
+mod manifest;
+pub mod redundancy;
+pub mod repository;
+pub mod sync;
+pub use manifest::{FileVersion, MAX_FILE};
+
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
 const PREFIX: &[u8] = b"vault-chunk-v1";
 const NONCE: usize = 24;
 const TAG: usize = 16;
 const HEADER: usize = PREFIX.len() + NONCE;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct ObjectId(pub [u8; 32]);
 
 pub struct Store(PathBuf);
@@ -26,10 +36,39 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "chunk verification failed")
 }
 
+/// Publish only complete data, without replacing an existing destination.
+pub fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
         fs::create_dir_all(&root)?;
         Ok(Self(root.as_ref().canonicalize()?))
+    }
+
+    fn lock(&self, name: &str) -> io::Result<File> {
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.0.join(name))?;
+        // std::fs::File::try_lock returns Unsupported on Android.
+        #[cfg(target_os = "android")]
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+        #[cfg(not(target_os = "android"))]
+        lock.try_lock()?;
+        Ok(lock)
     }
 
     fn path(&self, id: ObjectId) -> PathBuf {
@@ -56,12 +95,7 @@ impl Store {
             .map_err(|_| invalid())?;
         let bytes = [PREFIX, &nonce, &sealed].concat();
         let id = ObjectId(*blake3::hash(&bytes).as_bytes());
-        let mut temp = NamedTempFile::new_in(&self.0)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(self.path(id)).map_err(|e| e.error)?;
-        #[cfg(unix)]
-        File::open(&self.0)?.sync_all()?;
+        publish(&self.path(id), &bytes)?;
         Ok(id)
     }
 
@@ -122,6 +156,16 @@ mod tests {
         assert!(s.get(&KEY, forged).is_err());
         fs::write(s.path(id), PREFIX)?;
         assert!(s.get(&KEY, id).is_err());
+        Ok(())
+    }
+    #[test]
+    fn writer_lock_is_exclusive_and_released() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let writer = store.lock("write.lock")?;
+        assert!(store.lock("write.lock").is_err());
+        drop(writer);
+        store.lock("write.lock")?;
         Ok(())
     }
     #[test]

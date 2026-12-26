@@ -1,0 +1,69 @@
+# Offline recovery drill
+
+Use disposable data and private directories. Build with `cargo build --locked
+--release --bin vault`. `vault init ROOT` creates a **new** directory and emits
+a JSON object containing `secret`. Record this 64-digit hex value offline;
+terminal history, build logs and screen recordings can expose it. The secret
+unlocks all snapshots. A backup needs `header-v1` as well as the objects.
+
+The commands below read the secret from standard input through EOF. Redirect
+from a protected file on separate storage. Never pass a key in arguments or
+put it in this checkout. Replace uppercase placeholders with your paths and IDs.
+
+```text
+vault import ROOT SOURCE < KEY_FILE
+vault list ROOT [TRUSTED_SNAPSHOT_ID ...] < KEY_FILE
+vault verify ROOT SNAPSHOT_ID < KEY_FILE
+vault backup ROOT NEW_BACKUP_DIR < KEY_FILE
+vault restore NEW_BACKUP_DIR SNAPSHOT_ID NAME NEW_DESTINATION < KEY_FILE
+```
+
+Compare the output to the source, then repeat offline without the primary
+repository. Restore uses the exact name in the signed snapshot and a fresh
+output path outside the vault. Existing files are never overwritten. Directory
+sync errors can be reported after a complete file has been published. Confirm
+its contents before retrying. A failed backup can leave an incomplete directory;
+use a new destination. The backup includes every published version, including
+historical plaintext recoverable with the secret. It omits queues and parity.
+
+For an isolated `Store::put_file` result, use its **file key** on stdin instead:
+
+```text
+vault restore-file STORE VAULT_HEX FILE_HEX GENERATION MANIFEST_ID NEW_DESTINATION < FILE_KEY
+```
+
+The two identities are 16 bytes each (32 hex digits), generation is decimal,
+and object IDs are 32 bytes (64 hex digits). Keep the expected values separately.
+
+## Storage and publication
+
+`header-v1` holds a JSON pair of recovery slot and wrapped vault header (see
+[keys](keys.md)). Encrypted directory objects reuse the chunk envelope with
+BLAKE3 context `cryptofile directory v1` and the vault key. Their plaintext is
+an Ed25519 signature (64 bytes) followed by the signed bytes: ASCII
+`cryptofile snapshot v1`, a zero byte and compact JSON. The directory binds
+vault and signer, generation, parent IDs, change time and name, file versions,
+file keys, sizes, manifests and tombstones. Store these objects as ciphertext.
+Names are single components. Search, thumbnails and nested directories are absent.
+
+A writer takes a local file lock, verifies the new file, writes and authenticates
+the immutable snapshot, then publishes `refs/ID.ref` without replacing any marker.
+Interrupted operations may leave unreferenced objects. The index rebuilds from
+markers; its current bounds are 4096 revisions, 4096 names including tombstones,
+4 MiB per snapshot and 32 MiB of cumulative encoded directory data. History scans
+are linear in that data. Keep external checkpoints: removing a suffix of the
+history is invisible without an independently retained ID. `list` rejects missing
+pins. `restore` can still use an intact older snapshot by ID when the index is
+unreadable. The app does not persist independent checkpoints.
+
+## Optional operations
+
+- `vault protect ROOT SNAPSHOT_ID PERCENT` returns layout IDs. Keep them and
+  the layout objects separately. `vault repair ROOT NEW_STORE LAYOUT_ID ...`
+  verifies and stages each stripe. For direct restore from that store, copy the
+  original authenticated `header-v1` to it and use the original snapshot ID.
+  Repair does not recreate history markers. See [redundancy](redundancy.md).
+- `vault enqueue ROOT SNAPSHOT_ID` verifies and queues the snapshot and its
+  dependencies. It rejects conflicts and suspicious replacement/deletion bursts.
+  It does not contact Google. The lower-level [Drive transport](sync.md) requires
+  an authorized caller and a trusted mapping of object IDs to Drive IDs.

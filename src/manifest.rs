@@ -1,0 +1,268 @@
+use super::{ObjectId, Store, MAX_CHUNK};
+use std::io;
+
+const PREFIX: &[u8] = b"vault-file-v1";
+const KEY_CONTEXT: &str = "cryptofile file manifest v1";
+const MAX_CHUNKS: usize = 16;
+/// Maximum plaintext size for the in-memory file API.
+pub const MAX_FILE: usize = MAX_CHUNKS * MAX_CHUNK;
+const HEADER: usize = PREFIX.len() + 16 + 16 + 8 + 8 + 4;
+const ENTRY: usize = 32 + 4;
+
+/// Trusted identity of a file revision, supplied independently at restore time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileVersion {
+    pub vault_id: [u8; 16],
+    pub file_id: [u8; 16],
+    pub generation: u64,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid file manifest")
+}
+
+impl FileVersion {
+    fn header(self, len: usize) -> Vec<u8> {
+        let count = len.div_ceil(MAX_CHUNK);
+        let mut bytes = Vec::with_capacity(HEADER + count * ENTRY);
+        bytes.extend_from_slice(PREFIX);
+        bytes.extend_from_slice(&self.vault_id);
+        bytes.extend_from_slice(&self.file_id);
+        bytes.extend_from_slice(&self.generation.to_le_bytes());
+        bytes.extend_from_slice(&(len as u64).to_le_bytes());
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
+        bytes
+    }
+
+    fn validate(self, bytes: &[u8]) -> io::Result<usize> {
+        let header = bytes.get(..HEADER).ok_or_else(invalid)?;
+        let len = u64::from_le_bytes(header[HEADER - 12..HEADER - 4].try_into().unwrap());
+        let len = usize::try_from(len).map_err(|_| invalid())?;
+        // The bounded total determines the only valid count and chunk sizes.
+        if len > MAX_FILE
+            || header != self.header(len)
+            || bytes.len() != HEADER + len.div_ceil(MAX_CHUNK) * ENTRY
+        {
+            return Err(invalid());
+        }
+        for (i, entry) in bytes[HEADER..].chunks_exact(ENTRY).enumerate() {
+            let expected = (len - i * MAX_CHUNK).min(MAX_CHUNK) as u32;
+            if entry[32..] != expected.to_le_bytes() {
+                return Err(invalid());
+            }
+        }
+        Ok(len)
+    }
+}
+
+impl Store {
+    /// Store immutable chunks, then publish their encrypted manifest. Keep the
+    /// returned ID and version in trusted storage. Use a random per-file key.
+    pub fn put_file(
+        &self,
+        key: &[u8; 32],
+        version: FileVersion,
+        plain: &[u8],
+    ) -> io::Result<ObjectId> {
+        let manifest = self.stage_file(key, version, plain)?;
+        self.put(&blake3::derive_key(KEY_CONTEXT, key), &manifest)
+    }
+
+    fn stage_file(
+        &self,
+        key: &[u8; 32],
+        version: FileVersion,
+        plain: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        if plain.len() > MAX_FILE {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut manifest = version.header(plain.len());
+        for chunk in plain.chunks(MAX_CHUNK) {
+            manifest.extend_from_slice(&self.put(key, chunk)?.0);
+            manifest.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        }
+        Ok(manifest)
+    }
+
+    /// Authenticate and validate the complete manifest before opening any chunks.
+    pub fn restore_file(
+        &self,
+        key: &[u8; 32],
+        version: FileVersion,
+        id: ObjectId,
+    ) -> io::Result<Vec<u8>> {
+        let mut plain = zeroize::Zeroizing::new(Vec::new());
+        self.visit_file(key, version, id, |chunk| {
+            plain.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(std::mem::take(&mut *plain))
+    }
+
+    pub(crate) fn visit_file(
+        &self,
+        key: &[u8; 32],
+        version: FileVersion,
+        id: ObjectId,
+        mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<(usize, Vec<ObjectId>)> {
+        let manifest = self.get(&blake3::derive_key(KEY_CONTEXT, key), id)?;
+        let mut ids = Vec::new();
+        let len = version.validate(&manifest)?;
+
+        for entry in manifest[HEADER..].chunks_exact(ENTRY) {
+            let id = ObjectId(entry[..32].try_into().unwrap());
+            ids.push(id);
+            let chunk = zeroize::Zeroizing::new(self.get(key, id)?);
+            if chunk.len() != u32::from_le_bytes(entry[32..].try_into().unwrap()) as usize {
+                return Err(invalid());
+            }
+            visit(&chunk)?;
+        }
+        Ok((len, ids))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const VERSION: FileVersion = FileVersion {
+        vault_id: [1; 16],
+        file_id: [2; 16],
+        generation: 3,
+    };
+
+    fn file_key() -> [u8; 32] {
+        let mut key = [0; 32];
+        getrandom::getrandom(&mut key).unwrap();
+        key
+    }
+
+    #[test]
+    fn empty_and_multi_chunk_files() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let key = file_key();
+        let empty = store.put_file(&key, VERSION, b"")?;
+        let mut data = vec![42; MAX_CHUNK];
+        data.extend_from_slice(b"tail");
+        let id = store.put_file(&key, VERSION, &data)?;
+        let store = Store::open(dir.path())?;
+        assert!(store.restore_file(&key, VERSION, empty)?.is_empty());
+        assert_eq!(store.restore_file(&key, VERSION, id)?, data);
+        assert!(store.get(&key, id).is_err());
+        assert!(store.restore_file(&file_key(), VERSION, id).is_err());
+        for wrong in [
+            FileVersion {
+                vault_id: [0; 16],
+                ..VERSION
+            },
+            FileVersion {
+                file_id: [0; 16],
+                ..VERSION
+            },
+            FileVersion {
+                generation: 4,
+                ..VERSION
+            },
+        ] {
+            assert!(store.restore_file(&key, wrong, id).is_err());
+        }
+
+        let manifest = store.get(&blake3::derive_key(KEY_CONTEXT, &key), id)?;
+        let mut paths = manifest[HEADER..]
+            .chunks_exact(ENTRY)
+            .map(|e| store.path(ObjectId(e[..32].try_into().unwrap())));
+        let first = paths.next().unwrap();
+        let last = paths.next().unwrap();
+        let original = fs::read(&first)?;
+        fs::copy(&last, &first)?;
+        fs::write(&last, &original)?;
+        assert!(store.restore_file(&key, VERSION, id).is_err());
+        fs::write(&first, &original[..original.len() - 1])?;
+        assert!(store.restore_file(&key, VERSION, id).is_err());
+        fs::remove_file(first)?;
+        assert_eq!(
+            store.restore_file(&key, VERSION, id).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_malformed_manifests_before_missing_chunks() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let key = file_key();
+        let manifest_key = blake3::derive_key(KEY_CONTEXT, &key);
+        let mut valid = store.stage_file(&key, VERSION, b"x")?;
+        let chunk = ObjectId(valid[HEADER..HEADER + 32].try_into().unwrap());
+        valid[HEADER - 12] = 2;
+        valid[HEADER + 32] = 2;
+        let id = store.put(&manifest_key, &valid)?;
+        assert!(store.restore_file(&key, VERSION, id).is_err());
+        fs::remove_file(store.path(chunk))?;
+        let mut sealed = fs::read(store.path(id))?;
+        *sealed.last_mut().unwrap() ^= 1;
+        let forged = ObjectId(*blake3::hash(&sealed).as_bytes());
+        fs::write(store.path(forged), sealed)?;
+        assert_eq!(
+            store
+                .restore_file(&key, VERSION, forged)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        for (offset, replacement) in [
+            (PREFIX.len() - 1, &b"2"[..]),
+            (HEADER - 12, &u64::MAX.to_le_bytes()),
+            (HEADER - 4, &u32::MAX.to_le_bytes()),
+            (HEADER - 4, &0u32.to_le_bytes()),
+            (HEADER + 32, &u32::MAX.to_le_bytes()),
+            (HEADER + 32, &0u32.to_le_bytes()),
+        ] {
+            let mut bad = valid.clone();
+            bad[offset..offset + replacement.len()].copy_from_slice(replacement);
+            let id = store.put(&manifest_key, &bad)?;
+            assert_eq!(
+                store.restore_file(&key, VERSION, id).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        for size in [0, HEADER - 1, valid.len() - 1, valid.len() + 1] {
+            let mut bad = valid.clone();
+            bad.resize(size, 0);
+            assert!(VERSION.validate(&bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_update_keeps_prior_version() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let key = file_key();
+        assert!(store
+            .put_file(&key, VERSION, &vec![0; MAX_FILE + 1])
+            .is_err());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        let old = store.put_file(&key, VERSION, b"first")?;
+        let next = FileVersion {
+            generation: 4,
+            ..VERSION
+        };
+        // Stop after writing new chunks, before publishing the new manifest.
+        drop(store.stage_file(&key, next, b"second")?);
+        drop(store);
+        let store = Store::open(dir.path())?;
+        assert_eq!(store.restore_file(&key, VERSION, old)?, b"first");
+        let new = store.put_file(&key, next, b"second")?;
+        fs::write(store.path(new), b"partial")?;
+        assert!(store.restore_file(&key, next, new).is_err());
+        assert_eq!(store.restore_file(&key, VERSION, old)?, b"first");
+        Ok(())
+    }
+}
