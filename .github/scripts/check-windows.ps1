@@ -40,6 +40,7 @@ public static class Preview {
         uint edge=GetPixel(dc,x,child.bottom-10);
         if(edge==0 || edge==0xffffffff) { Detail+=" bottom edge x="+x+" value="+edge; return false; }
       }
+      if (!content) Detail+=" uniform surface";
       return content;
     } finally {ReleaseDC(view,dc);}
   }
