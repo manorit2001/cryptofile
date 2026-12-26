@@ -16,12 +16,15 @@ jobs:
       - name: Prepare unsigned device build
         run: |
           rustup target add aarch64-apple-ios
-          cargo fetch --locked --target aarch64-apple-ios
+          cargo fetch --locked
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - name: Compile and link the Core NFC adapter
         working-directory: client
         run: |
           flutter pub get --enforce-lockfile
-          flutter build ios --release --no-codesign --no-pub
+          flutter build ios --release --no-codesign --no-pub -v > "$RUNNER_TEMP/ios.log" 2>&1 || {
+            grep -Ei 'error:|fatal:|failed to|command not found|CMake Error|curl:|No such file' "$RUNNER_TEMP/ios.log" | tail -40
+            exit 1
+          }
           nm -gU build/ios/iphoneos/Runner.app/Runner | grep '_vault_request_at$'
