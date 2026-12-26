@@ -9,34 +9,32 @@ with Linux and macOS desktop support planned. Google Drive is a redundant
 encrypted replica. Local access must survive loss of connectivity and loss of
 the Google account. Recovery must work without an app vendor or paid service.
 
-**Prototype only. Use disposable data.** The only implemented component is
-the Rust chunk store in src/lib.rs. There is no executable, key custody,
-manifest, sync, redundancy, device enrolment or UI yet. No external audit.
-README.md describes the exact experimental chunk encoding. Cargo.lock is
-tracked. The repository's existing LICENSE applies.
+**Prototype only. Use disposable data.** No independent security review or
+stable format. Keep keys, personal data and real vaults outside Git.
 
-Run on stable Rust with a C compiler, rustfmt and Clippy.
+| Phase | Implemented | Open gates |
+|---|---|---|
+| 0 | Encrypted immutable chunks and corruption tests | Real storage faults and power loss |
+| 1 | File manifests, signed encrypted flat snapshots, immutable history, offline CLI and backup | Large histories, portable migration fixtures, nested metadata, durable independent checkpoints |
+| 2 | Wrapped recovery keys, PRF adapter interface, approval codes, signed device grants, paired offline restore and key rotation primitives | Hardware PRF, protected credential storage, device management UI, revocation and recovery drills on hardware |
+| 3 | Persistent upload/download queue, Drive HTTP transport, mock failure tests, conflict detection and pinned history checks | System OAuth, authenticated remote discovery, conflict resolution, background scheduling and live cross-client recovery |
+| 4 | Ciphertext parity and staged repair, verified backup, retention and scrub helpers, publication pause | Independent layout storage, scheduling, review workflow, capacity and power measurements |
+| 5 | Flutter browser, backup-key confirmation, history, restore, verification, note capture, idle lock, Rust FFI and CLI | Platform file pickers, hardware unlock, Apple integration, media capture and physical device tests |
 
-    cargo fmt --check
-    cargo clippy --locked --all-targets -- -D warnings
-    cargo test --locked
+See [README.md](README.md) and [the audit](docs/audit.md) for the tested scope.
+Linux passed 21 Rust tests, formatting and strict Clippy. Flutter analysis,
+five host tests and one Android emulator integration test passed. The debug
+APK contains ARM64 and x86-64 libraries. Remote CI and physical devices were
+not verified. The roadmap below retains the full acceptance criteria.
 
-Linux passed three tests covering reopen, distinct writes, wrong keys,
-tampering including recalculated digests, truncation and size limits.
-CI is configured for Linux, Windows and macOS. Verify actual runs separately.
-Prefer WSL2 for core development and native Windows for TPM, WebAuthn and
-Flutter integration. Apple builds and hardware testing require macOS/Xcode
-and real devices. Never put credentials, real vaults or personal test data in Git.
+    cargo fmt --all --check
+    cargo clippy --workspace --locked --all-targets -- -D warnings
+    cargo test --workspace --locked
 
-**Next PR: authenticated single-file manifest and restore to memory.**
-Define a bounded versioned codec and a test-only random file key fixture.
-Bind vault ID, file ID, generation, total byte length and ordered chunk IDs
-with lengths. Authenticate the entire manifest under a separate key before
-following references. Reject unknown versions, arithmetic overflow, oversized
-counts, missing, swapped or truncated data. Include empty and multi-chunk
-fixtures. Prove an interrupted new version leaves the prior one readable.
-Keep this change offline. No production key persistence or deletion API.
-Follow with an independent restore CLI and crash-consistency tests.
+**Next PR: independent trusted checkpoints.** Bind a verified vault identity,
+epoch and reviewed heads to protected platform storage. Check before listing,
+writing and syncing. Exercise rollback, reinstall, offline pairing and explicit
+recovery from older backups. The current caller-supplied pins are optional.
 
 ## Boundaries and design decisions
 
@@ -72,7 +70,7 @@ disk full, permission errors, concurrent writers and power loss.
 
 ### 1. Local repository and independent recovery
 
-Implement the next PR above. Then introduce encrypted directory manifests
+Extend encrypted directory manifests
 for names, metadata, thumbnails and search data. Use opaque object IDs.
 Stage immutable chunks first, verify them, then publish a signed, encrypted
 snapshot referencing its parents and device identity. Commit local state

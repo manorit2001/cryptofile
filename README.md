@@ -2,8 +2,13 @@
 
 See [PLAN.md](PLAN.md) for the full design, release gates and next task.
 
-Experimental Rust library for a local-first encrypted vault. Use synthetic data only.
-No stable format, key recovery, cloud client, usable app or independent audit yet.
+Experimental local-first vault with a Rust core, offline recovery CLI and Flutter
+client. **Use synthetic data only.** Formats may change. Hardware key support,
+live Google authorization and independent security review are outstanding.
+
+- [Build and exercise the Flutter client](docs/client.md)
+- [Create, back up and restore a repository](docs/recovery.md)
+- [Keys and pairing](docs/keys.md) · [Drive transport](docs/sync.md) · [Parity](docs/redundancy.md)
 
 ## Develop
 
@@ -18,9 +23,9 @@ and Clippy and a native C compiler.
 Keep Cargo.lock under review. For format changes add cross-version fixtures
 and document recovery implications before merging.
 
-## Current boundary
+## Chunk storage
 
-Store accepts byte slices up to 4 MiB and a caller-owned random 32-byte file key.
+`Store::put` accepts byte slices up to 4 MiB and a caller-owned random 32-byte file key.
 It accepts no source file path, never traverses user folders and offers no
 update or delete method. Each write produces a fresh ciphertext object.
 Layout is ASCII vault-chunk-v1, 24 random nonce bytes, XChaCha20-Poly1305
@@ -34,20 +39,29 @@ OS, malware, the account owner or a cloud provider. No protection against a
 hostile local filesystem or unlocked process compromise. No guaranteed memory
 erasure. Directory durability after power loss needs platform testing.
 
-## Next milestones and acceptance criteria
+## Single-file restore (experimental v1)
 
-1. Authenticated manifests binding ordered chunk IDs, length, vault, file and
-   generation. Test missing, reordered and replayed chunks and interrupted writes.
-   Recover an older snapshot into a fresh directory with an independent CLI.
-2. Verify YubiKey PRF support per platform. Test independent recovery and
-   verified device pairing before importing real files. Google login must never
-   unlock data. No silent downgrade to authentication-only credentials.
-3. Add Google Drive OAuth with drive.file, resumable create-only uploads and
-   verified downloads. Publish manifests last. Preserve concurrent branches.
-   Never propagate deletes automatically. Track full offline coverage per
-   committed snapshot. Keep a separate disconnected or immutable backup.
-4. Add optional local parity over ciphertext. Test repair and failed repair
-   against authenticated IDs. Same-device parity cannot survive device loss.
-5. Flutter clients for Android, iOS/iPadOS and desktop. Use explicit picker
-   imports, app-private storage and separate export locations. No broad storage
-   permissions, source mutation or remote wipe. Verify restore in airplane mode.
+`Store::put_file` writes up to 64 MiB in 4 MiB chunks, then stores an encrypted
+manifest in the same chunk envelope. The manifest key is derived from the
+random file key using `blake3::derive_key` with context `cryptofile file manifest v1`.
+Keep the returned manifest ID, expected `FileVersion` and file key separately
+in trusted storage. `Store::restore_file` authenticates and validates the
+manifest before reading chunks and returns the complete file in memory.
+
+Manifest plaintext, in order (all integers little-endian):
+
+- ASCII `vault-file-v1`, 16-byte vault ID, 16-byte file ID, generation (u64),
+  total plaintext bytes (u64), chunk count (u32).
+- Zero to 16 ordered entries: raw 32-byte object ID and plaintext length (u32).
+  Only the last chunk can be short. Empty files have no entries.
+
+Existing chunk objects are unchanged. A chunk alone carries no file identity
+or ordering. Interrupted writes can leave unreferenced objects. There is no
+persistent latest-version pointer: accepting an older ID and version from
+untrusted storage could silently restore old data.
+
+## Readiness
+
+See [the assessment](docs/audit.md) for local measurements and unresolved
+risks. The [phase checklist](PLAN.md) tracks the remaining release gates.
+No production deployment, automatic cleanup or real-data migration is supported.
