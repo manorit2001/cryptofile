@@ -45,10 +45,31 @@ flutter test --dart-define="VAULT_CLI=$cli" --dart-define="VAULT_LIBRARY=$lib"
 flutter run --release -d linux --dart-define="VAULT_LIBRARY=$lib"
 ```
 
-On Windows use PowerShell, set `$cli = (Resolve-Path target/release/vault.exe).Path`
-after building, and use `-d windows`. Without `VAULT_CLI`, the real CLI test is
-skipped. Use a release build for manual evaluation; debug tools can inspect
-widget state. Never pass a recovery key as a build option.
+## Windows x64 preview
+
+Open **Actions → Core checks** on the preview branch. Check the Rust jobs and
+both Flutter jobs for the same commit. Download `cryptofile-windows-x64` from
+that run within seven days. Extract the entire ZIP into a trusted local folder
+and launch `cryptofile.exe`. Keep `data`, `flutter_windows.dll` and
+`vault_bridge.dll` beside it. The included `vault.exe` runs the offline CLI.
+The app loads its bridge from its own directory. The preview is unsigned and
+requires the Microsoft Visual C++ x64 runtime. No Flutter or Rust SDK is needed.
+
+To reproduce from source in PowerShell with the Windows Flutter toolchain:
+
+```powershell
+cargo build --release --workspace --locked
+$bin = (Resolve-Path target/release).Path
+cd client
+flutter pub get --enforce-lockfile
+flutter test --dart-define=REQUIRE_TRANSPORTS=true "--dart-define=VAULT_CLI=$bin\vault.exe" "--dart-define=VAULT_LIBRARY=$bin\vault_bridge.dll"
+flutter build windows --release
+Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Release
+```
+
+For a smoke test, create a fresh vault under a local, non-synced parent folder.
+Capture a synthetic note, lock, reopen, verify and export it to a new path outside
+the vault. Compare the exported text. Never pass a recovery key as a build option.
 
 ## Workflow
 
