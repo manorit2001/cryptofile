@@ -94,13 +94,13 @@ pub struct Repository {
     header: Vec<u8>,
 }
 fn private_root(root: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(root)?;
     }
-    builder.create(root)?;
+    #[cfg(not(unix))]
+    fs::create_dir(root)?;
     fs::create_dir(root.join("refs"))?;
     Ok(())
 }
