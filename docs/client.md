@@ -140,4 +140,12 @@ request to the owner and compare the full confirmation code on a trusted channel
 The owner approves with fresh hardware verification. Keep the returned grant to
 reopen the copy on that Windows account. DPAPI protects the local device key;
 it does not isolate other processes running as that user. A grant shares the
-vault epoch key, even though the UI reads one pinned snapshot. Peer export streams to a fresh path. There is no integrated rotation or revocation workflow yet.
+vault epoch key, even though the UI reads one pinned snapshot. Peer export streams to a fresh path.
+
+To revoke all peer grants for future data, select the sole current head and
+create a new vault copy under fresh keys. Only current files transfer. Stop
+writing to the original: previous grants still work there and on old backups.
+Keep the same hardware keys and optional recovery secret. Complete another
+backup drill, reconnect Drive and approve only the intended peers in the new
+copy. A failed operation can leave a partial directory; retry with a new
+destination.
