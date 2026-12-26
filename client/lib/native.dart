@@ -7,7 +7,12 @@ import 'package:ffi/ffi.dart';
 
 import 'vault.dart';
 
-const libraryPath = String.fromEnvironment('VAULT_LIBRARY');
+const _configuredLibrary = String.fromEnvironment('VAULT_LIBRARY');
+final libraryPath = Platform.isWindows && _configuredLibrary.isEmpty
+    ? File(
+        Platform.resolvedExecutable,
+      ).parent.uri.resolve('vault_bridge.dll').toFilePath()
+    : _configuredLibrary;
 DynamicLibrary _library() => DynamicLibrary.open(
   Platform.isAndroid ? 'libvault_bridge.so' : libraryPath,
 );

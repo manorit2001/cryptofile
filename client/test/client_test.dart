@@ -129,6 +129,13 @@ void main() {
     },
   );
 
+  if (const bool.fromEnvironment('REQUIRE_TRANSPORTS')) {
+    test('both release transports are available', () {
+      expect(supported, isTrue);
+      expect(nativeAvailable, isTrue);
+    });
+  }
+
   for (final (label, transport, enabled) in [
     ('CLI', send, supported),
     ('FFI', nativeRequest, nativeAvailable),
