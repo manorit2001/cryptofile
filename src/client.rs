@@ -1,5 +1,6 @@
 //! Shared, bounded request handler for Flutter and the recovery executable.
 mod peer;
+mod settings;
 use crate::{
     repository::{hex, parse_id, Repository},
     ObjectId, MAX_FILE,
@@ -7,6 +8,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
+pub use settings::{configured, valid_rp};
 use std::{
     fs::File,
     io::{self, Write},
@@ -189,6 +191,10 @@ pub fn dispatch_guarded(
 
 /// Platform key storage. Neither the credential nor the device secret enters Dart.
 pub trait Custody {
+    /// Atomically replace mutable configuration. Device keys remain create-only.
+    fn replace_settings(&self, _name: &str, _bytes: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn load(&self, name: &str) -> io::Result<Zeroizing<Vec<u8>>>;
     fn save(&self, name: &str, bytes: &[u8]) -> io::Result<()>;
     fn remove(&self, name: &str) -> io::Result<()>;
@@ -212,6 +218,58 @@ pub fn dispatch_host_with_power(
     custody: Option<&dyn Custody>,
     check: impl Fn() -> io::Result<()>,
     on_ac: bool,
+) -> io::Result<Value> {
+    dispatch_configured(root, input, hardware, trusted, custody, check, on_ac, None)
+}
+
+pub fn dispatch_with_settings(
+    root: &Path,
+    input: &[u8],
+    adapter: &mut dyn crate::repository::Authenticator,
+    base: &Path,
+    store: &dyn Custody,
+    check: impl Fn() -> io::Result<()>,
+    on_ac: bool,
+) -> io::Result<Value> {
+    if input.len() > MAX_REQUEST {
+        return Err(invalid());
+    }
+    let settings = settings::Settings::load(store)?;
+    #[derive(Deserialize)]
+    struct Operation<'a> {
+        op: &'a str,
+    }
+    match serde_json::from_slice::<Operation>(input)?.op {
+        "get-config" => return Ok(settings.public()),
+        "save-config" => {
+            check()?;
+            return settings.save(store, input);
+        }
+        _ => {}
+    }
+    let hardware = (!settings.rp.is_empty()).then_some((settings.rp.as_str(), adapter));
+    dispatch_configured(
+        root,
+        input,
+        hardware,
+        Some(base),
+        Some(store),
+        check,
+        on_ac,
+        settings.google(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_configured(
+    root: &Path,
+    input: &[u8],
+    hardware: Option<(&str, &mut dyn crate::repository::Authenticator)>,
+    trusted: Option<&Path>,
+    custody: Option<&dyn Custody>,
+    check: impl Fn() -> io::Result<()>,
+    on_ac: bool,
+    drive_config: Option<(&str, &str)>,
 ) -> io::Result<Value> {
     if input.len() > MAX_REQUEST || !root.is_absolute() {
         return Err(invalid());
@@ -244,9 +302,6 @@ pub fn dispatch_host_with_power(
             .filter(|p| p.is_absolute())
             .ok_or_else(invalid)
     };
-    let drive_config = option_env!("CRYPTOFILE_GOOGLE_CLIENT_ID")
-        .filter(|s| !s.is_empty())
-        .zip(option_env!("CRYPTOFILE_GOOGLE_CLIENT_SECRET").filter(|s| !s.is_empty()));
     let drive_access = |repo: &Repository| {
         let store = custody.ok_or(io::ErrorKind::Unsupported)?;
         let (client_id, client_secret) = drive_config.ok_or(io::ErrorKind::Unsupported)?;

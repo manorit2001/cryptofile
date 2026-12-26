@@ -4,9 +4,8 @@ Create a Google OAuth **Desktop app** client and enable the Google Drive API. `o
 
 The returned refresh token must be protected by the caller in an appropriate secure credential store; this module does not persist or log credentials. Call `oauth::refresh` to obtain an access token when needed. Desktop client secrets are not confidential. Google may restrict refresh-token issuance or require the application to pass verification.
 
-The Windows build reads `CRYPTOFILE_GOOGLE_CLIENT_ID` and
-`CRYPTOFILE_GOOGLE_CLIENT_SECRET` at Rust compile time. Both are distributed
-with the desktop executable. Use only desktop client values, never a web-server
+Enter the Google Desktop client ID and secret in the app's settings before
+connecting. Windows protects these settings with current-user DPAPI. Use only desktop client values, never a web-server
 secret or a user token. Without them the Drive controls stay disabled. Connect
 opens the system browser only on request. Tokens are stored under per-user
 Windows DPAPI. Disconnect removes the local token; revoke the Google permission

@@ -42,7 +42,7 @@ fn valid(s: &str) -> bool {
 }
 
 impl Config<'_> {
-    fn validate(self) -> Result<(), Error> {
+    pub(crate) fn validate(self) -> Result<(), Error> {
         if valid(self.client_id)
             && self.client_id.ends_with(".apps.googleusercontent.com")
             && valid(self.client_secret)

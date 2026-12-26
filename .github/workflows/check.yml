@@ -3,23 +3,7 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
-  preview-config:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Validate manual preview configuration
-        if: github.event_name == 'workflow_dispatch'
-        shell: pwsh
-        env:
-          CRYPTOFILE_PREVIEW_SHA: ${{ vars.CRYPTOFILE_PREVIEW_SHA }}
-          CRYPTOFILE_RP_ID: ${{ vars.CRYPTOFILE_RP_ID }}
-          CRYPTOFILE_GOOGLE_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_CLIENT_ID }}
-          CRYPTOFILE_GOOGLE_CLIENT_SECRET: ${{ vars.CRYPTOFILE_GOOGLE_CLIENT_SECRET }}
-        run: ./.github/scripts/check-config.ps1
   verify:
-    needs: preview-config
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +18,6 @@ jobs:
       - run: cargo +stable clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo +stable test --workspace --locked
   flutter:
-    needs: preview-config
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -54,10 +37,6 @@ jobs:
           flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true --dart-define="VAULT_CLI=$GITHUB_WORKSPACE/target/release/vault" --dart-define="VAULT_LIBRARY=$GITHUB_WORKSPACE/target/release/libvault_bridge.so"
   windows-preview:
     needs: [verify, flutter]
-    env:
-      CRYPTOFILE_RP_ID: ${{ vars.CRYPTOFILE_RP_ID }}
-      CRYPTOFILE_GOOGLE_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_CLIENT_ID }}
-      CRYPTOFILE_GOOGLE_CLIENT_SECRET: ${{ vars.CRYPTOFILE_GOOGLE_CLIENT_SECRET }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
@@ -94,7 +73,7 @@ jobs:
           & ..\.github\scripts\check-windows.ps1 -Directory $dir
           flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true "--dart-define=VAULT_CLI=$dir\vault.exe" "--dart-define=VAULT_LIBRARY=$dir\vault_bridge.dll"
       - uses: actions/upload-artifact@v6
-        if: github.event_name == 'workflow_dispatch' && vars.CRYPTOFILE_PREVIEW_SHA == github.sha
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview/windows-desktop' && github.event.repository.private == true
         with:
           name: cryptofile-windows-x64
           # upload-artifact creates the download ZIP itself.

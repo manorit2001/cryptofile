@@ -2,7 +2,6 @@
 param([Parameter(Mandatory)][string]$Archive)
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required' }
-& (Join-Path $PSScriptRoot 'check-config.ps1') -LocalBuild
 foreach ($tool in 'cargo', 'flutter') {
   if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Missing tool: $tool" }
 }

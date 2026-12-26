@@ -39,20 +39,12 @@ fn client(root: &Path, input: &[u8], generation: u64) -> std::io::Result<serde_j
         )
         .join("Cryptofile/checkpoints-v2");
         let mut usb = prf::Usb::default();
-        let hardware = option_env!("CRYPTOFILE_RP_ID")
-            .filter(|rp| !rp.is_empty())
-            .map(|rp| {
-                (
-                    rp,
-                    &mut usb as &mut dyn vault_core::repository::Authenticator,
-                )
-            });
-        vault_core::client::dispatch_host_with_power(
+        vault_core::client::dispatch_with_settings(
             root,
             input,
-            hardware,
-            Some(&base),
-            Some(&custody::Windows),
+            &mut usb,
+            &base,
+            &custody::Windows,
             check,
             power::on_ac_power(),
         )
@@ -62,10 +54,17 @@ fn client(root: &Path, input: &[u8], generation: u64) -> std::io::Result<serde_j
 }
 use zeroize::Zeroize;
 
-/// Build configuration only. No hardware probe or assertion is performed.
+/// Current user configuration only. No hardware probe or assertion is performed.
 #[no_mangle]
 pub extern "C" fn vault_prf_configured() -> bool {
-    cfg!(windows) && option_env!("CRYPTOFILE_RP_ID").is_some_and(|s| !s.is_empty())
+    #[cfg(windows)]
+    {
+        vault_core::client::configured(&custody::Windows)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// # Safety

@@ -16,24 +16,7 @@ fn hash(bytes: &[u8]) -> ring::digest::Digest {
     digest(&SHA256, bytes)
 }
 fn client_data(rp: &str, challenge: &[u8; 32], create: bool) -> io::Result<Vec<u8>> {
-    if rp.len() > 253
-        || !rp.contains('.')
-        || rp.split('.').any(|s| {
-            s.is_empty()
-                || s.len() > 63
-                || s.starts_with('-')
-                || s.ends_with('-')
-                || !s
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-        || rp
-            .rsplit('.')
-            .next()
-            .unwrap()
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-    {
+    if !vault_core::client::valid_rp(rp) {
         return Err(reject());
     }
     Ok(serde_json::to_vec(
