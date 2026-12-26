@@ -24,7 +24,7 @@ with `scripts/mobile-fido.sh`. Their initial download requires network access.
 Enable the Near Field Communication Tag Reading capability in the Apple
 App ID and signing profile. Runner uses the TAG entitlement and lists FIDO
 AID `A0000006472F0001`; no WebAuthn associated domain is required for NFC.
-The Rust build uses `cargo build --frozen` (locked and offline), combines the resulting
+The Rust build uses `cargo rustc --lib --crate-type staticlib --frozen` (locked and offline), combines the resulting
 static archives with `lipo`, and links the archive into the app. Cargo build
 outputs stay in Xcode's target temporary directory. The linker retains the FFI
 entry points used by Dart; there is no separately distributed Rust dylib.

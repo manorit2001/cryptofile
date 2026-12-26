@@ -21,7 +21,7 @@ for arch in ${ARCHS:?}; do
         export CRYPTOFILE_FIDO_LIB="$prefix/lib"
         features="--features=ctap2"
     fi
-    cargo build $features --frozen -p vault-bridge --release --target "$target"
+    cargo rustc --lib --crate-type staticlib $features --frozen -p vault-bridge --release --target "$target"
     set -- "$@" "$CARGO_TARGET_DIR/$target/release/libvault_bridge.a"
 done
 xcrun lipo -create "$@" -output "${SCRIPT_OUTPUT_FILE_0:?}"
