@@ -14,6 +14,10 @@ foreach(pair "ARC4RANDOM_BUF;arc4random_buf;stdlib.h" "ASPRINTF;asprintf;stdio.h
   list(GET pair 2 header)
   check_symbol_exists(${symbol} ${header} HAVE_${name})
 endforeach()
+# The iOS SDK ships endian.h without be16toh. Use libfido2's Apple macros.
+if(APPLE)
+  set(HAVE_ENDIAN_H FALSE)
+endif()
 get_cmake_property(vars VARIABLES)
 foreach(var ${vars})
   if(var MATCHES "^HAVE_" AND ${var})
