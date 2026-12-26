@@ -23,8 +23,8 @@ jobs:
         working-directory: client
         run: |
           flutter pub get --enforce-lockfile
-          flutter build ios --release --no-codesign --no-pub -v > "$RUNNER_TEMP/ios.log" 2>&1 || {
-            grep -Ei 'error:|fatal:|failed to|command not found|CMake Error|curl:|No such file' "$RUNNER_TEMP/ios.log" | tail -40
-            exit 1
-          }
-          nm -gU build/ios/iphoneos/Runner.app/Runner | grep '_vault_request_at$'
+          flutter build ios --release --config-only --no-codesign --no-pub
+          xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          nm -gU "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app/Runner" | grep '_vault_request_at$'
