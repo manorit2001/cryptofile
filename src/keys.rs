@@ -149,6 +149,9 @@ fn signing(master: &Key) -> SigningKey {
     SigningKey::from_bytes(&derive("cryptofile admin signing v1", master))
 }
 impl Slot {
+    pub(crate) fn prf_mode(&self) -> io::Result<PrfMode> {
+        self.credential.as_ref().map(|c| c.mode).ok_or_else(invalid)
+    }
     pub(crate) fn credential_id(&self) -> io::Result<&[u8]> {
         self.credential
             .as_ref()

@@ -6,6 +6,8 @@ use std::{
     path::Path,
     ptr,
 };
+#[cfg(feature = "ctap2")]
+pub mod ctap2;
 #[cfg(windows)]
 mod custody;
 #[cfg(any(windows, test))]
@@ -32,24 +34,45 @@ fn client(root: &Path, input: &[u8], generation: u64) -> std::io::Result<serde_j
         }
     };
     check()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "ctap2")))]
     {
+        #[cfg(windows)]
         let base = std::path::PathBuf::from(
             std::env::var_os("LOCALAPPDATA").ok_or(std::io::ErrorKind::NotFound)?,
         )
         .join("Cryptofile/checkpoints-v2");
+        #[cfg(target_os = "linux")]
+        let base = std::env::home_dir()
+            .filter(|p| p.is_absolute())
+            .ok_or(std::io::ErrorKind::NotFound)?
+            .join(".local/state/cryptofile/checkpoints-v2");
+        let mut host = vault_core::client::HardwareHost {
+            direct: None,
+            webauthn: None,
+            custody: None,
+        };
+        #[cfg(windows)]
         let mut usb = prf::Usb::default();
-        vault_core::client::dispatch_with_settings(
-            root,
-            input,
-            &mut usb,
-            &base,
-            &custody::Windows,
-            check,
-            power::on_ac_power(),
-        )
+        #[cfg(windows)]
+        {
+            host.webauthn = Some(&mut usb);
+            host.custody = Some(&custody::Windows);
+        }
+        #[cfg(feature = "ctap2")]
+        let mut select = |prompt: &str| ctap2::desktop::select(prompt, &check);
+        #[cfg(feature = "ctap2")]
+        let mut direct = ctap2::Direct::new(&mut select);
+        #[cfg(feature = "ctap2")]
+        if ctap2::desktop::available() {
+            host.direct = Some(&mut direct);
+        }
+        #[cfg(windows)]
+        let ac = power::on_ac_power();
+        #[cfg(not(windows))]
+        let ac = false;
+        vault_core::client::dispatch_with_settings(root, input, host, &base, check, ac)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "ctap2"))))]
     vault_core::client::dispatch_guarded(root, input, None, None, check)
 }
 use zeroize::Zeroize;

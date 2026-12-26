@@ -258,6 +258,18 @@ impl Repository {
         publish(&root.join(HARDWARE), &bytes)?;
         Ok(secret)
     }
+    pub(crate) fn hardware_mode(root: &Path) -> io::Result<crate::keys::PrfMode> {
+        let (name, bytes) = read_header(root)?;
+        if name != HARDWARE {
+            return Err(invalid());
+        }
+        let h = HardwareHeader::decode(&bytes)?;
+        let mode = h.primary.slot.prf_mode()?;
+        if mode != h.backup.slot.prf_mode()? {
+            return Err(invalid());
+        }
+        Ok(mode)
+    }
     pub fn open_hardware(
         root: &Path,
         rp: &str,

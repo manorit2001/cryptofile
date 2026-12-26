@@ -17,6 +17,9 @@ jobs:
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo +stable test --workspace --locked
+      - name: Check direct CTAP2 with system libfido2 (offline assertions)
+        if: runner.os == 'Linux'
+        run: cargo +stable test --locked -p vault-bridge --features ctap2
   flutter:
     runs-on: ubuntu-latest
     steps:

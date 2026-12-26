@@ -215,47 +215,75 @@ pub fn dispatch_host_with_power(
     check: impl Fn() -> io::Result<()>,
     on_ac: bool,
 ) -> io::Result<Value> {
-    dispatch_configured(root, input, hardware, trusted, custody, check, on_ac, None)
+    dispatch_configured(
+        root,
+        parse_request(root, input)?,
+        hardware,
+        trusted,
+        custody,
+        check,
+        on_ac,
+        None,
+    )
 }
 
+fn parse_request<'a>(root: &Path, input: &'a [u8]) -> io::Result<(Request<'a>, usize)> {
+    if input.len() > MAX_REQUEST || !root.is_absolute() {
+        return Err(invalid());
+    }
+    Ok((
+        serde_json::from_slice(input).map_err(|_| invalid())?,
+        input.len(),
+    ))
+}
+pub struct HardwareHost<'a> {
+    pub direct: Option<&'a mut dyn crate::repository::Authenticator>,
+    pub webauthn: Option<&'a mut dyn crate::repository::Authenticator>,
+    pub custody: Option<&'a dyn Custody>,
+}
 pub fn dispatch_with_settings(
     root: &Path,
     input: &[u8],
-    adapter: &mut dyn crate::repository::Authenticator,
+    host: HardwareHost<'_>,
     base: &Path,
-    store: &dyn Custody,
     check: impl Fn() -> io::Result<()>,
     on_ac: bool,
 ) -> io::Result<Value> {
-    if input.len() > MAX_REQUEST {
-        return Err(invalid());
+    use crate::keys::{PrfMode, CTAP2_RP_ID};
+    let (req, size) = parse_request(root, input)?;
+    let drive = host.custody.and_then(|_| crate::oauth::desktop_client());
+    let legacy = || {
+        host.custody
+            .map(settings::legacy_rp)
+            .transpose()
+            .map(Option::flatten)
+    };
+    let direct = host.direct.filter(|a| a.mode() == PrfMode::Ctap2HmacSecret);
+    if req.op == "get-config" {
+        let enrollment = direct.is_some();
+        let unlock = enrollment || (host.webauthn.is_some() && legacy()?.is_some());
+        return Ok(
+            json!({"ok":true,"hardware_available":unlock,"drive_available":drive.is_some(),"google_configured":drive.is_some(),"enrollment_available":enrollment}),
+        );
     }
-    #[derive(Deserialize)]
-    struct Operation<'a> {
-        op: &'a str,
-    }
-    let op = serde_json::from_slice::<Operation>(input)?.op;
-    let rp = settings::legacy_rp(store)?;
-    let drive = crate::oauth::desktop_client();
-    match op {
-        "get-config" => {
-            return Ok(
-                json!({"ok":true,"hardware_available":rp.is_some(),"drive_available":drive.is_some(),"google_configured":drive.is_some(),"enrollment_available":false}),
-            )
-        }
-        "save-config" => return Err(io::ErrorKind::Unsupported.into()),
-        _ => {}
-    }
-    let hardware = rp
-        .as_deref()
-        .filter(|_| op != "init")
-        .map(|rp| (rp, adapter));
+    let rp;
+    let hardware = if req.hardware.is_none() {
+        None
+    } else if req.op == "init" || Repository::hardware_mode(root)? == PrfMode::Ctap2HmacSecret {
+        Some((CTAP2_RP_ID, direct.ok_or(io::ErrorKind::Unsupported)?))
+    } else {
+        rp = legacy()?.ok_or(io::ErrorKind::Unsupported)?;
+        Some((
+            rp.as_str(),
+            host.webauthn.ok_or(io::ErrorKind::Unsupported)?,
+        ))
+    };
     dispatch_configured(
         root,
-        input,
+        (req, size),
         hardware,
         Some(base),
-        Some(store),
+        host.custody,
         check,
         on_ac,
         drive,
@@ -265,7 +293,7 @@ pub fn dispatch_with_settings(
 #[allow(clippy::too_many_arguments)]
 fn dispatch_configured(
     root: &Path,
-    input: &[u8],
+    (req, size): (Request<'_>, usize),
     hardware: Option<(&str, &mut dyn crate::repository::Authenticator)>,
     trusted: Option<&Path>,
     custody: Option<&dyn Custody>,
@@ -273,10 +301,6 @@ fn dispatch_configured(
     on_ac: bool,
     drive_config: Option<&str>,
 ) -> io::Result<Value> {
-    if input.len() > MAX_REQUEST || !root.is_absolute() {
-        return Err(invalid());
-    }
-    let req: Request = serde_json::from_slice(input).map_err(|_| invalid())?;
     if req.offline_restore
         && !matches!(
             req.op,
@@ -376,11 +400,7 @@ fn dispatch_configured(
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     if matches!(req.op, "peer-request" | "peer-list" | "peer-export") {
-        if input.len() > 32768
-            || req.hardware.is_some()
-            || req.secret.is_some()
-            || req.session.is_some()
-        {
+        if size > 32768 || req.hardware.is_some() || req.secret.is_some() || req.session.is_some() {
             return Err(invalid());
         }
         return peer::operate(
@@ -466,7 +486,7 @@ fn dispatch_configured(
         return Ok(json!({"ok":true,"snapshot":hex(id)}));
     }
     if req.op == "approve" {
-        if input.len() > 32768 || !matches!(req.hardware, Some("primary" | "backup")) {
+        if size > 32768 || !matches!(req.hardware, Some("primary" | "backup")) {
             return Err(invalid());
         }
         let request: crate::keys::Request = peer::decode(req.data.ok_or_else(invalid)?)?;

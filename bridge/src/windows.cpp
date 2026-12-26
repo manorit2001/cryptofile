@@ -124,3 +124,33 @@ extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
   if (a) api.free_assertion(a);
   return FAILED(hr) ? failure(hr) : status;
 }
+
+#ifdef CRYPTOFILE_CTAP2
+#include <wincred.h>
+// Keep the PIN out of Flutter state, the command line and credential storage.
+extern "C" int vault_ctap_pin(const wchar_t* prompt, unsigned char* out) {
+  HWND owner = GetForegroundWindow();
+  DWORD pid = 0;
+  if (!owner || !GetWindowThreadProcessId(owner, &pid) || pid != GetCurrentProcessId())
+    return 0;
+  CREDUI_INFOW info = {};
+  info.cbSize = sizeof(info);
+  info.hwndParent = owner;
+  info.pszCaptionText = L"Cryptofile security key";
+  info.pszMessageText = prompt;
+  wchar_t user[CREDUI_MAX_USERNAME_LENGTH + 1] = L"Security key";
+  wchar_t pin[65] = {};
+  BOOL save = FALSE;
+  DWORD result = CredUIPromptForCredentialsW(&info, L"Cryptofile USB key", nullptr,
+      0, user, ARRAYSIZE(user), pin, ARRAYSIZE(pin), &save,
+      CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_ALWAYS_SHOW_UI |
+      CREDUI_FLAGS_DO_NOT_PERSIST | CREDUI_FLAGS_KEEP_USERNAME);
+  int n = 0;
+  if (result == NO_ERROR)
+    n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, pin, -1,
+                            reinterpret_cast<char*>(out), 64, nullptr, nullptr);
+  SecureZeroMemory(pin, sizeof(pin));
+  SecureZeroMemory(user, sizeof(user));
+  return n > 0 ? n - 1 : 0;
+}
+#endif
