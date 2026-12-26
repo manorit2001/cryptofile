@@ -45,7 +45,7 @@ impl FileVersion {
         {
             return Err(invalid());
         }
-        for (i, entry) in bytes[HEADER..].chunks_exact(ENTRY).enumerate() {
+        for (i, entry) in bytes[HEADER..].as_chunks::<ENTRY>().0.iter().enumerate() {
             let expected = (len - i * MAX_CHUNK).min(MAX_CHUNK) as u32;
             if entry[32..] != expected.to_le_bytes() {
                 return Err(invalid());
@@ -111,7 +111,7 @@ impl Store {
         let mut ids = Vec::new();
         let len = version.validate(&manifest)?;
 
-        for entry in manifest[HEADER..].chunks_exact(ENTRY) {
+        for entry in manifest[HEADER..].as_chunks::<ENTRY>().0 {
             let id = ObjectId(entry[..32].try_into().unwrap());
             ids.push(id);
             let chunk = zeroize::Zeroizing::new(self.get(key, id)?);
@@ -174,7 +174,9 @@ mod tests {
 
         let manifest = store.get(&blake3::derive_key(KEY_CONTEXT, &key), id)?;
         let mut paths = manifest[HEADER..]
-            .chunks_exact(ENTRY)
+            .as_chunks::<ENTRY>()
+            .0
+            .iter()
             .map(|e| store.path(ObjectId(e[..32].try_into().unwrap())));
         let first = paths.next().unwrap();
         let last = paths.next().unwrap();
