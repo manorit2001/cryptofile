@@ -1,6 +1,9 @@
 import 'dart:io';
 
+import 'package:cryptofile/main.dart' show VaultApp;
 import 'package:cryptofile/native.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:cryptofile/vault.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -9,6 +12,33 @@ import 'package:path_provider/path_provider.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets('platform provider and Rust agree on credential capabilities', (
+    tester,
+  ) async {
+    expect(nativeAvailable, isTrue);
+    final root = await getApplicationSupportDirectory();
+    final config = await nativeRequest(root.path, {'op': 'get-config'});
+    expect(config['ok'], isTrue);
+    if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
+      const channel = MethodChannel('cryptofile/passkeys');
+      expect(await channel.invokeMethod<bool>('available'), isTrue);
+      expect(config['passkey_available'], isTrue);
+      await channel.invokeMethod<void>('cancel');
+      // Exercise error delivery without presenting a real enrollment sheet.
+      for (final method in ['create', 'get']) {
+        await expectLater(
+          channel.invokeMethod<String>(method, 'invalid-json'),
+          throwsA(isA<PlatformException>()),
+        );
+      }
+      expect(await channel.invokeMethod<bool>('available'), isTrue);
+    } else if (Platform.isWindows) {
+      expect(config['hardware_available'], isTrue);
+      expect(config['enrollment_available'], isTrue);
+      expect(config['passkey_available'], isNot(true));
+    }
+  });
+
   testWidgets('native offline recovery in app-private storage', (tester) async {
     expect(nativeAvailable, isTrue);
     final parent = await getApplicationSupportDirectory();
@@ -18,6 +48,7 @@ void main() {
     final vault = Vault(root, nativeRequest);
     final secret = await vault.init();
     await vault.capture(secret, 'sample', 'synthetic');
+    lockNative();
     final reopened = Vault(root, nativeRequest);
     final version = (await reopened.list(secret)).single;
     await reopened.verify(secret, version);
@@ -30,4 +61,40 @@ void main() {
       throwsA(isA<VaultError>()),
     );
   });
+
+  testWidgets(
+    'open a real vault, show the file, lock and invalidate the session',
+    (tester) async {
+      final parent = await getApplicationSupportDirectory();
+      final temp = await parent.createTemp('ui-test-');
+      addTearDown(() => temp.delete(recursive: true));
+      final root = p.join(temp.path, 'vault');
+      final vault = Vault(root, nativeRequest);
+      final key = await vault.init();
+      await vault.capture(key, 'saved.txt', 'offline fixture');
+      await vault.list(key, unlock: true);
+      final stale = vault.handle!;
+      await tester.pumpWidget(VaultApp(transport: nativeRequest, root: root));
+      await tester.pumpAndSettle();
+      final field = find.byWidgetPredicate(
+        (widget) => widget is EditableText && widget.obscureText,
+      );
+      await tester.enterText(field, key);
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pumpAndSettle();
+      final open = find.text('Unlock');
+      await tester.ensureVisible(open);
+      await tester.pumpAndSettle();
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      expect(find.text('My files'), findsOneWidget);
+      expect(find.textContaining('saved.txt'), findsWidgets);
+      await tester.tap(find.text('Lock'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('saved.txt'), findsNothing);
+      expect(tester.widget<EditableText>(field).controller.text, isEmpty);
+      await expectLater(vault.list(stale), throwsA(isA<VaultError>()));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 }

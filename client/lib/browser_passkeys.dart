@@ -12,6 +12,7 @@ class BrowserPasskeys {
   final Future<void> Function(Uri) _launcher;
   HttpServer? _server;
   Future<bool>? _binding;
+  int _generation = 0;
   Completer<String>? _operation;
   String? _token;
   String? _method;
@@ -31,13 +32,18 @@ class BrowserPasskeys {
   Future<bool> available() => _binding ??= _bind();
 
   Future<bool> _bind() async {
+    final generation = _generation;
     try {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      if (generation != _generation) {
+        await server.close(force: true);
+        return false;
+      }
       _server = server;
       server.listen(_handle);
       return true;
     } catch (_) {
-      _binding = null;
+      if (generation == _generation) _binding = null;
       return false;
     }
   }
@@ -90,8 +96,8 @@ class BrowserPasskeys {
     if (operation != null && !operation.isCompleted) {
       operation.completeError(StateError('Passkey operation cancelled'));
     }
-    final binding = _binding;
-    if (binding != null) await binding;
+    // Detach synchronously: unlock can start before the old socket closes.
+    _generation++;
     final server = _server;
     _server = null;
     _binding = null;

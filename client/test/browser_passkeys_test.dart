@@ -6,6 +6,15 @@ import 'package:cryptofile/browser_passkeys.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('immediate unlock after cancellation binds a live server', () async {
+    final adapter = BrowserPasskeys();
+    addTearDown(adapter.cancel);
+    expect(await adapter.available(), isTrue);
+    final closing = adapter.cancel();
+    expect(await adapter.available(), isTrue);
+    await closing;
+    expect(Uri.parse(adapter.origin).port, greaterThan(0));
+  });
   test(
     'checks origin, host and token, then completes and reuses server',
     () async {
