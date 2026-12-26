@@ -24,7 +24,8 @@ void main() async {
       transport: transport,
       root: root,
       hardware: Platform.isWindows,
-      configured: prfConfigured,
+      configured: transport == nativeRequest ? false : prfConfigured,
+      runtimeConfig: transport == nativeRequest,
     ),
   );
 }
@@ -36,8 +37,9 @@ class VaultApp extends StatelessWidget {
     this.root,
     this.hardware = false,
     this.configured = true,
+    this.runtimeConfig = false,
   });
-  final bool hardware, configured;
+  final bool hardware, configured, runtimeConfig;
   final String? root;
   final Transport? transport;
 
@@ -61,6 +63,7 @@ class VaultApp extends StatelessWidget {
             root: root,
             hardware: hardware,
             configured: configured,
+            runtimeConfig: runtimeConfig,
           ),
   );
 }
@@ -72,8 +75,9 @@ class Home extends StatefulWidget {
     this.root,
     this.hardware = false,
     this.configured = true,
+    this.runtimeConfig = false,
   });
-  final bool hardware, configured;
+  final bool hardware, configured, runtimeConfig;
   final String? root;
   final Transport transport;
   @override
@@ -90,6 +94,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       stage = TextEditingController(),
       rotationPath = TextEditingController(),
       note = TextEditingController();
+  final configRp = TextEditingController(),
+      configGoogleId = TextEditingController(),
+      configGoogleSecret = TextEditingController();
+  bool configAvailable = false, configHardware = false, configGoogle = false;
+  bool? runtimeConfigured;
   Map<String, dynamic>? review;
   String? confirmBranch;
   String? pending, secret, ownerPin, pairingOutput, confirmation;
@@ -273,7 +282,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     super.initState();
     repo.text = widget.root ?? '';
     WidgetsBinding.instance.addObserver(this);
-    if (widget.hardware) {
+    if (widget.runtimeConfig) loadConfig();
+    if (widget.hardware || widget.runtimeConfig) {
       lifecycle.setMethodCallHandler((call) async {
         if (call.method == 'deviceRemoved' &&
             mounted &&
@@ -287,7 +297,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   @override
   void dispose() {
     if (widget.transport == nativeRequest) lockNative();
-    if (widget.hardware) lifecycle.setMethodCallHandler(null);
+    if (widget.hardware || widget.runtimeConfig) {
+      lifecycle.setMethodCallHandler(null);
+    }
     clearDocuments();
     replicaTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
@@ -309,6 +321,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       pairCode,
       recoveryKit,
       recoveryPin,
+      configRp,
+      configGoogleId,
+      configGoogleSecret,
     ]) {
       field.dispose();
     }
@@ -371,12 +386,68 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     ]) {
       field.clear();
     }
+    configGoogleSecret.clear();
     repo.text = widget.root ?? '';
     shortLock = offlineRecovery = hardwarePending = offlineRestore = false;
     message = busy
         ? 'Locked. The outstanding operation may still finish.'
         : 'Locked';
   });
+
+  Future<void> loadConfig() async {
+    try {
+      final result = await widget.transport(p.absolute('.'), {
+        'op': 'get-config',
+      });
+      if (!mounted ||
+          result['ok'] != true ||
+          result['rp'] is! String ||
+          result['google_id'] is! String ||
+          result['google_configured'] is! bool ||
+          result['hardware_available'] is! bool ||
+          result['drive_available'] is! bool) {
+        return;
+      }
+      setState(() {
+        configAvailable = true;
+        configHardware = result['hardware_available'] == true;
+        configGoogle = result['google_configured'] == true;
+        configRp.text = result['rp'] as String;
+        configGoogleId.text = result['google_id'] as String;
+        runtimeConfigured = configRp.text.trim().isNotEmpty;
+      });
+    } catch (_) {
+      // Unsupported transports do not expose settings.
+    }
+  }
+
+  Future<void> saveConfig() async {
+    if (busy) return;
+    setState(() => busy = true);
+    final token = epoch;
+    final request = {
+      'op': 'save-config',
+      'rp': configRp.text.trim(),
+      'google_id': configGoogleId.text.trim(),
+      'google_secret': configGoogleSecret.text,
+    };
+    configGoogleSecret.clear();
+    try {
+      final result = await widget.transport(p.absolute('.'), request);
+      if (!mounted || token != epoch) return;
+      if (result['ok'] != true) throw const VaultError();
+      await loadConfig();
+      if (mounted && token == epoch) {
+        setState(() => message = 'Settings saved.');
+      }
+    } catch (_) {
+      if (mounted && token == epoch) {
+        setState(() => message = 'Settings could not be saved.');
+      }
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
 
   void arm() {
     timer?.cancel();
@@ -608,7 +679,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           child: const Text('Show device request'),
         ),
         input(pairSnapshot, 'Trusted snapshot ID'),
-        if (widget.configured && !offlineRestore) ...[
+        if ((runtimeConfigured ?? widget.configured) && !offlineRestore) ...[
           const Text(
             'Owner setup: use a separate full backup, the current head ID and the primary security key. Keep the original backup offline. Verify a new backup before editing.',
           ),
@@ -774,7 +845,28 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               ),
             ],
           ),
-        if (widget.hardware) ...[
+        if (configAvailable)
+          ExpansionTile(
+            title: const Text('Runtime settings'),
+            onExpansionChanged: (open) {
+              if (!open) configGoogleSecret.clear();
+            },
+            children: [
+              input(configRp, 'WebAuthn relying party'),
+              input(configGoogleId, 'Google client ID'),
+              input(configGoogleSecret, 'Google client secret', hidden: true),
+              Text(
+                configGoogle
+                    ? 'Google is configured. Leave the secret blank to keep it with the same client ID.'
+                    : 'Google is not configured. Leave both Google fields blank to disable it.',
+              ),
+              FilledButton(
+                onPressed: busy ? null : saveConfig,
+                child: const Text('Save settings'),
+              ),
+            ],
+          ),
+        if (widget.hardware || configHardware) ...[
           SwitchListTile(
             title: const Text('Read-only recovery from a separate backup'),
             subtitle: const Text(
@@ -783,9 +875,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             value: offlineRestore,
             onChanged: (v) => setState(() => offlineRestore = v),
           ),
-          if (!widget.configured)
+          if (!(runtimeConfigured ?? widget.configured))
             const Text(
-              'Security key setup is unavailable: this build has no configured WebAuthn relying party. Only explicit offline recovery is available.',
+              'Security key setup is unavailable: no configured WebAuthn relying party. Only explicit offline recovery is available.',
             )
           else ...[
             FilledButton(
@@ -858,7 +950,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           hardwarePending
               ? 'Confirm recovery key'
               : pending == null
-              ? (widget.hardware ? 'Recover with offline key' : 'Unlock')
+              ? (widget.hardware || configHardware
+                    ? 'Recover with offline key'
+                    : 'Unlock')
               : 'Confirm key and open',
         ),
       ),
@@ -896,9 +990,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       const Text('Local vault • Upload status unknown'),
       if (maintenanceMessage != null) Text(maintenanceMessage!),
       if (Platform.isWindows && !driveConfigured && writable)
-        const Text(
-          'Drive unavailable: this build has no Google desktop client configured.',
-        ),
+        const Text('Drive unavailable: no Google desktop client configured.'),
       if (writable && driveConfigured)
         ExpansionTile(
           initiallyExpanded: inventoryPin != null,
@@ -1019,7 +1111,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           'Offline key • restore only. Unlock with a security key to make changes.',
         ),
       if (offlineRestore) const Text('Read-only recovery • freshness unknown'),
-      if (widget.hardware && !offlineRestore && !recoveryOnly) ...[
+      if ((widget.hardware || configHardware) &&
+          !offlineRestore &&
+          !recoveryOnly) ...[
         if (needsDrill)
           const Text(
             'Imports locked. Create a fresh backup on separate offline storage before switching keys.',

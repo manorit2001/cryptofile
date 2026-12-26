@@ -38,6 +38,65 @@ void main() {
     ],
   };
 
+  testWidgets('runtime settings load and save without a vault path', (
+    tester,
+  ) async {
+    final calls = <Map<String, Object>>[];
+    await tester.pumpWidget(
+      VaultApp(
+        hardware: true,
+        configured: false,
+        runtimeConfig: true,
+        transport: (root, request) async {
+          expect(root, p.absolute('.'));
+          calls.add(Map.of(request));
+          if (request['op'] == 'get-config') {
+            return {
+              'ok': true,
+              'rp': calls.length > 1 ? 'example.org' : '',
+              'google_id': '',
+              'google_configured': false,
+              'hardware_available': true,
+              'drive_available': true,
+            };
+          }
+          return {'ok': true};
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Runtime settings'));
+    await tester.tap(find.text('Runtime settings'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'WebAuthn relying party'),
+      'example.org',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Google client secret'),
+      'private',
+    );
+    await tester.ensureVisible(find.text('Save settings'));
+    await tester.tap(find.text('Save settings'));
+    await tester.pumpAndSettle();
+    expect(calls[1], {
+      'op': 'save-config',
+      'rp': 'example.org',
+      'google_id': '',
+      'google_secret': 'private',
+    });
+    expect(find.text('private'), findsNothing);
+    expect(find.text('Unlock with primary key'), findsOneWidget);
+  });
+
+  testWidgets('unsupported runtime settings are hidden', (tester) async {
+    await tester.pumpWidget(
+      VaultApp(runtimeConfig: true, transport: (_, _) async => {'ok': false}),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Runtime settings'), findsNothing);
+  });
+
   testWidgets('unconfigured Windows cannot create a recovery-only vault', (
     tester,
   ) async {
