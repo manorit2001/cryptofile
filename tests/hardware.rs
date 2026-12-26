@@ -13,6 +13,7 @@ struct Fixture {
     unavailable: bool,
     duplicate: bool,
     direct: bool,
+    passkey: bool,
 }
 impl Authenticator for Fixture {
     fn register(&mut self, rp: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
@@ -38,6 +39,8 @@ impl VerifiedPrf for Fixture {
     fn mode(&self) -> PrfMode {
         if self.direct {
             PrfMode::Ctap2HmacSecret
+        } else if self.passkey {
+            PrfMode::Passkey
         } else {
             PrfMode::WebAuthn
         }
@@ -340,5 +343,202 @@ fn direct_slots_reopen_across_hosts_and_require_a_distinct_backup() -> io::Resul
     assert_eq!(other.selected, 1);
     assert!(!primary.needs_drill()?);
     assert!(Repository::open_hardware(&root, CTAP2_RP_ID, &mut Fixture::default(), false).is_err());
+    Ok(())
+}
+
+#[test]
+fn passkey_dispatch_is_explicit_and_mode_bound() -> io::Result<()> {
+    use vault_core::client::{dispatch_host_with_power, dispatch_with_passkeys, HardwareHost};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("passkey");
+    let pins = tmp.path().join("pins");
+    let mut direct = Fixture {
+        direct: true,
+        ..Default::default()
+    };
+    let mut passkey = Fixture {
+        passkey: true,
+        ..Default::default()
+    };
+    let config = br#"{"op":"get-config"}"#;
+    let init = br#"{"op":"init","hardware":"passkey-only"}"#;
+    let list = br#"{"op":"list","hardware":"primary"}"#;
+    fn host(direct: Option<&mut dyn Authenticator>) -> HardwareHost<'_> {
+        HardwareHost {
+            direct,
+            webauthn: None,
+            custody: None,
+        }
+    }
+    let result = dispatch_with_passkeys(
+        &root,
+        config,
+        host(None),
+        &pins,
+        || Ok(()),
+        false,
+        Some((RP, &mut passkey)),
+    )?;
+    assert_eq!(result["passkey_available"], true);
+    assert_eq!(result["hardware_available"], false);
+    assert_eq!(result["enrollment_available"], false);
+    let localhost = dispatch_with_passkeys(
+        &root,
+        config,
+        host(None),
+        &pins,
+        || Ok(()),
+        false,
+        Some(("localhost", &mut passkey)),
+    )?;
+    assert_eq!(localhost["passkey_available"], true);
+    assert!(dispatch_with_passkeys(
+        &root,
+        init,
+        host(Some(&mut direct)),
+        &pins,
+        || Ok(()),
+        false,
+        None
+    )
+    .is_err());
+    assert!(dispatch_with_passkeys(
+        &root,
+        init,
+        host(None),
+        &pins,
+        || Ok(()),
+        false,
+        Some((RP, &mut direct))
+    )
+    .is_err());
+    assert!(dispatch_with_passkeys(
+        &root,
+        init,
+        host(None),
+        &pins,
+        || Ok(()),
+        false,
+        Some(("invalid rp", &mut passkey))
+    )
+    .is_err());
+    assert!(dispatch_host_with_power(
+        &root,
+        init,
+        Some((RP, &mut direct)),
+        None,
+        None,
+        || Ok(()),
+        false
+    )
+    .is_err());
+    assert!(dispatch_host_with_power(
+        &root,
+        br#"{"op":"init","hardware":"hardware-only"}"#,
+        Some((RP, &mut passkey)),
+        None,
+        None,
+        || Ok(()),
+        false
+    )
+    .is_err());
+    dispatch_with_passkeys(
+        &root,
+        init,
+        host(Some(&mut direct)),
+        &pins,
+        || Ok(()),
+        false,
+        Some((RP, &mut passkey)),
+    )?;
+    assert!(dispatch_with_passkeys(
+        &root,
+        list,
+        host(Some(&mut direct)),
+        &pins,
+        || Ok(()),
+        false,
+        None
+    )
+    .is_err());
+    assert!(dispatch_with_passkeys(
+        &root,
+        list,
+        host(None),
+        &pins,
+        || Ok(()),
+        false,
+        Some((RP, &mut direct))
+    )
+    .is_err());
+    dispatch_with_passkeys(
+        &root,
+        list,
+        host(Some(&mut direct)),
+        &pins,
+        || Ok(()),
+        false,
+        Some((RP, &mut passkey)),
+    )?;
+    let recovery_root = tmp.path().join("recovery");
+    let recovery_pins = tmp.path().join("recovery-pins");
+    let recovery = dispatch_with_passkeys(
+        &recovery_root,
+        br#"{"op":"init","hardware":"passkey-with-recovery"}"#,
+        host(None),
+        &recovery_pins,
+        || Ok(()),
+        false,
+        Some(("localhost", &mut passkey)),
+    )?;
+    assert!(recovery["secret"].is_string());
+    dispatch_with_passkeys(
+        &recovery_root,
+        list,
+        host(None),
+        &recovery_pins,
+        || Ok(()),
+        false,
+        Some(("localhost", &mut passkey)),
+    )?;
+    dispatch_with_passkeys(
+        &recovery_root,
+        br#"{"op":"list","hardware":"backup"}"#,
+        host(None),
+        &recovery_pins,
+        || Ok(()),
+        false,
+        Some(("localhost", &mut passkey)),
+    )?;
+    let old = tmp.path().join("direct");
+    let oldpins = tmp.path().join("oldpins");
+    dispatch_with_passkeys(
+        &old,
+        br#"{"op":"init","hardware":"hardware-only"}"#,
+        host(Some(&mut direct)),
+        &oldpins,
+        || Ok(()),
+        false,
+        Some((RP, &mut passkey)),
+    )?;
+    dispatch_with_passkeys(
+        &old,
+        list,
+        host(Some(&mut direct)),
+        &oldpins,
+        || Ok(()),
+        false,
+        Some((RP, &mut passkey)),
+    )?;
+    assert!(dispatch_with_passkeys(
+        &old,
+        list,
+        host(None),
+        &oldpins,
+        || Ok(()),
+        false,
+        Some((RP, &mut passkey))
+    )
+    .is_err());
     Ok(())
 }

@@ -26,6 +26,7 @@ class MainActivity : FlutterActivity() {
     private val destroyed = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
     private var channel: MethodChannel? = null
+    private var passkeys: Passkeys? = null
     private var oauthChannel: MethodChannel? = null
     private var oauthPending: MethodChannel.Result? = null
     private var oauthGeneration = 0
@@ -42,16 +43,20 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        passkeys?.resumed = true
         CtapNfc.attach(this)
     }
 
     override fun onPause() {
+        passkeys?.resumed = false
         CtapNfc.detach(this)
         super.onPause()
     }
 
     override fun onDestroy() {
         CtapNfc.detach(this)
+        passkeys?.dispose()
+        passkeys = null
         destroyed.set(true)
         generation.incrementAndGet()
         destination = null
@@ -68,6 +73,8 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        passkeys?.dispose()
+        passkeys = Passkeys(this, flutterEngine.dartExecutor.binaryMessenger)
         oauthChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "cryptofile/oauth")
         oauthChannel?.setMethodCallHandler { call, result ->
             when (call.method) {

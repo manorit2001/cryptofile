@@ -5,6 +5,7 @@ import UIKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private var passkeys: PasskeyAdapter?
   private var oauthSession: ASWebAuthenticationSession?
   private var oauthSessionID: UUID?
   private weak var oauthWindow: UIWindow?
@@ -18,6 +19,7 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    passkeys = PasskeyAdapter(messenger: engineBridge.applicationRegistrar.messenger())
     let channel = FlutterMethodChannel(
       name: "cryptofile/oauth", binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )

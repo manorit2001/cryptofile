@@ -70,10 +70,17 @@ class Vault {
   final bool offlineRestore;
   final Transport transport;
 
-  Future<String?> createHardware({required bool recovery}) async {
+  Future<String?> createHardware({
+    required bool recovery,
+    bool passkey = false,
+  }) async {
     final result = await transport(repo, {
       'op': 'init',
-      'hardware': recovery ? 'with-recovery' : 'hardware-only',
+      'hardware': passkey
+          ? (recovery ? 'passkey-with-recovery' : 'passkey-only')
+          : recovery
+          ? 'with-recovery'
+          : 'hardware-only',
     });
     final value = result['secret'];
     if (result['ok'] != true ||

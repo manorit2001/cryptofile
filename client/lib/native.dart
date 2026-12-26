@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -5,6 +6,10 @@ import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 
+import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/services.dart';
+
+import 'browser_passkeys.dart';
 import 'vault.dart';
 
 const _configuredLibrary = String.fromEnvironment('VAULT_LIBRARY');
@@ -45,21 +50,132 @@ bool get nativeAvailable {
   }
 }
 
-void lockNative() =>
-    _library().lookupFunction<Void Function(), void Function()>('vault_lock')();
+const _rp = String.fromEnvironment('CRYPTOFILE_PASSKEY_RP');
+const _androidOrigin = String.fromEnvironment('CRYPTOFILE_ANDROID_ORIGIN');
+const _channel = MethodChannel('cryptofile/passkeys');
+final _browser = BrowserPasskeys();
+typedef _Notify = Void Function(Uint64, Pointer<Utf8>);
+typedef _Prompt = (String, String, int);
+
+Future<String?> _origin() async {
+  if (_rp.isEmpty || Platform.isWindows) return null;
+  if (Platform.isLinux) {
+    if (!kDebugMode || _rp != 'localhost' || !await _browser.available()) {
+      return null;
+    }
+    return _browser.origin;
+  }
+  if (Platform.isAndroid && _androidOrigin.isEmpty) return null;
+  try {
+    if (await _channel.invokeMethod<bool>('available') != true) return null;
+    return Platform.isAndroid ? _androidOrigin : 'https://$_rp';
+  } on PlatformException {
+    return null;
+  } on MissingPluginException {
+    return null;
+  }
+}
+
+void lockNative() {
+  _library().lookupFunction<Void Function(), void Function()>('vault_lock')();
+  if (_rp.isEmpty || Platform.isWindows) return;
+  if (Platform.isLinux) {
+    unawaited(_browser.cancel());
+  } else {
+    unawaited(_channel.invokeMethod<void>('cancel').catchError((_) {}));
+  }
+}
+
+Future<void> _prompt(int id, Pointer<Utf8> data, int generation) async {
+  final lib = _library();
+  final reply = lib
+      .lookupFunction<
+        Void Function(Uint64, Pointer<Utf8>),
+        void Function(int, Pointer<Utf8>)
+      >('vault_passkey_reply');
+  String? result;
+  try {
+    final text = data.toDartString();
+    final split = text.indexOf('\n');
+    final method = text.substring(0, split);
+    if (_generation() != generation ||
+        (method != 'create' && method != 'get')) {
+      return;
+    }
+    final options = text.substring(split + 1);
+    result = Platform.isLinux
+        ? await _browser.exchange(method, options)
+        : await _channel.invokeMethod<String>(method, options);
+  } catch (_) {
+    // Cancellation and provider failures both terminate this request.
+  } finally {
+    lib.lookupFunction<
+      Void Function(Pointer<Utf8>),
+      void Function(Pointer<Utf8>)
+    >('vault_free')(data);
+    if (result == null ||
+        result.isEmpty ||
+        result.length > 65536 ||
+        result.contains('\u0000') ||
+        _generation() != generation) {
+      reply(id, nullptr);
+    } else {
+      final bytes = result.toNativeUtf8();
+      try {
+        reply(id, bytes);
+      } finally {
+        bytes
+            .cast<Uint8>()
+            .asTypedList(bytes.length)
+            .fillRange(0, bytes.length, 0);
+        malloc.free(bytes);
+      }
+    }
+  }
+}
+
+int _generation() => _library()
+    .lookupFunction<Uint64 Function(), int Function()>('vault_generation')();
 Future<Map<String, dynamic>> nativeRequest(
   String root,
   Map<String, Object> request,
-) {
-  final generation = _library()
-      .lookupFunction<Uint64 Function(), int Function()>('vault_generation')();
-  return Isolate.run(() => _call(root, request, generation));
+) async {
+  final generation = _generation();
+  final origin =
+      _rp.isNotEmpty &&
+          (request.containsKey('hardware') || request['op'] == 'get-config')
+      ? await _origin()
+      : null;
+  if (origin == null) return _worker(root, request, generation, null);
+  final listener = NativeCallable<_Notify>.listener((
+    int id,
+    Pointer<Utf8> data,
+  ) {
+    unawaited(_prompt(id, data, generation));
+  });
+  try {
+    return await _worker(root, request, generation, (
+      _rp,
+      origin,
+      listener.nativeFunction.address,
+    ));
+  } finally {
+    listener.close();
+  }
 }
+
+Future<Map<String, dynamic>> _worker(
+  String root,
+  Map<String, Object> request,
+  int generation,
+  _Prompt? prompt,
+) => Isolate.run(() => _call(root, request, generation, prompt));
 
 Map<String, dynamic> _call(
   String root,
   Map<String, Object> request,
   int generation,
+  _Prompt? prompt,
 ) {
   if (root.contains('\u0000')) throw const VaultError();
   final lib = _library();
@@ -77,7 +193,33 @@ Map<String, dynamic> _call(
     final path = root.toNativeUtf8(allocator: arena);
     final input = jsonEncode(request).toNativeUtf8(allocator: arena);
     try {
-      final result = call(path, input, generation);
+      final result = prompt == null
+          ? call(path, input, generation)
+          : lib.lookupFunction<
+              Pointer<Utf8> Function(
+                Pointer<Utf8>,
+                Pointer<Utf8>,
+                Uint64,
+                Pointer<Utf8>,
+                Pointer<Utf8>,
+                Pointer<NativeFunction<_Notify>>,
+              ),
+              Pointer<Utf8> Function(
+                Pointer<Utf8>,
+                Pointer<Utf8>,
+                int,
+                Pointer<Utf8>,
+                Pointer<Utf8>,
+                Pointer<NativeFunction<_Notify>>,
+              )
+            >('vault_passkey_request')(
+              path,
+              input,
+              generation,
+              prompt.$1.toNativeUtf8(allocator: arena),
+              prompt.$2.toNativeUtf8(allocator: arena),
+              Pointer.fromAddress(prompt.$3),
+            );
       if (result == nullptr) throw const VaultError();
       try {
         final value = jsonDecode(result.toDartString()) as Map<String, dynamic>;

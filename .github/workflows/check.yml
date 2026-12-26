@@ -31,6 +31,8 @@ jobs:
         run: |
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Check browser WebAuthn adapter
+        run: node --test client/test/passkeys.test.mjs
       - name: Exercise Dart and both Rust transports
         working-directory: client
         run: |

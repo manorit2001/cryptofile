@@ -126,6 +126,41 @@ void main() {
     expect(find.text('one.txt'), findsNothing);
   });
 
+  testWidgets('passkeys work without NFC and request a separate vault mode', (
+    tester,
+  ) async {
+    final calls = <Map<String, Object>>[];
+    await tester.pumpWidget(
+      VaultApp(
+        root: p.absolute('private', 'vault'),
+        runtimeConfig: true,
+        transport: (_, request) async {
+          calls.add(request);
+          return {
+            'ok': true,
+            'hardware_available': false,
+            'enrollment_available': false,
+            'passkey_available': true,
+            'drive_available': false,
+            'google_configured': false,
+          };
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Unlock with primary credential'), findsOneWidget);
+    await tester.tap(find.text('New vault'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('NFC keys'), findsNothing);
+    final create = find.text('Create with two passkeys');
+    await tester.ensureVisible(create);
+    await tester.pumpAndSettle();
+    await tester.tap(create);
+    await tester.pumpAndSettle();
+    expect(calls.last, {'op': 'init', 'hardware': 'passkey-only'});
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('shared capabilities control hardware without settings', (
     tester,
   ) async {

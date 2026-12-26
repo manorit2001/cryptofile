@@ -105,14 +105,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       stage = TextEditingController(),
       rotationPath = TextEditingController(),
       note = TextEditingController();
+  bool passkeyAvailable = false, usePasskeys = false;
   bool? hardwareAvailable,
       enrollmentAvailable,
       driveAvailable,
       googleConfigured;
-  bool get nfc => widget.root != null && hardwareAvailable == true;
+  bool get nfc =>
+      widget.root != null && (hardwareAvailable == true || passkeyAvailable);
   String get drillPath => p.join(p.dirname(repo.text), 'backup-key-drill');
   bool get hardwareReady =>
-      hardwareAvailable ?? (!widget.runtimeConfig && widget.configured);
+      passkeyAvailable ||
+      (hardwareAvailable ?? (!widget.runtimeConfig && widget.configured));
   bool get driveReady => widget.runtimeConfig
       ? driveAvailable == true && googleConfigured == true
       : driveConfigured;
@@ -415,7 +418,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
     repo.text = widget.root ?? '';
     adding = null;
-    creating = recovering = justCreated = false;
+    creating = recovering = justCreated = usePasskeys = false;
     shortLock = offlineRecovery = hardwarePending = offlineRestore = false;
     message = busy
         ? 'Locked. The outstanding operation may still finish.'
@@ -436,6 +439,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         return;
       }
       setState(() {
+        passkeyAvailable = result['passkey_available'] == true;
         hardwareAvailable = result['hardware_available'] as bool;
         enrollmentAvailable = result['enrollment_available'] as bool;
         driveAvailable = result['drive_available'] as bool;
@@ -467,7 +471,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         message = e is VaultError && e.detail.startsWith('restore-drive:')
             ? 'Drive recovery failed. Check the Google client, account, inventory fingerprint and a new destination directory.'
             : e is VaultError && e.detail.contains('Unsupported')
-            ? 'Security key unavailable. Check that your key supports FIDO2 and hmac-secret, and that you have set a PIN.'
+            ? passkeyAvailable
+                  ? 'Credential unavailable. Check that your provider supports passkey PRF.'
+                  : 'Security key unavailable. Check that your key supports FIDO2 and hmac-secret, and that you have set a PIN.'
             : creating
             ? 'Could not create the vault. Choose a new folder name in a writable location and check your keys.'
             : awaitingDrill
@@ -820,17 +826,23 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   List<Widget> onboarding() {
-    final hardware = widget.hardware || hardwareAvailable == true;
+    final hardware =
+        widget.hardware || hardwareAvailable == true || passkeyAvailable;
     final canCreate =
         (!widget.runtimeConfig || hardwareAvailable != null) &&
-        (!hardware ||
+        (passkeyAvailable ||
+            !hardware ||
             (hardwareReady && (enrollmentAvailable ?? !widget.runtimeConfig)));
+    final passkeys =
+        passkeyAvailable && (usePasskeys || enrollmentAvailable != true);
     if (awaitingDrill) {
       return [
         heading('Verify your backup'),
         const LinearProgressIndicator(value: 1),
         Text(
-          nfc
+          passkeyAvailable
+              ? 'Use your backup credential when prompted to check that it opens the copy.'
+              : nfc
               ? 'Hold the backup key near your phone when prompted. This checks that it can open the local copy.'
               : 'Remove the primary key. Insert the backup key and verify that it opens the copy below.',
         ),
@@ -879,25 +891,41 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             'Stored privately on this device. Uninstalling the app deletes local files.',
           ),
         if (creating && canCreate && hardware) ...[
-          const Divider(),
-          const Text(
-            '1. Register your backup key',
-            style: TextStyle(fontWeight: FontWeight.bold),
-          ),
-          Text(
-            nfc
-                ? 'Have two different NFC keys ready. Enter the backup PIN and hold the key near your phone.'
-                : Platform.isWindows
-                ? 'Connect only your backup USB key. Enter its PIN only in Windows Security and touch the key when prompted.'
-                : 'Connect only your backup USB key. Enter its FIDO2 PIN and touch the key when prompted.',
-          ),
-          const Text(
-            '2. Switch to your primary key',
-            style: TextStyle(fontWeight: FontWeight.bold),
-          ),
-          const Text(
-            'Wait for the next prompt before switching. You’ll use the primary key for everyday access.',
-          ),
+          if (passkeyAvailable && enrollmentAvailable == true)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Use passkeys instead of security keys'),
+              value: usePasskeys,
+              onChanged: (v) => setState(() => usePasskeys = v),
+            ),
+          if (passkeys) ...[
+            const Text(
+              'Create the backup passkey first, then your primary passkey. Choose separate providers so losing one account won’t lock you out. You’ll be asked to verify each one.',
+            ),
+            const Text(
+              'Your provider may sync passkeys to other devices. Both providers must support the PRF extension.',
+            ),
+          ] else ...[
+            const Divider(),
+            const Text(
+              '1. Register your backup key',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            Text(
+              nfc
+                  ? 'Have two different NFC keys ready. Enter the backup PIN and hold the key near your phone.'
+                  : Platform.isWindows
+                  ? 'Connect only your backup USB key. Enter its PIN only in Windows Security and touch the key when prompted.'
+                  : 'Connect only your backup USB key. Enter its FIDO2 PIN and touch the key when prompted.',
+            ),
+            const Text(
+              '2. Switch to your primary key',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const Text(
+              'Wait for the next prompt before switching. You’ll use the primary key for everyday access.',
+            ),
+          ],
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Add an offline recovery key'),
@@ -911,6 +939,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             onPressed: () => withLocation((token) async {
               final result = await vault.createHardware(
                 recovery: offlineRecovery,
+                passkey: passkeys,
               );
               if (!mounted || token != epoch) return;
               key.clear();
@@ -924,7 +953,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               }
               arm();
             }),
-            child: const Text('Create with two security keys'),
+            child: Text(
+              passkeys
+                  ? 'Create with two passkeys'
+                  : 'Create with two security keys',
+            ),
           ),
         ] else if (creating && canCreate) ...[
           const Text(
@@ -944,6 +977,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
         ] else ...[
           if (hardware && hardwareReady) ...[
+            if (passkeyAvailable)
+              const Text(
+                'Your vault determines which credential to use. Follow the system or browser prompt.',
+              ),
             if (Platform.isWindows)
               const Text(
                 'Use your USB security key. Enter its PIN only in Windows Security.',
@@ -955,11 +992,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             FilledButton.icon(
               icon: const Icon(Icons.key),
               onPressed: () => withLocation((t) => refresh(t, 'primary')),
-              label: const Text('Unlock with primary key'),
+              label: Text(
+                passkeyAvailable
+                    ? 'Unlock with primary credential'
+                    : 'Unlock with primary key',
+              ),
             ),
             OutlinedButton(
               onPressed: () => withLocation((t) => refresh(t, 'backup')),
-              child: const Text('Use backup key'),
+              child: Text(
+                passkeyAvailable ? 'Use backup credential' : 'Use backup key',
+              ),
             ),
             TextButton(
               onPressed: () => setState(() {
@@ -1117,7 +1160,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     final writable = !needsDrill && !offlineRestore && !recoveryOnly;
     final conflict = versions.where((v) => v.head).length > 1;
     final backup = <Widget>[
-      if ((widget.hardware || hardwareAvailable == true) &&
+      if ((widget.hardware || hardwareAvailable == true || passkeyAvailable) &&
           !offlineRestore &&
           !recoveryOnly) ...[
         if (needsDrill)

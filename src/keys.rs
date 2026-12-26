@@ -91,6 +91,7 @@ pub enum PrfMode {
     #[default]
     WebAuthn,
     Ctap2HmacSecret,
+    Passkey,
 }
 impl PrfMode {
     fn legacy(&self) -> bool {

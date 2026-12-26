@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [preview/windows-desktop]
-    paths: ['client/ios/**', 'bridge/**', 'scripts/apple.*', 'scripts/*fido*', 'scripts/fido/**', '.github/workflows/ios.yml']
+    paths: ['client/ios/**', 'client/macos/**', 'client/apple/**', 'bridge/**', 'scripts/apple.*', 'scripts/*fido*', 'scripts/fido/**', '.github/workflows/ios.yml']
 permissions:
   contents: read
 jobs:
@@ -15,11 +15,11 @@ jobs:
           persist-credentials: false
       - name: Prepare unsigned device build
         run: |
-          rustup target add aarch64-apple-ios
+          rustup target add aarch64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
           cargo fetch --locked
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-      - name: Compile and link the Core NFC adapter
+      - name: Compile and link iOS NFC and passkeys
         working-directory: client
         env:
           CRYPTOFILE_GOOGLE_IOS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_IOS_CLIENT_ID }}
@@ -38,3 +38,7 @@ jobs:
           app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app/Runner"
           if [[ -n $id ]]; then LC_ALL=C grep -aFq -- "$id" "$app"; fi
           nm -gU "$app" | grep '_vault_request_at$'
+          nm -gU "$app" | grep '_vault_passkey_request$'
+      - name: Build macOS with AuthenticationServices
+        working-directory: client
+        run: flutter build macos --release --no-pub

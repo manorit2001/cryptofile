@@ -13,11 +13,8 @@ zeroize = "1"
 serde_json = "1"
 
 ring = "0.17"
+ciborium = "0.2.2"
 
-[target.'cfg(windows)'.dependencies]
-base64 = "0.23"
-
-[dev-dependencies]
 base64 = "0.23"
 
 [build-dependencies]

@@ -243,6 +243,10 @@ pub struct HardwareHost<'a> {
     pub webauthn: Option<&'a mut dyn crate::repository::Authenticator>,
     pub custody: Option<&'a dyn Custody>,
 }
+fn valid_passkey_rp(rp: &str) -> bool {
+    rp == "localhost" || valid_rp(rp)
+}
+
 pub fn dispatch_with_settings(
     root: &Path,
     input: &[u8],
@@ -250,6 +254,19 @@ pub fn dispatch_with_settings(
     base: &Path,
     check: impl Fn() -> io::Result<()>,
     on_ac: bool,
+) -> io::Result<Value> {
+    dispatch_with_passkeys(root, input, host, base, check, on_ac, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_with_passkeys<'a>(
+    root: &Path,
+    input: &[u8],
+    host: HardwareHost<'a>,
+    base: &Path,
+    check: impl Fn() -> io::Result<()>,
+    on_ac: bool,
+    passkeys: Option<(&'a str, &'a mut dyn crate::repository::Authenticator)>,
 ) -> io::Result<Value> {
     use crate::keys::{PrfMode, CTAP2_RP_ID};
     let (req, size) = parse_request(root, input)?;
@@ -264,10 +281,14 @@ pub fn dispatch_with_settings(
             .map(Option::flatten)
     };
     let direct = host.direct.filter(|a| a.mode() == PrfMode::Ctap2HmacSecret);
+    let passkeys = passkeys.filter(|(rp, a)| valid_passkey_rp(rp) && a.mode() == PrfMode::Passkey);
     if req.op == "get-config" {
         let enrollment = direct.is_some();
         let unlock = enrollment || (host.webauthn.is_some() && legacy()?.is_some());
         let mut result = json!({"ok":true,"hardware_available":unlock,"drive_available":drive.is_some(),"google_configured":drive.is_some(),"enrollment_available":enrollment});
+        if passkeys.is_some() {
+            result["passkey_available"] = json!(true);
+        }
         if cfg!(any(target_os = "android", target_os = "ios")) {
             result["mobile_oauth"] = json!(drive.is_some());
             result["play_services"] = json!(cfg!(target_os = "android"));
@@ -277,14 +298,29 @@ pub fn dispatch_with_settings(
     let rp;
     let hardware = if req.hardware.is_none() {
         None
-    } else if req.op == "init" || Repository::hardware_mode(root)? == PrfMode::Ctap2HmacSecret {
-        Some((CTAP2_RP_ID, direct.ok_or(io::ErrorKind::Unsupported)?))
     } else {
-        rp = legacy()?.ok_or(io::ErrorKind::Unsupported)?;
-        Some((
-            rp.as_str(),
-            host.webauthn.ok_or(io::ErrorKind::Unsupported)?,
-        ))
+        let mode = if req.op == "init" {
+            if matches!(req.hardware, Some("passkey-only" | "passkey-with-recovery")) {
+                PrfMode::Passkey
+            } else {
+                PrfMode::Ctap2HmacSecret
+            }
+        } else {
+            Repository::hardware_mode(root)?
+        };
+        Some(match mode {
+            PrfMode::Passkey => passkeys.ok_or(io::ErrorKind::Unsupported)?,
+            PrfMode::Ctap2HmacSecret => (CTAP2_RP_ID, direct.ok_or(io::ErrorKind::Unsupported)?),
+            PrfMode::WebAuthn => {
+                rp = legacy()?.ok_or(io::ErrorKind::Unsupported)?;
+                (
+                    rp.as_str(),
+                    host.webauthn
+                        .filter(|a| a.mode() == PrfMode::WebAuthn)
+                        .ok_or(io::ErrorKind::Unsupported)?,
+                )
+            }
+        })
     };
     dispatch_configured(
         root,
@@ -458,16 +494,19 @@ fn dispatch_configured(
     if req.op == "init" {
         if let Some(policy) = req.hardware {
             let (rp, adapter) = platform()?;
-            let secret = Repository::create_hardware(
-                root,
-                rp,
-                adapter,
-                match policy {
-                    "with-recovery" => true,
-                    "hardware-only" => false,
-                    _ => return Err(invalid()),
-                },
-            )?;
+            let (offline, passkey) = match policy {
+                "with-recovery" => (true, false),
+                "hardware-only" => (false, false),
+                "passkey-with-recovery" => (true, true),
+                "passkey-only" => (false, true),
+                _ => return Err(invalid()),
+            };
+            if (adapter.mode() == crate::keys::PrfMode::Passkey) != passkey
+                || (passkey && !valid_passkey_rp(rp))
+            {
+                return Err(invalid());
+            }
+            let secret = Repository::create_hardware(root, rp, adapter, offline)?;
             if let Some(base) = trusted {
                 Repository::initialize_checkpoint(root, base)?;
             }
