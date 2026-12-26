@@ -1,6 +1,6 @@
 # Direct security keys
 
-The `vault-bridge/ctap2` feature links libfido2. Direct credentials use
+On Linux, Android and iOS the `vault-bridge/ctap2` feature links libfido2. Direct credentials use
 `com.manorit.cryptofile` on every host. The signed vault header distinguishes
 raw CTAP2 `hmac-secret` from WebAuthn PRF. Previous WebAuthn slots retain their
 saved RP. The client does not retry a failed assertion using another protocol.
@@ -14,9 +14,16 @@ cargo build --locked --offline -p vault-bridge --features ctap2
 
 Use the built `target/debug/libvault_bridge.so` as Flutter's `VAULT_LIBRARY`.
 The Linux PIN prompt requires an attached terminal and `/usr/bin/systemd-ask-password`.
-The Windows feature uses a non-persistent credentials prompt and needs native
-libfido2 and its runtime dependencies. Windows may restrict raw FIDO HID access;
-there is no elevation, Windows Hello fallback or permission change. Android and iOS use NFC; mobile USB is unsupported. Linux does not provide Drive custody.
+
+Windows uses Windows Security for both registration and assertions. Only enter
+the key PIN in the system prompt. Cryptofile gives key-switch instructions but
+never requests the PIN. The native API requires user verification and an external
+USB key. For raw slots, `WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG`
+passes the original 32-byte salt unchanged. For legacy WebAuthn slots the flag
+is clear, so Windows applies the PRF transform. Neither path falls back to a
+platform or synced passkey, or to an app-managed PIN prompt.
+
+Android and iOS use NFC; mobile USB is unsupported. Linux does not provide Drive custody.
 
 During enrollment insert only the backup key, then replace it with the primary
 when prompted. Both require a PIN, ES256 and the HMAC extension. Registration

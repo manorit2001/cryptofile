@@ -1,3 +1,4 @@
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:cryptofile/native.dart';
@@ -10,10 +11,14 @@ void main() {
         'op': 'get-config',
       });
       expect(result['ok'], isTrue);
-      if (const bool.fromEnvironment('REQUIRE_CTAP2')) {
-        expect(result['enrollment_available'], isTrue);
-        expect(result['hardware_available'], isTrue);
-      }
+      final apiVersion =
+          DynamicLibrary.open(
+            '${Platform.environment['SystemRoot']}\\System32\\webauthn.dll',
+          ).lookupFunction<Uint32 Function(), int Function()>(
+            'WebAuthNGetApiVersionNumber',
+          );
+      expect(result['enrollment_available'], apiVersion() >= 6);
+      expect(result['hardware_available'], apiVersion() >= 6);
       for (final key in [
         'hardware_available',
         'enrollment_available',

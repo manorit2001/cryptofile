@@ -6,7 +6,7 @@ use std::{
     path::Path,
     ptr,
 };
-#[cfg(feature = "ctap2")]
+#[cfg(all(feature = "ctap2", not(windows)))]
 pub mod ctap2;
 #[cfg(windows)]
 mod custody;
@@ -61,15 +61,20 @@ fn client(root: &Path, input: &[u8], generation: u64) -> std::io::Result<serde_j
         #[cfg(windows)]
         let mut usb = prf::Usb::default();
         #[cfg(windows)]
+        let mut raw = prf::Usb::ctap2();
+        #[cfg(windows)]
         {
-            host.webauthn = Some(&mut usb);
+            if prf::Usb::available() {
+                host.webauthn = Some(&mut usb);
+                host.direct = Some(&mut raw);
+            }
             host.custody = Some(&custody::Windows);
         }
-        #[cfg(feature = "ctap2")]
+        #[cfg(target_os = "linux")]
         let mut select = |prompt: &str| ctap2::desktop::select(prompt, &check);
-        #[cfg(feature = "ctap2")]
+        #[cfg(target_os = "linux")]
         let mut direct = ctap2::Direct::new(&mut select);
-        #[cfg(feature = "ctap2")]
+        #[cfg(target_os = "linux")]
         if ctap2::desktop::available() {
             host.direct = Some(&mut direct);
         }

@@ -4,7 +4,7 @@ use ring::{
     signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1},
 };
 use std::io;
-use vault_core::keys::Secret;
+use vault_core::keys::{PrfMode, Secret, CTAP2_RP_ID};
 #[cfg(any(windows, test))]
 use vault_core::{keys::VerifiedPrf, repository::Authenticator};
 use zeroize::Zeroize;
@@ -111,6 +111,8 @@ mod windows {
     use super::*;
     use ring::rand::{SecureRandom, SystemRandom};
     extern "C" {
+        #[cfg(windows)]
+        fn vault_webauthn_available() -> i32;
         fn vault_webauthn(
             rp: *const u16,
             json: *mut u8,
@@ -120,13 +122,42 @@ mod windows {
             salt: *mut u8,
             user: *mut u8,
             reconnect: i32,
+            raw_salt: i32,
             out: *mut Response,
         ) -> u32;
     }
     #[derive(Default)]
     pub struct Usb {
+        mode: PrfMode,
         public: Vec<u8>,
         enrollment: Enrollment,
+    }
+    impl Usb {
+        pub fn ctap2() -> Self {
+            Self {
+                mode: PrfMode::Ctap2HmacSecret,
+                ..Self::default()
+            }
+        }
+        #[cfg(windows)]
+        pub fn available() -> bool {
+            // SAFETY: reads the system WebAuthn API version without a credential request.
+            unsafe { vault_webauthn_available() != 0 }
+        }
+        fn raw_salt(&self, rp: &str) -> io::Result<bool> {
+            match self.mode {
+                PrfMode::WebAuthn => Ok(false),
+                PrfMode::Ctap2HmacSecret if rp == CTAP2_RP_ID => Ok(true),
+                _ => Err(reject()),
+            }
+        }
+    }
+    #[test]
+    fn salt_transform_depends_on_vault_mode_even_for_identical_rps() {
+        let direct = Usb::ctap2();
+        assert!(direct.raw_salt(CTAP2_RP_ID).unwrap());
+        assert!(direct.raw_salt("other.example").is_err());
+        assert!(!Usb::default().raw_salt(CTAP2_RP_ID).unwrap());
     }
     #[derive(Default, PartialEq)]
     enum Enrollment {
@@ -162,6 +193,7 @@ mod windows {
         challenge: &[u8; 32],
         salt: Option<&[u8; 32]>,
         reconnect: bool,
+        raw_salt: bool,
     ) -> io::Result<Response> {
         let mut json = client_data(rp, challenge, salt.is_none())?;
         let site: Vec<_> = rp.encode_utf16().chain([0]).collect();
@@ -186,6 +218,7 @@ mod windows {
                 value.as_mut_ptr(),
                 account,
                 reconnect.into(),
+                raw_salt.into(),
                 &mut out,
             )
         } {
@@ -199,7 +232,8 @@ mod windows {
         fn register(&mut self, rp: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
             let mut nonce = [0; 32];
             SystemRandom::new().fill(&mut nonce).map_err(|_| reject())?;
-            let registration = call(rp, exclude, &nonce, None, false)?.registration(rp)?;
+            let registration =
+                call(rp, exclude, &nonce, None, false, self.raw_salt(rp)?)?.registration(rp)?;
             self.enrollment = Enrollment::FirstAssertion;
             Ok(registration)
         }
@@ -212,6 +246,9 @@ mod windows {
         }
     }
     impl VerifiedPrf for Usb {
+        fn mode(&self) -> PrfMode {
+            self.mode
+        }
         fn evaluate(
             &mut self,
             rp: &str,
@@ -220,7 +257,7 @@ mod windows {
             challenge: &[u8; 32],
         ) -> io::Result<Secret> {
             let reconnect = self.enrollment == Enrollment::Reconnect;
-            let response = call(rp, id, challenge, Some(salt), reconnect)?;
+            let response = call(rp, id, challenge, Some(salt), reconnect, self.raw_salt(rp)?)?;
             let result = response.assertion(rp, id, &self.public, challenge)?;
             self.enrollment.verified();
             Ok(result)
@@ -237,6 +274,43 @@ mod tests {
         rand::SystemRandom,
         signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
     };
+    #[test]
+    fn raw_mode_signed_assertion_binds_extension_data() {
+        let rng = SystemRandom::new();
+        let alg = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let doc = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(alg, doc.as_ref(), &rng).unwrap();
+        let rp = CTAP2_RP_ID;
+        let nonce = [9; 32];
+        let mut r = Response::empty();
+        r.id_len = 1;
+        r.id[0] = 7;
+        r.auth[..32].copy_from_slice(hash(rp.as_bytes()).as_ref());
+        r.auth[32] = 0x85;
+        // CBOR map: {"hmac-secret": <32 synthetic encrypted bytes>}.
+        let extension = [b"\xa1\x6bhmac-secret\x58\x20".as_slice(), &[42; 32]].concat();
+        r.auth[37..37 + extension.len()].copy_from_slice(&extension);
+        r.auth_len = (37 + extension.len()) as u32;
+        let json = client_data(rp, &nonce, false).unwrap();
+        let signed = [&r.auth[..r.auth_len as usize], hash(&json).as_ref()].concat();
+        let sig = key.sign(&rng, &signed).unwrap();
+        r.sig_len = sig.as_ref().len() as u32;
+        r.sig[..sig.as_ref().len()].copy_from_slice(sig.as_ref());
+        let public = key.public_key().as_ref();
+
+        assert!(r.assertion(rp, &[7], public, &nonce).is_ok());
+        assert!(r.assertion(rp, &[8], public, &nonce).is_err());
+        assert!(r.assertion(rp, &[7], public, &[8; 32]).is_err());
+        assert!(r.assertion("other.example", &[7], public, &nonce).is_err());
+        r.auth[37 + extension.len() - 1] ^= 1;
+        assert!(r.assertion(rp, &[7], public, &nonce).is_err());
+        r.auth[37 + extension.len() - 1] ^= 1;
+        r.auth[32] &= !0x80;
+        assert!(r.assertion(rp, &[7], public, &nonce).is_err());
+        r.auth[32] |= 0x80;
+        r.auth_len = 37;
+        assert!(r.assertion(rp, &[7], public, &nonce).is_err());
+    }
     #[test]
     fn signed_assertion_binds_context() {
         let rng = SystemRandom::new();

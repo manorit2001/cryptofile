@@ -430,7 +430,7 @@ mod tests {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub(crate) mod desktop {
     use super::*;
     use std::ffi::CStr;
@@ -507,25 +507,6 @@ pub(crate) mod desktop {
         if !output.status.success() || bytes.pop() != Some(b'\n') {
             return Err(reject());
         }
-        Ok(bytes)
-    }
-    #[cfg(windows)]
-    pub fn available() -> bool {
-        true
-    }
-    #[cfg(windows)]
-    fn pin(prompt: &str) -> io::Result<Zeroizing<Vec<u8>>> {
-        extern "C" {
-            fn vault_ctap_pin(prompt: *const u16, out: *mut u8) -> i32;
-        }
-        let text: Vec<_> = prompt.encode_utf16().chain([0]).collect();
-        let mut bytes = Zeroizing::new(vec![0; 64]);
-        // SAFETY: helper writes at most 64 bytes and never retains the prompt.
-        let n = unsafe { vault_ctap_pin(text.as_ptr(), bytes.as_mut_ptr()) };
-        if !(1..64).contains(&n) {
-            return Err(reject());
-        }
-        bytes.truncate(n as usize);
         Ok(bytes)
     }
     pub fn select(

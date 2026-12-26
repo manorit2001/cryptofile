@@ -887,6 +887,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           Text(
             nfc
                 ? 'Have two different NFC keys ready. Enter the backup PIN and hold the key near your phone.'
+                : Platform.isWindows
+                ? 'Connect only your backup USB key. Enter its PIN only in Windows Security and touch the key when prompted.'
                 : 'Connect only your backup USB key. Enter its FIDO2 PIN and touch the key when prompted.',
           ),
           const Text(
@@ -942,6 +944,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
         ] else ...[
           if (hardware && hardwareReady) ...[
+            if (Platform.isWindows)
+              const Text(
+                'Use your USB security key. Enter its PIN only in Windows Security.',
+              ),
             if (offlineRestore)
               const Text(
                 'Read-only recovery is on. This copy may be out of date.',
