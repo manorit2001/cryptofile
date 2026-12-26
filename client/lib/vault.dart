@@ -63,11 +63,25 @@ class VaultError implements Exception {
 }
 
 class Vault {
-  Vault(this.repo, this.transport) {
+  Vault(this.repo, this.transport, {this.offlineRestore = false}) {
     if (!p.isAbsolute(repo)) throw const VaultError();
   }
   final String repo;
+  final bool offlineRestore;
   final Transport transport;
+
+  Future<String?> createHardware({required bool recovery}) async {
+    final result = await transport(repo, {
+      'op': 'init',
+      'hardware': recovery ? 'with-recovery' : 'hardware-only',
+    });
+    final value = result['secret'];
+    if (result['ok'] != true ||
+        (recovery ? value is! String || !validKey(value) : value != null)) {
+      throw const VaultError();
+    }
+    return value as String?;
+  }
 
   Future<String> init() async {
     final secret = (await transport(repo, {'op': 'init'}))['secret'] as String;
@@ -80,18 +94,51 @@ class Vault {
     String secret,
     Map<String, Object> fields,
   ) async {
-    if (!validKey(secret)) throw const VaultError();
+    final hardware = secret == 'primary' || secret == 'backup';
+    final session = secret.startsWith('session:');
+    if (!hardware && !validKey(session ? secret.substring(8) : secret)) {
+      throw const VaultError();
+    }
     final result = await transport(repo, {
       'op': op,
-      'secret': secret,
+      if (offlineRestore) 'offline_restore': true,
+      if (hardware)
+        'hardware': secret
+      else if (session)
+        'session': secret.substring(8)
+      else
+        'secret': secret,
       ...fields,
     });
-    if (op != 'list' && result['ok'] != true) throw const VaultError();
+    if (op != 'list' && op != 'unlock' && result['ok'] != true) {
+      throw const VaultError();
+    }
     return result;
   }
 
-  Future<List<Version>> list(String secret) async {
-    final result = await _request('list', secret, {});
+  bool needsDrill = false, recoveryOnly = false, driveConfigured = false;
+  Future<void> backup(String secret, String path) async {
+    await _request('backup', secret, {'path': path});
+  }
+
+  Future<void> drill(String path) async {
+    await _request('drill', 'backup', {'path': path});
+  }
+
+  bool scrubDue = false;
+  String? handle, header;
+  Future<List<Version>> list(String secret, {bool unlock = false}) async {
+    final result = await _request(unlock ? 'unlock' : 'list', secret, {});
+    if (unlock) {
+      final token = result['session'];
+      if (token is! String || !validKey(token)) throw const VaultError();
+      handle = 'session:$token';
+    }
+    scrubDue = result['scrubDue'] == true;
+    header = result['header'] as String?;
+    driveConfigured = result['driveConfigured'] == true;
+    needsDrill = result['needsDrill'] == true;
+    recoveryOnly = result['recoveryOnly'] == true;
     return [for (final v in result['versions'] as List) _version(v)];
   }
 
@@ -112,8 +159,141 @@ class Vault {
     );
   }
 
-  Future<void> verify(String secret, Version version) async {
-    await _request('verify', secret, {'snapshot': version.snapshot});
+  Future<String> approve(
+    String role,
+    String pin,
+    String request,
+    String code,
+  ) async {
+    final result = await _request('approve', role, {
+      'header': pin,
+      'data': request.trim(),
+      'name': code.trim(),
+    });
+    return result['grant'] as String;
+  }
+
+  Future<Map<String, dynamic>> peer(
+    String pin, {
+    String? snapshot,
+    String? grant,
+    String? file,
+    String? output,
+  }) async {
+    if (!validKey(pin) || (snapshot != null && !validKey(snapshot))) {
+      throw const VaultError();
+    }
+    final response = await transport(repo, {
+      'op': snapshot == null
+          ? 'peer-request'
+          : file == null
+          ? 'peer-list'
+          : 'peer-export',
+      'header': pin,
+      'snapshot': ?snapshot,
+      'data': ?grant,
+      if (file != null) ...{'name': file, 'path': output!},
+    });
+    if (response['ok'] != true) throw const VaultError();
+    return response;
+  }
+
+  Future<void> connectDrive(String secret) async {
+    await _request('connect-drive', secret, {});
+  }
+
+  Future<void> disconnectDrive(String secret) async {
+    await _request('disconnect-drive', secret, {});
+  }
+
+  Future<String> checkDrive(String secret, Version version) async {
+    final report = await _request('check-drive', secret, {
+      'snapshot': version.snapshot,
+    });
+    return "Drive: ${report['verified']} of ${report['total']} encrypted objects matched version ${version.generation}.";
+  }
+
+  Future<int> syncDrive(String secret, Version version) async =>
+      (await _request('sync-drive', secret, {
+            'snapshot': version.snapshot,
+          }))['pending']
+          as int;
+  Future<void> importDocument(
+    String secret,
+    String name,
+    Uint8List bytes,
+  ) async {
+    if (bytes.length > 4 * 1024 * 1024) throw const VaultError();
+    await _request('capture', secret, {
+      'name': name,
+      'data': base64Encode(bytes),
+    });
+  }
+
+  Future<Uint8List> exportDocument(
+    String secret,
+    Version version,
+    Entry file,
+  ) async {
+    if (file.size > 4 * 1024 * 1024) throw const VaultError();
+    final response = await _request('document', secret, {
+      'name': file.name,
+      'snapshot': version.snapshot,
+    });
+    return base64Decode(response['data'] as String);
+  }
+
+  Future<void> moveEntry(
+    String secret,
+    Version version,
+    Entry file,
+    String destination,
+  ) async {
+    await _request('move', secret, {
+      'snapshot': version.snapshot,
+      'name': file.name,
+      'data': destination,
+    });
+  }
+
+  Future<void> resolve(
+    String secret,
+    Version chosen,
+    List<Version> versions,
+  ) async {
+    await _request('resolve', secret, {
+      'snapshot': chosen.snapshot,
+      'heads': [
+        for (final v in versions)
+          if (v.head) v.snapshot,
+      ],
+    });
+  }
+
+  Future<Map<String, dynamic>> review(String secret) async =>
+      (await _request('review', secret, {}))['review'] as Map<String, dynamic>;
+  Future<int> stageRepair(String secret, String path) async =>
+      (await _request('stage-repair', secret, {'path': path}))['layouts']
+          as int;
+
+  Future<int?> verify(String secret, Version version) async {
+    final report = await _request('verify', secret, {
+      'snapshot': version.snapshot,
+    });
+    return report['verifiedBytes'] as int?;
+  }
+
+  Future<String> scrub(String secret) async {
+    final report = await _request('scrub', secret, {});
+    return "Verified ${report['snapshots']} snapshots and ${report['layouts']} parity layouts locally.";
+  }
+
+  Future<int> protect(String secret, Version version, int percent) async {
+    final report = await _request('protect', secret, {
+      'snapshot': version.snapshot,
+      'percent': percent,
+    });
+    return report['layouts'] as int;
   }
 
   Future<void> transfer(

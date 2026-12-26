@@ -3,6 +3,9 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 import 'native.dart';
+import 'documents.dart';
+import 'picker.dart';
+import 'package:flutter/services.dart';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -10,15 +13,31 @@ import 'vault.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  final transport = nativeAvailable ? nativeRequest : (supported ? send : null);
-  final root = Platform.isAndroid && transport != null
+  final transport = nativeAvailable
+      ? nativeRequest
+      : (!Platform.isWindows && supported ? send : null);
+  final root = (Platform.isAndroid || Platform.isIOS) && transport != null
       ? p.join((await getApplicationSupportDirectory()).path, 'vault')
       : null;
-  runApp(VaultApp(transport: transport, root: root));
+  runApp(
+    VaultApp(
+      transport: transport,
+      root: root,
+      hardware: Platform.isWindows,
+      configured: prfConfigured,
+    ),
+  );
 }
 
 class VaultApp extends StatelessWidget {
-  const VaultApp({super.key, required this.transport, this.root});
+  const VaultApp({
+    super.key,
+    required this.transport,
+    this.root,
+    this.hardware = false,
+    this.configured = true,
+  });
+  final bool hardware, configured;
   final String? root;
   final Transport? transport;
 
@@ -37,12 +56,24 @@ class VaultApp extends StatelessWidget {
               ),
             ),
           )
-        : Home(transport: transport!, root: root),
+        : Home(
+            transport: transport!,
+            root: root,
+            hardware: hardware,
+            configured: configured,
+          ),
   );
 }
 
 class Home extends StatefulWidget {
-  const Home({super.key, required this.transport, this.root});
+  const Home({
+    super.key,
+    required this.transport,
+    this.root,
+    this.hardware = false,
+    this.configured = true,
+  });
+  final bool hardware, configured;
   final String? root;
   final Transport transport;
   @override
@@ -54,30 +85,127 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       key = TextEditingController(),
       path = TextEditingController(),
       name = TextEditingController(),
+      search = TextEditingController(),
+      destination = TextEditingController(),
+      stage = TextEditingController(),
       note = TextEditingController();
-  String? pending, secret;
+  Map<String, dynamic>? review;
+  String? confirmBranch;
+  String? pending, secret, ownerPin, pairingOutput, confirmation;
+  bool scrubDue = false;
+  final pairHeader = TextEditingController(),
+      pairSnapshot = TextEditingController(),
+      pairData = TextEditingController(),
+      pairCode = TextEditingController();
+  List<String> peerFiles = [];
+  bool pairingOpen = false;
+  bool driveConfigured = false,
+      choosingDocument = false,
+      destinationReady = false;
+  ({String name, Uint8List bytes})? incoming;
+  void clearDocuments() {
+    final document = incoming;
+    if (document != null) document.bytes.fillRange(0, document.bytes.length, 0);
+    incoming = null;
+    if (destinationReady || (Platform.isAndroid && busy)) {
+      unawaited(cancelDestination());
+    }
+    destinationReady = false;
+  }
+
+  Future<void> pickDocument(bool save) async {
+    lock();
+    final token = epoch;
+    setState(() => choosingDocument = true);
+    try {
+      if (save) {
+        final ready = await chooseDestination('export');
+        if (!mounted || token != epoch) {
+          if (ready) await cancelDestination();
+          return;
+        }
+        destinationReady = ready;
+      } else {
+        final document = await openDocument();
+        if (!mounted || token != epoch) {
+          document?.bytes.fillRange(0, document.bytes.length, 0);
+          return;
+        }
+        incoming = document;
+      }
+      if (mounted && token == epoch) {
+        message = destinationReady || incoming != null
+            ? 'Unlock to finish the document transfer.'
+            : '';
+        arm();
+      }
+    } catch (_) {
+      if (mounted && token == epoch) {
+        message = 'Document unavailable or over 4 MiB.';
+      }
+    } finally {
+      if (mounted) setState(() => choosingDocument = false);
+    }
+  }
+
+  bool needsDrill = false, offlineRestore = false, recoveryOnly = false;
+  final backupPath = TextEditingController();
   String message = '';
-  bool busy = false, shortLock = false;
+  bool busy = false,
+      shortLock = false,
+      offlineRecovery = false,
+      hardwarePending = false;
+  static const lifecycle = MethodChannel('cryptofile/lifecycle');
+  bool unlockingHardware = false, awaitingDrill = false;
   int epoch = 0;
   List<Version> versions = [];
   Version? selected;
   Entry? restore;
   String? verified;
+  int? verifiedBytes;
+  int parity = 0;
   Timer? timer;
-  Vault get vault => Vault(repo.text, widget.transport);
+  Vault get vault =>
+      Vault(repo.text, widget.transport, offlineRestore: offlineRestore);
 
   @override
   void initState() {
     super.initState();
     repo.text = widget.root ?? '';
     WidgetsBinding.instance.addObserver(this);
+    if (widget.hardware) {
+      lifecycle.setMethodCallHandler((call) async {
+        if (call.method == 'deviceRemoved' &&
+            mounted &&
+            (unlockingHardware || secret == 'primary' || secret == 'backup')) {
+          lock();
+        }
+      });
+    }
   }
 
   @override
   void dispose() {
+    if (widget.transport == nativeRequest) lockNative();
+    if (widget.hardware) lifecycle.setMethodCallHandler(null);
+    clearDocuments();
     WidgetsBinding.instance.removeObserver(this);
     timer?.cancel();
-    for (final field in [repo, key, path, name, note]) {
+    for (final field in [
+      repo,
+      key,
+      path,
+      name,
+      note,
+      backupPath,
+      search,
+      destination,
+      stage,
+      pairHeader,
+      pairSnapshot,
+      pairData,
+      pairCode,
+    ]) {
       field.dispose();
     }
     super.dispose();
@@ -85,6 +213,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (choosingDocument &&
+        secret == null &&
+        state != AppLifecycleState.detached) {
+      return;
+    }
     if (state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
@@ -93,17 +226,42 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   void lock() => setState(() {
+    if (widget.transport == nativeRequest) lockNative();
     epoch++;
+    clearDocuments();
+    ownerPin = pairingOutput = confirmation = null;
+    pairingOpen = false;
+    peerFiles = [];
+    driveConfigured = false;
     timer?.cancel();
     pending = secret = verified = null;
+    awaitingDrill = recoveryOnly = needsDrill = false;
+    verifiedBytes = null;
+    parity = 0;
     versions = [];
+    review = null;
+    confirmBranch = null;
     selected = null;
     restore = null;
-    for (final field in [repo, key, path, name, note]) {
+    for (final field in [
+      repo,
+      key,
+      path,
+      name,
+      note,
+      backupPath,
+      search,
+      destination,
+      stage,
+      pairHeader,
+      pairSnapshot,
+      pairData,
+      pairCode,
+    ]) {
       field.clear();
     }
     repo.text = widget.root ?? '';
-    shortLock = false;
+    shortLock = offlineRecovery = hardwarePending = offlineRestore = false;
     message = busy
         ? 'Locked. The outstanding operation may still finish.'
         : 'Locked';
@@ -115,7 +273,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   Future<void> run(Future<void> Function(int) task) async {
-    if (busy) return;
+    if (busy || choosingDocument) return;
     final token = epoch;
     setState(() {
       busy = true;
@@ -123,31 +281,69 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     });
     try {
       await task(token);
-    } catch (_) {
+    } catch (e) {
       if (mounted && token == epoch) {
-        message =
-            'Operation failed. Check the key, vault, and file paths. Refresh before retrying.';
+        message = e is VaultError && e.detail.contains('Unsupported')
+            ? 'Security key unavailable. Check the configured RP, Windows WebAuthn and USB key PRF support.'
+            : 'Operation failed. Check the key, vault, and file paths. Refresh before retrying.';
       }
     } finally {
       if (mounted) {
         setState(() {
-          busy = false;
+          unlockingHardware = busy = false;
         });
       }
     }
   }
 
-  Future<void> refresh(int token) async {
-    final candidate = secret ?? key.text;
+  Future<void> refresh(int token, [String? hardware]) async {
+    unlockingHardware = hardware != null;
+    final candidate = hardware ?? secret ?? key.text;
+    if (pending == null &&
+        hardware == null &&
+        secret == null &&
+        !validKey(candidate)) {
+      message = 'Enter a valid recovery key.';
+      return;
+    }
     if (pending != null && pending != candidate) {
       message = 'Recovery key does not match.';
       return;
     }
-    final result = await vault.list(candidate);
+    final session = vault;
+    final result = await session.list(
+      candidate,
+      unlock:
+          widget.transport == nativeRequest &&
+          !hardwarePending &&
+          secret == null &&
+          hardware == null,
+    );
     if (!mounted || token != epoch) return;
-    secret = candidate;
+    if (hardwarePending) {
+      pending = null;
+      hardwarePending = false;
+      key.clear();
+      message = 'Recovery confirmed. Insert the primary key to unlock.';
+      return;
+    }
+    ownerPin = session.header;
+    pairingOutput = null;
+    peerFiles = [];
+    pairData.clear();
+    pairCode.clear();
+    pairingOpen = false;
+    scrubDue = session.scrubDue;
+    driveConfigured = session.driveConfigured;
+    needsDrill = session.needsDrill;
+    recoveryOnly = session.recoveryOnly;
+    secret = session.handle ?? candidate;
     pending = null;
     key.clear();
+    review = null;
+    confirmBranch = null;
+    search.clear();
+    destination.clear();
     versions = result;
     selected = result.firstOrNull;
     restore = null;
@@ -171,58 +367,458 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     smartDashesType: SmartDashesType.disabled,
     smartQuotesType: SmartQuotesType.disabled,
     decoration: InputDecoration(labelText: label),
-    onChanged: (_) => arm(),
+    onChanged: (_) {
+      arm();
+      if (controller == repo ||
+          controller == pairHeader ||
+          controller == pairSnapshot ||
+          controller == pairData ||
+          controller == pairCode) {
+        setState(() {
+          peerFiles = [];
+          if (ownerPin != null ||
+              controller == repo ||
+              controller == pairHeader) {
+            pairingOutput = confirmation = null;
+          }
+        });
+      }
+    },
   );
 
-  List<Widget> onboarding() => [
-    if (pending == null) ...[
-      const Text(
-        'Open a local vault or create one in a new directory. Keep a separate offline copy of the recovery key. Anyone with the key can read the vault.',
-      ),
-      if (widget.root == null)
-        input(repo, 'Absolute vault directory')
-      else
-        const Text(
-          'This device • app-private vault. Uninstalling removes local data.',
-        ),
-      OutlinedButton(
-        onPressed: () => run((token) async {
-          final result = await vault.init();
-          if (mounted && token == epoch) {
-            key.clear();
-            pending = result;
-            arm();
-          }
-        }),
-        child: const Text('Create vault'),
-      ),
-    ] else ...[
-      const Text(
-        'Record this recovery key offline now. It disappears on lock or minimize. Retype it below to confirm.',
-      ),
-      Text(
-        pending!,
-        style: const TextStyle(fontFamily: 'monospace', fontSize: 18),
-      ),
-    ],
-    input(key, 'Recovery key', hidden: true),
-    FilledButton(
-      onPressed: () => run(refresh),
-      child: Text(pending == null ? 'Unlock' : 'Confirm key and open'),
+  Widget browse({required bool save}) => OutlinedButton(
+    onPressed: () => run((token) async {
+      final selected = await pickFile(save: save);
+      if (selected != null && mounted && token == epoch) path.text = selected;
+    }),
+    child: Text(save ? 'Choose destination' : 'Choose source file'),
+  );
+
+  Widget pairing({required bool owner}) => ExpansionTile(
+    initiallyExpanded: pairingOpen,
+    onExpansionChanged: (open) => pairingOpen = open,
+    title: Text(
+      owner
+          ? 'Approve another Windows device'
+          : 'Restore on a paired Windows device',
     ),
-  ];
+    children: [
+      if (owner) ...[
+        const Text(
+          'Share this header fingerprint and the selected snapshot ID over a trusted channel. Verify the confirmation code directly on the other device. A grant allows access to this vault epoch, including future copies until rotation.',
+        ),
+        SelectableText(ownerPin!),
+        if (selected != null) SelectableText(selected!.snapshot),
+        input(pairData, 'Device request', lines: 3),
+        input(pairCode, 'Code from the other device'),
+        OutlinedButton(
+          onPressed: () => run((t) async {
+            pairingOutput = null;
+            final grant = await vault.approve(
+              secret!,
+              ownerPin!,
+              pairData.text,
+              pairCode.text,
+            );
+            if (mounted && t == epoch) {
+              pairingOutput = grant;
+            }
+          }),
+          child: const Text('Verify key and grant access'),
+        ),
+      ] else ...[
+        const Text(
+          'Use an offline copy. Obtain both fingerprints directly from the owner. Save the returned grant for later access. The device key stays on this Windows account.',
+        ),
+        input(pairHeader, 'Trusted header fingerprint'),
+        OutlinedButton(
+          onPressed: () => run((t) async {
+            final result = await vault.peer(pairHeader.text.trim());
+            if (mounted && t == epoch) {
+              pairingOutput = result['request'] as String;
+              confirmation = result['code'] as String;
+              arm();
+            }
+          }),
+          child: const Text('Show device request'),
+        ),
+        input(pairSnapshot, 'Trusted snapshot ID'),
+        input(pairData, 'Grant from owner', lines: 3),
+        OutlinedButton(
+          onPressed: () => run((t) async {
+            peerFiles = [];
+            final r = await vault.peer(
+              pairHeader.text.trim(),
+              snapshot: pairSnapshot.text.trim(),
+              grant: pairData.text.trim(),
+            );
+            if (mounted && t == epoch) {
+              peerFiles = [
+                for (final f in r['files'] as List) f['name'] as String,
+              ];
+              arm();
+            }
+          }),
+          child: const Text('Read pinned snapshot'),
+        ),
+        if (peerFiles.isNotEmpty) ...[
+          input(path, 'New plaintext destination file'),
+          browse(save: true),
+          for (final file in peerFiles)
+            TextButton(
+              onPressed: () => run((t) async {
+                await vault.peer(
+                  pairHeader.text.trim(),
+                  snapshot: pairSnapshot.text.trim(),
+                  grant: pairData.text.trim(),
+                  file: file,
+                  output: path.text,
+                );
+                if (mounted && t == epoch) {
+                  path.clear();
+                  message = 'Export complete.';
+                }
+              }),
+              child: Text('Export plaintext: $file'),
+            ),
+        ],
+      ],
+      if (pairingOutput != null) ...[
+        Text(
+          owner
+              ? 'Grant to send to the device'
+              : 'Request to send to the owner',
+        ),
+        SelectableText(pairingOutput!),
+        if (!owner && confirmation != null) ...[
+          const Text('Confirm separately'),
+          SelectableText(confirmation!),
+        ],
+      ],
+    ],
+  );
+
+  List<Widget> onboarding() {
+    if (awaitingDrill) {
+      return [
+        const Text(
+          'Remove the primary key and insert the backup key. Verify this copy before importing files.',
+        ),
+        input(backupPath, 'Absolute backup directory'),
+        verifyBackup(),
+        TextButton(onPressed: lock, child: const Text('Cancel and lock')),
+      ];
+    }
+    return [
+      if (pending == null) ...[
+        const Text(
+          'Open a local vault or create one in a new directory. Keep a separate offline copy of the recovery key. Anyone with the key can read the vault.',
+        ),
+        if (widget.root == null)
+          input(repo, 'Absolute vault directory')
+        else
+          const Text(
+            'This device • app-private vault. Uninstalling removes local data.',
+          ),
+        if (Platform.isAndroid) ...[
+          const Text(
+            'Choose a file or a new plaintext destination before unlocking. Limit: 4 MiB. Cancelling may leave an empty destination.',
+          ),
+          OutlinedButton(
+            onPressed: () => pickDocument(false),
+            child: const Text('Choose document to import'),
+          ),
+          OutlinedButton(
+            onPressed: () => pickDocument(true),
+            child: const Text('Choose export destination'),
+          ),
+        ],
+        if (Platform.isWindows && widget.transport == nativeRequest)
+          pairing(owner: false),
+        if (widget.hardware) ...[
+          SwitchListTile(
+            title: const Text('Read-only recovery from a separate backup'),
+            subtitle: const Text(
+              'Skips local history checkpoints. Verify the snapshot ID independently; the backup may be old.',
+            ),
+            value: offlineRestore,
+            onChanged: (v) => setState(() => offlineRestore = v),
+          ),
+          if (!widget.configured)
+            const Text(
+              'Security key setup is unavailable: this build has no configured WebAuthn relying party. Only explicit offline recovery is available.',
+            )
+          else ...[
+            FilledButton(
+              onPressed: () => run((t) => refresh(t, 'primary')),
+              child: const Text('Unlock with primary key'),
+            ),
+            OutlinedButton(
+              onPressed: () => run((t) => refresh(t, 'backup')),
+              child: const Text('Use backup key'),
+            ),
+            if (!offlineRestore) ...[
+              const Text(
+                'New vault: have two different USB security keys ready. Register the backup first, then the primary. Each operation requires verification. Without offline recovery, losing both keys loses access.',
+              ),
+              SwitchListTile(
+                title: const Text(
+                  'Also create an independent offline recovery key',
+                ),
+                value: offlineRecovery,
+                onChanged: (v) => setState(() => offlineRecovery = v),
+              ),
+              OutlinedButton(
+                onPressed: () => run((token) async {
+                  final result = await vault.createHardware(
+                    recovery: offlineRecovery,
+                  );
+                  if (!mounted || token != epoch) return;
+                  key.clear();
+                  pending = result;
+                  hardwarePending = result != null;
+                  if (result == null) {
+                    message =
+                        'Hardware-only vault created. Unlock with the primary key.';
+                  }
+                  arm();
+                }),
+                child: const Text('Create with two security keys'),
+              ),
+            ],
+          ],
+          const Divider(),
+          const Text(
+            'Explicit offline recovery or existing recovery-only vault',
+          ),
+        ] else
+          OutlinedButton(
+            onPressed: () => run((token) async {
+              final result = await vault.init();
+              if (mounted && token == epoch) {
+                key.clear();
+                pending = result;
+                arm();
+              }
+            }),
+            child: const Text('Create vault'),
+          ),
+      ] else ...[
+        const Text(
+          'Save this recovery key offline, then enter it below to confirm. Locking or minimizing hides the key here. Copies may remain in clipboard history.',
+        ),
+        SelectableText(
+          pending!,
+          style: const TextStyle(fontFamily: 'monospace', fontSize: 18),
+        ),
+      ],
+      input(key, 'Recovery key', hidden: true),
+      FilledButton(
+        onPressed: () => run(refresh),
+        child: Text(
+          hardwarePending
+              ? 'Confirm recovery key'
+              : pending == null
+              ? (widget.hardware ? 'Recover with offline key' : 'Unlock')
+              : 'Confirm key and open',
+        ),
+      ),
+    ];
+  }
+
+  void prepareDrill() {
+    final root = repo.text, copy = backupPath.text;
+    lock();
+    repo.text = root;
+    backupPath.text = copy;
+    awaitingDrill = true;
+    message = '';
+    arm();
+  }
+
+  Widget verifyBackup() => OutlinedButton(
+    onPressed: () => run((t) async {
+      await vault.drill(backupPath.text);
+      if (mounted && t == epoch) {
+        lock();
+        message = 'Backup verified. Reinsert the primary key and unlock.';
+      }
+    }),
+    child: const Text('Verify with backup key'),
+  );
 
   List<Widget> browser() {
     final version = selected;
     final target = restore;
+    final writable = !needsDrill && !offlineRestore && !recoveryOnly;
     final conflict = versions.where((v) => v.head).length > 1;
     return [
       Text(repo.text, style: Theme.of(context).textTheme.titleLarge),
       const Text('Local vault • Upload status unknown'),
-      if (conflict)
+      if (Platform.isWindows && !driveConfigured && writable)
         const Text(
-          'Conflicting versions. Import is paused. Review and export each branch separately.',
+          'Drive unavailable: this build has no Google desktop client configured.',
         ),
+      if (writable && driveConfigured)
+        ExpansionTile(
+          title: const Text('Google Drive'),
+          children: [
+            const Text(
+              'Connect in your browser. Upload is manual and keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
+            ),
+            OutlinedButton(
+              onPressed: () => run((t) async {
+                await vault.connectDrive(secret!);
+                if (mounted && t == epoch) {
+                  message = 'Google Drive connected. No upload started.';
+                }
+              }),
+              child: const Text('Connect Google Drive'),
+            ),
+            if (version != null)
+              OutlinedButton(
+                onPressed: () => run((t) async {
+                  final report = await vault.checkDrive(secret!, version);
+                  if (mounted && t == epoch) {
+                    message = report;
+                  }
+                }),
+                child: const Text('Download and verify remote objects'),
+              ),
+            if (!conflict && version != null)
+              FilledButton(
+                onPressed: () => run((t) async {
+                  final left = await vault.syncDrive(secret!, version);
+                  if (mounted && t == epoch) {
+                    message = left == 0
+                        ? 'Upload queue empty. Remote restore has not been verified.'
+                        : '$left objects pending. Continue upload to resume.';
+                  }
+                }),
+                child: const Text('Upload or resume'),
+              ),
+            TextButton(
+              onPressed: () => run((t) async {
+                await vault.disconnectDrive(secret!);
+                if (mounted && t == epoch) {
+                  message = 'Drive disconnected locally.';
+                }
+              }),
+              child: const Text('Disconnect locally'),
+            ),
+          ],
+        ),
+      if (recoveryOnly)
+        const Text(
+          'Offline key • restore only. Unlock with a security key to make changes.',
+        ),
+      if (offlineRestore) const Text('Read-only recovery • freshness unknown'),
+      if (widget.hardware && !offlineRestore && !recoveryOnly) ...[
+        if (needsDrill)
+          const Text(
+            'Imports locked. Create a fresh backup on separate offline storage before switching keys.',
+          ),
+        input(backupPath, 'Absolute backup directory'),
+        OutlinedButton(
+          onPressed: () => run((t) async {
+            await vault.backup(secret!, backupPath.text);
+            if (mounted && t == epoch) {
+              if (needsDrill) prepareDrill();
+              message = 'Backup written. Keep this copy separate.';
+            }
+          }),
+          child: const Text('Create offline backup'),
+        ),
+        if (needsDrill)
+          TextButton(
+            onPressed: prepareDrill,
+            child: const Text('Verify an existing backup'),
+          ),
+      ],
+      if (writable && versions.isNotEmpty && scrubDue)
+        const Text(
+          'Weekly integrity check due. Keep this device powered during the check.',
+        ),
+      OutlinedButton(
+        onPressed: () => run((token) async {
+          final report = await vault.scrub(secret!);
+          if (mounted && token == epoch) {
+            review = null;
+            scrubDue = false;
+            message = report;
+          }
+        }),
+        child: const Text('Check all local snapshots and parity'),
+      ),
+      if (writable)
+        ExpansionTile(
+          initiallyExpanded: review != null,
+          title: const Text('Maintenance and retention'),
+          children: [
+            OutlinedButton(
+              onPressed: () => run((t) async {
+                final r = await vault.review(secret!);
+                if (mounted && t == epoch) review = r;
+              }),
+              child: const Text('Review local protection'),
+            ),
+            if (review case final r?) ...[
+              Text(
+                r['due'] == true
+                    ? 'Weekly integrity check due.'
+                    : 'Integrity check recorded within the past week.',
+              ),
+              Text(
+                "${(r['layouts'] as List).length} parity layouts. Suggested versions to keep (nothing is deleted):",
+              ),
+              for (final v in versions)
+                if (v.head || (r['targets'] as List).contains(v.snapshot))
+                  TextButton(
+                    onPressed: () => setState(() {
+                      selected = v;
+                      restore = null;
+                      confirmBranch = null;
+                      path.clear();
+                    }),
+                    child: Text(
+                      'View version ${v.generation} • ${v.snapshot.substring(0, 8)}',
+                    ),
+                  ),
+              if ((r['layouts'] as List).isNotEmpty) ...[
+                input(stage, 'New repair directory outside vault'),
+                OutlinedButton(
+                  onPressed: () => run((t) async {
+                    final count = await vault.stageRepair(secret!, stage.text);
+                    if (mounted && t == epoch) {
+                      message =
+                          'Reconstructed $count encrypted layouts. Original files unchanged.';
+                    }
+                  }),
+                  child: const Text('Stage encrypted repairs'),
+                ),
+              ],
+            ],
+          ],
+        ),
+      if (conflict) ...[
+        const Text(
+          'Conflicting versions. Review each branch before choosing which complete file list to keep as current. All prior versions remain available.',
+        ),
+        if (writable && version != null && version.head)
+          OutlinedButton(
+            onPressed: confirmBranch == version.snapshot
+                ? () => run((t) async {
+                    await vault.resolve(secret!, version, versions);
+                    if (mounted && t == epoch) await refresh(t);
+                  })
+                : () => setState(() => confirmBranch = version.snapshot),
+            child: Text(
+              confirmBranch == version.snapshot
+                  ? 'Confirm this branch as current'
+                  : 'Use selected branch',
+            ),
+          ),
+      ],
       OutlinedButton(
         onPressed: () => run(refresh),
         child: const Text('Refresh history'),
@@ -257,18 +853,72 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             setState(() {
               verified = null;
             });
-            await vault.verify(secret!, version);
-            if (mounted && token == epoch) verified = version.snapshot;
+            final bytes = await vault.verify(secret!, version);
+            if (mounted && token == epoch) {
+              verified = version.snapshot;
+              verifiedBytes = bytes;
+            }
           }),
           child: const Text('Verify snapshot'),
         ),
+        if (verified == version.snapshot && verifiedBytes != null)
+          Text(
+            '$verifiedBytes encrypted bytes verified locally • Drive coverage unknown',
+          ),
+        if (!offlineRestore && !needsDrill && !conflict && !recoveryOnly)
+          ExpansionTile(
+            title: const Text('Local parity for this snapshot'),
+            children: [
+              const Text(
+                'Extra storage depends on padding and stripe size. A copy on this disk cannot cover device loss. Existing parity is retained.',
+              ),
+              DropdownButton<int>(
+                value: parity,
+                items: [
+                  for (final rate in [0, 10, 20, 50])
+                    DropdownMenuItem(
+                      value: rate,
+                      child: Text(rate == 0 ? 'Off' : '$rate%'),
+                    ),
+                ],
+                onChanged: (v) => setState(() => parity = v!),
+              ),
+              OutlinedButton(
+                onPressed: parity == 0
+                    ? null
+                    : () => run((token) async {
+                        final count = await vault.protect(
+                          secret!,
+                          version,
+                          parity,
+                        );
+                        if (mounted && token == epoch) {
+                          message =
+                              'Created $count parity layouts. Make a new offline backup.';
+                        }
+                      }),
+                child: const Text('Add parity'),
+              ),
+            ],
+          ),
+        if (target == null && version.files.length > 1)
+          TextField(
+            controller: search,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              labelText: 'Search names and folders',
+            ),
+          ),
         if (target == null)
-          for (final f in version.files)
+          for (final f in version.files.where(
+            (f) => f.name.toLowerCase().contains(search.text.toLowerCase()),
+          ))
             ListTile(
               title: Text(f.name),
               subtitle: Text('${f.size} bytes'),
               trailing: const Icon(Icons.restore),
               onTap: () => setState(() {
+                destination.text = f.name;
                 restore = f;
                 path.clear();
               }),
@@ -281,7 +931,52 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         const Text(
           'Export writes an unencrypted copy. Choose a new file outside your vault.',
         ),
+        if (writable && !conflict && version.head)
+          ExpansionTile(
+            title: const Text('Move or rename in vault'),
+            children: [
+              input(destination, 'Vault path, e.g. Work/notes.txt'),
+              OutlinedButton(
+                onPressed: () => run((t) async {
+                  await vault.moveEntry(
+                    secret!,
+                    version,
+                    target,
+                    destination.text,
+                  );
+                  if (mounted && t == epoch) await refresh(t);
+                }),
+                child: const Text('Save new path'),
+              ),
+            ],
+          ),
+        if (Platform.isAndroid && destinationReady)
+          FilledButton(
+            onPressed: target.size > 4 * 1024 * 1024
+                ? null
+                : () => run((t) async {
+                    final bytes = await vault.exportDocument(
+                      secret!,
+                      version,
+                      target,
+                    );
+                    try {
+                      if (!mounted || t != epoch) return;
+                      destinationReady = false;
+                      await writeDestination(bytes);
+                      if (mounted && t == epoch) message = 'Document exported.';
+                    } finally {
+                      bytes.fillRange(0, bytes.length, 0);
+                    }
+                  }),
+            child: const Text('Write plaintext to selected document'),
+          ),
+        if (Platform.isAndroid && !destinationReady)
+          const Text(
+            'Lock and choose a document destination before unlocking to export through Android.',
+          ),
         input(path, 'Absolute destination file'),
+        if (Platform.isWindows) browse(save: true),
         FilledButton(
           onPressed: () => run((token) async {
             await vault.transfer(
@@ -300,13 +995,33 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ),
         TextButton(
           onPressed: () => setState(() {
+            if (destinationReady) clearDocuments();
             restore = null;
             path.clear();
           }),
           child: const Text('Cancel'),
         ),
-      ] else if (!conflict) ...[
+      ] else if (!conflict &&
+          !needsDrill &&
+          !offlineRestore &&
+          !recoveryOnly) ...[
+        if (incoming case final document?)
+          FilledButton(
+            onPressed: () => run((t) async {
+              await vault.importDocument(
+                secret!,
+                document.name,
+                document.bytes,
+              );
+              if (mounted && t == epoch) {
+                clearDocuments();
+                await refresh(t);
+              }
+            }),
+            child: Text('Import ${document.name}'),
+          ),
         input(path, 'Absolute source file'),
+        if (Platform.isWindows) browse(save: false),
         FilledButton(
           onPressed: () => run((token) async {
             await vault.transfer(secret!, path.text);
@@ -341,7 +1056,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           arm();
         }),
       ),
-      const Text('Device approval unavailable with this local CLI.'),
+      if (writable && ownerPin != null) pairing(owner: true),
     ];
   }
 
@@ -364,7 +1079,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               spacing: 12,
               children: [
                 if (message.isNotEmpty) Text(message, semanticsLabel: message),
-                if (busy)
+                if (busy || choosingDocument)
                   const LinearProgressIndicator()
                 else if (secret == null)
                   ...onboarding()

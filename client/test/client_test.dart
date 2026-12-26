@@ -5,9 +5,21 @@ import 'dart:io';
 import 'package:cryptofile/main.dart';
 import 'package:cryptofile/native.dart';
 import 'package:cryptofile/vault.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
+
+Future<void> removeDevice(WidgetTester tester) async {
+  await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+    'cryptofile/lifecycle',
+    const StandardMethodCodec().encodeMethodCall(
+      const MethodCall('deviceRemoved'),
+    ),
+    (_) {},
+  );
+  await tester.pump();
+}
 
 void main() {
   final key = 'ab' * 32;
@@ -25,6 +37,131 @@ void main() {
       },
     ],
   };
+
+  testWidgets('unconfigured Windows cannot create a recovery-only vault', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      VaultApp(
+        hardware: true,
+        configured: false,
+        transport: (_, _) async => throw StateError('unexpected request'),
+      ),
+    );
+    expect(find.textContaining('no configured WebAuthn'), findsOneWidget);
+    expect(find.text('Create vault'), findsNothing);
+    expect(find.text('Create with two security keys'), findsNothing);
+    expect(find.text('Recover with offline key'), findsOneWidget);
+  });
+  testWidgets('drill blocks ingestion and uses only the backup credential', (
+    tester,
+  ) async {
+    final calls = <Map<String, Object>>[];
+    await tester.pumpWidget(
+      VaultApp(
+        hardware: true,
+        transport: (_, req) async {
+          calls.add(req);
+          if (req['op'] == 'list') return {...versions, 'needsDrill': true};
+          return {'ok': true};
+        },
+      ),
+    );
+    Future<void> tap(String text) async {
+      await tester.ensureVisible(find.text(text));
+      await tester.tap(find.text(text));
+      await tester.pumpAndSettle();
+    }
+
+    await tester.enterText(find.byType(TextField).first, repo);
+    await tap('Unlock with primary key');
+    expect(find.text('Import file'), findsNothing);
+    expect(find.text('Encrypt note'), findsNothing);
+    final copy = p.absolute('backup');
+    await tester.enterText(find.byType(TextField).first, copy);
+    await tap('Create offline backup');
+    await removeDevice(tester);
+    expect(find.text('one.txt'), findsNothing);
+    expect(find.text('Recover with offline key'), findsNothing);
+    await tap('Verify with backup key');
+    expect(calls.last, {'op': 'drill', 'hardware': 'backup', 'path': copy});
+    expect(find.text('Unlock with primary key'), findsOneWidget);
+  });
+  testWidgets(
+    'Windows selects hardware explicitly and never retries recovery',
+    (tester) async {
+      final calls = <Map<String, Object>>[];
+      await tester.pumpWidget(
+        VaultApp(
+          hardware: true,
+          transport: (_, request) async {
+            calls.add(request);
+            if (request['op'] == 'init') return {'ok': true, 'secret': null};
+            if (request['hardware'] == 'primary') {
+              throw const VaultError('Unsupported');
+            }
+            return versions;
+          },
+        ),
+      );
+      Future<void> press(String label) async {
+        await tester.ensureVisible(find.text(label));
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+      }
+
+      await tester.enterText(find.byType(TextField).first, repo);
+      await press('Create with two security keys');
+      expect(calls.single, {'op': 'init', 'hardware': 'hardware-only'});
+      await press('Unlock with primary key');
+      expect(find.textContaining('Security key unavailable'), findsOneWidget);
+      expect(calls.length, 2);
+      await press('Use backup key');
+      expect(calls.last, {'op': 'list', 'hardware': 'backup'});
+      expect(find.text('one.txt'), findsOneWidget);
+      await removeDevice(tester);
+      expect(find.text('one.txt'), findsNothing);
+      expect(find.text('Unlock with primary key'), findsOneWidget);
+    },
+  );
+
+  testWidgets('device removal invalidates a pending hardware unlock', (
+    tester,
+  ) async {
+    final reply = Completer<Map<String, dynamic>>();
+    await tester.pumpWidget(
+      VaultApp(hardware: true, transport: (_, _) => reply.future),
+    );
+    await tester.enterText(find.byType(TextField).first, repo);
+    await tester.ensureVisible(find.text('Unlock with primary key'));
+    await tester.tap(find.text('Unlock with primary key'));
+    await removeDevice(tester);
+    reply.complete(versions);
+    await tester.pumpAndSettle();
+    expect(find.text('one.txt'), findsNothing);
+    expect(find.text('Unlock with primary key'), findsOneWidget);
+  });
+
+  testWidgets('recovery for a hardware vault exposes restore only', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      VaultApp(
+        hardware: true,
+        transport: (_, _) async => {...versions, 'recoveryOnly': true},
+      ),
+    );
+    await tester.enterText(find.byType(TextField).first, repo);
+    await tester.enterText(find.byType(TextField).last, key);
+    final recover = find.text('Recover with offline key');
+    await tester.ensureVisible(recover);
+    await tester.tap(recover);
+    await tester.pumpAndSettle();
+    expect(find.text('one.txt'), findsOneWidget);
+    expect(find.text('Import file'), findsNothing);
+    expect(find.text('Create offline backup'), findsNothing);
+    expect(find.text('Local parity for this snapshot'), findsNothing);
+  });
 
   test(
     'requests are explicit and invalid inputs never reach the CLI',
@@ -81,6 +218,55 @@ void main() {
   testWidgets('unsupported build accepts no sensitive input', (tester) async {
     await tester.pumpWidget(const VaultApp(transport: null));
     expect(find.byType(TextField), findsNothing);
+  });
+
+  testWidgets('recovery key supports copy and clears on lock or minimize', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var copied = false;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = call.arguments['text'] == key;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.pumpWidget(
+      VaultApp(transport: (_, _) async => {'secret': key}),
+    );
+    for (final minimize in [false, true]) {
+      await tester.enterText(find.byType(TextField).first, repo);
+      await tester.tap(find.text('Create vault'));
+      await tester.pumpAndSettle();
+      final field = find.descendant(
+        of: find.byType(SelectableText),
+        matching: find.byType(EditableText),
+      );
+      final state = tester.state<EditableTextState>(field);
+      state.selectAll(SelectionChangedCause.keyboard);
+      copied = false;
+      state.copySelection(SelectionChangedCause.keyboard);
+      await tester.pump();
+      expect(copied, isTrue);
+      if (minimize) {
+        for (final lifecycle in [
+          AppLifecycleState.inactive,
+          AppLifecycleState.hidden,
+          AppLifecycleState.inactive,
+          AppLifecycleState.resumed,
+        ]) {
+          tester.binding.handleAppLifecycleStateChanged(lifecycle);
+        }
+      } else {
+        await tester.tap(find.text('Lock'));
+      }
+      await tester.pumpAndSettle();
+      expect(find.byType(SelectableText), findsNothing);
+      expect(find.text('Unlock'), findsOneWidget);
+    }
   });
 
   testWidgets(
@@ -155,7 +341,13 @@ void main() {
       final version = history.firstWhere(
         (v) => v.files.any((f) => f.name == 'one.txt'),
       );
-      await vault.verify(secret, version);
+      expect(await vault.verify(secret, version), greaterThan(0));
+      expect(await vault.protect(secret, version, 20), greaterThan(0));
+      expect(await vault.scrub(secret), contains('2 snapshots'));
+      final backup = Vault(p.join(temp.path, 'backup'), transport);
+      await vault.backup(secret, backup.repo);
+      expect(await backup.scrub(secret), contains('1 parity layouts'));
+      expect((await backup.list(secret)).first.snapshot, version.snapshot);
       final dest = File(p.join(temp.path, 'output'));
       await vault.transfer(
         secret,
@@ -164,6 +356,14 @@ void main() {
         name: 'one.txt',
       );
       expect(await dest.readAsString(), 'hello');
+      if (label == 'FFI') {
+        await vault.list(secret, unlock: true);
+        final handle = vault.handle!;
+        expect((await vault.list(handle)).length, 2);
+        await expectLater(backup.list(handle), throwsA(isA<VaultError>()));
+        lockNative();
+        await expectLater(vault.list(handle), throwsA(isA<VaultError>()));
+      }
       await expectLater(vault.list('00' * 32), throwsA(isA<VaultError>()));
       await expectLater(
         vault.transfer(
