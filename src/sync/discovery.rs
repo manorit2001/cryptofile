@@ -165,7 +165,7 @@ fn announcement_id(filename: &str, prefix: &str) -> Option<ObjectId> {
         return None;
     }
     let mut bytes = [0; 32];
-    for (byte, pair) in bytes.iter_mut().zip(digest.chunks_exact(2)) {
+    for (byte, pair) in bytes.iter_mut().zip(digest.as_chunks::<2>().0) {
         let nibble = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
         *byte = nibble(pair[0]) << 4 | nibble(pair[1]);
     }

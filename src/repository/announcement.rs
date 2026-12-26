@@ -62,8 +62,8 @@ impl Repository {
             .map_err(|_| invalid())?;
         let mut objects = BTreeSet::new();
         let mut previous = None;
-        for chunk in body[44..].chunks_exact(32) {
-            let id = ObjectId(chunk.try_into().map_err(|_| invalid())?);
+        for chunk in body[44..].as_chunks::<32>().0 {
+            let id = ObjectId(*chunk);
             if previous.is_some_and(|prev| prev >= id) {
                 return Err(invalid());
             }

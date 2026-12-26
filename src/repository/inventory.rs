@@ -102,8 +102,8 @@ fn parse(bytes: &[u8]) -> io::Result<Inventory> {
     let header = bytes[49..end].to_vec();
     let mut objects = BTreeSet::new();
     let mut previous = None;
-    for chunk in bytes[end..].chunks_exact(32) {
-        let id = ObjectId(chunk.try_into().unwrap());
+    for chunk in bytes[end..].as_chunks::<32>().0 {
+        let id = ObjectId(*chunk);
         if previous.is_some_and(|p| p >= id) {
             return Err(invalid());
         }
