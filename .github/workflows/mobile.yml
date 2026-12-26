@@ -32,14 +32,25 @@ jobs:
           sudo chgrp "$(id -gn)" /dev/kvm
           sudo chmod g+rw /dev/kvm
           rustup target add x86_64-linux-android
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865'
-          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" sh scripts/android.sh x86_64
+          # Share Flutter's NDK and leave room for emulator userdata and Gradle.
+          ndk=28.2.13676358
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          for dir in "$ANDROID_HOME"/ndk/*; do
+            if [[ -d $dir && ${dir##*/} != "$ndk" ]]; then
+              "$sdkmanager" --uninstall "ndk;${dir##*/}"
+            fi
+          done
+          "$sdkmanager" "ndk;$ndk"
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk" sh scripts/android.sh x86_64
+          df -h "$HOME"
       - name: Run Android Credential Manager and vault tests
         if: runner.os == 'Linux'
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 35
           arch: x86_64
+          disk-size: 3072M
+          emulator-boot-timeout: 300
           target: google_apis
           disable-animations: true
           working-directory: client
