@@ -87,6 +87,41 @@ fn layout_key(key: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key("vault-core stripe layout v1", key)
 }
 
+fn shard_count(data: usize, percent: u8) -> io::Result<usize> {
+    if percent == 0 {
+        return Ok(0);
+    }
+    if !(1..=20).contains(&data) || percent > 100 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok((data * percent as usize).div_ceil(100))
+}
+
+/// Upper bound on new parity and encrypted layout bytes for one verified group.
+/// Excludes filesystem overhead, reference files and staging space.
+pub fn protection_bytes(store: &Store, ids: &[ObjectId], percent: u8) -> io::Result<u64> {
+    let count = shard_count(ids.len(), percent)?;
+    if count == 0 {
+        return Ok(0);
+    }
+    // Every byte in a JSON-encoded parity ID uses at most three digits.
+    let mut layout = Layout {
+        data: Vec::new(),
+        parity: vec![ObjectId([255; 32]); count],
+    };
+    let mut width = 0;
+    for (i, &id) in ids.iter().enumerate() {
+        let len = store.path(id).metadata()?.len();
+        if !((HEADER + TAG) as u64..=LIMIT as u64).contains(&len) || ids[..i].contains(&id) {
+            return Err(invalid());
+        }
+        width = width.max(len);
+        layout.data.push((id, len as usize));
+    }
+    let layout_bytes = HEADER + serde_json::to_vec(&layout)?.len() + TAG;
+    Ok(parity_bytes(width, count as u8).ok_or_else(invalid)? + layout_bytes as u64)
+}
+
 /// Zero disables parity. Otherwise round the requested percentage up to whole shards.
 pub fn protect(
     store: &Store,
@@ -94,14 +129,10 @@ pub fn protect(
     ids: &[ObjectId],
     percent: u8,
 ) -> io::Result<Option<ObjectId>> {
-    if percent == 0 {
+    let count = shard_count(ids.len(), percent)?;
+    if count == 0 {
         return Ok(None);
     }
-    if ids.len() > 20 || percent > 100 {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let count = (ids.len() * percent as usize).div_ceil(100);
-    check_counts(ids.len(), count)?;
     let mut layout = Layout {
         data: vec![],
         parity: vec![],
@@ -161,10 +192,22 @@ pub fn inventory(store: &Store, key: &[u8; 32], id: ObjectId) -> io::Result<Vec<
 
 /// Reconstruct and verify the entire stripe before publishing to a separate store.
 pub fn repair(source: &Store, target: &Store, key: &[u8; 32], id: ObjectId) -> io::Result<()> {
-    if source.0 == target.0 {
+    repair_with_layout(source, source, target, key, id)
+}
+
+/// Use an independently saved layout when the primary layout is missing or corrupt.
+/// All data and parity shards are read from `source` only.
+pub fn repair_with_layout(
+    source: &Store,
+    layouts: &Store,
+    target: &Store,
+    key: &[u8; 32],
+    id: ObjectId,
+) -> io::Result<()> {
+    if source.0 == target.0 || layouts.0 == target.0 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let layout = layout(source, key, id)?;
+    let layout = layout(layouts, key, id)?;
     let width = layout
         .data
         .iter()
@@ -211,7 +254,7 @@ pub fn repair(source: &Store, target: &Store, key: &[u8; 32], id: ObjectId) -> i
     for (expected, bytes) in verified {
         publish(target, expected, &bytes)?;
     }
-    mirror(source, target, &[id])
+    mirror(layouts, target, &[id])
 }
 
 /// Proposed calendar buckets; all snapshots remain retained regardless of age.
@@ -286,6 +329,8 @@ mod tests {
         for (name, lost) in [
             ("data", vec![0, 1]),
             ("mixed", vec![1, 10]),
+            ("parity", vec![10, 11]),
+            ("no-parity", vec![0, 10, 11]),
             ("beyond", vec![0, 1, 2]),
         ] {
             let damaged = Store::open(dir.path().join(name))?;
@@ -348,6 +393,73 @@ mod tests {
         assert_eq!(reopened.restore_file(&KEY, version, old)?, b"old");
         assert_eq!(reopened.restore_file(&KEY, next, new)?, b"new");
         assert!(reopened.restore_file(&KEY, next, old).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_layout_restores_large_file_and_manifest() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = Store::open(dir.path().join("source"))?;
+        let layouts = Store::open(dir.path().join("layouts"))?;
+        let stage = Store::open(dir.path().join("stage"))?;
+        let version = FileVersion {
+            vault_id: [1; 16],
+            file_id: [2; 16],
+            generation: 1,
+        };
+        let data = vec![42; MAX_CHUNK + 1];
+        let manifest = source.put_file(&KEY, version, &data)?;
+        let mut ids = source.visit_file(&KEY, version, manifest, |_| Ok(()))?.1;
+        ids.push(manifest);
+        let bound = protection_bytes(&source, &ids, 50)?;
+        let id = protect(&source, &KEY, &ids, 50)?.unwrap();
+        let all = inventory(&source, &KEY, id)?;
+        let actual: u64 = all[ids.len()..]
+            .iter()
+            .map(|&id| source.path(id).metadata().unwrap().len())
+            .sum();
+        assert!(actual <= bound && bound - actual <= 2 * 32 * 2);
+        mirror(&source, &layouts, &[id])?;
+        std::fs::write(source.path(id), b"bad")?;
+        std::fs::remove_file(source.path(ids[0]))?;
+        std::fs::remove_file(source.path(manifest))?;
+        assert!(repair(&source, &stage, &KEY, id).is_err());
+        assert!(repair_with_layout(&source, &layouts, &layouts, &KEY, id).is_err());
+        assert!(repair_with_layout(&source, &layouts, &stage, &[0; 32], id).is_err());
+        assert_eq!(scrub(&stage, &all), all);
+        repair_with_layout(&source, &layouts, &stage, &KEY, id)?;
+        assert!(scrub(&stage, &all).is_empty());
+        assert_eq!(stage.restore_file(&KEY, version, manifest)?, data);
+        assert_eq!(std::fs::read(source.path(id))?, b"bad");
+        assert_eq!(scrub(&source, &all), [ids[0], manifest, id]);
+        Ok(())
+    }
+
+    #[test]
+    fn capacity_includes_rounding_and_rejects_invalid_groups() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let id = store.put(&KEY, &[1])?;
+        assert_eq!(protection_bytes(&store, &[], 0)?, 0);
+        assert!(protection_bytes(&store, &[], 10).is_err());
+        assert!(protection_bytes(&store, &[id, id], 10).is_err());
+        assert!(protection_bytes(&store, &[id], 101).is_err());
+        assert_eq!(shard_count(10, 11)?, 2);
+        assert_eq!(shard_count(20, 100)?, 20);
+        assert!(shard_count(21, 10).is_err());
+        assert_eq!(parity_bytes(u64::MAX, 1), None);
+        assert_eq!(parity_bytes(u64::MAX / 2, 2), None);
+        let bound = protection_bytes(&store, &[id], 1)?;
+        let layout = protect(&store, &KEY, &[id], 1)?.unwrap();
+        let all = inventory(&store, &KEY, layout)?;
+        let parity = store.path(all[1]).metadata()?.len();
+        assert_eq!(
+            Some(parity),
+            parity_bytes(store.path(id).metadata()?.len(), 1)
+        );
+        assert!(parity + store.path(layout).metadata()?.len() <= bound);
+        assert!(space_available(10000, 1000 + bound, bound));
+        assert!(!space_available(10000, 999 + bound, bound));
         Ok(())
     }
 

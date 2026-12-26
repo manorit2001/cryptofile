@@ -1,25 +1,30 @@
 //! Blocking Drive replication for authenticated lists of encrypted Store objects.
 use super::{ObjectId, Store, HEADER, MAX_CHUNK, PREFIX, TAG};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{self, Read, Write},
+    sync::OnceLock,
     time::Duration,
 };
 use tempfile::NamedTempFile;
 use ureq::{http::Response, Body};
 use url::Url;
+use zeroize::Zeroizing;
 
 const LIMIT: usize = HEADER + TAG + MAX_CHUNK;
 const BASE: &str = "https://www.googleapis.com";
 const MAX_STATE: u64 = 32 * 1024 * 1024;
-const STATE: &str = "replication-v1.json";
+const STATE: &str = "replication-v2";
 
 #[derive(Debug)]
 pub enum Error {
     Local(io::Error),
     Unauthorized,
+    AccountMismatch,
     Quota,
     Http(u16),
     Transient,
@@ -109,6 +114,10 @@ enum Job {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+    account: Option<String>,
+    // Only the front download can have an interrupted ciphertext prefix.
+    #[serde(default)]
+    partial: String,
     jobs: VecDeque<Job>,
     completed: BTreeMap<String, String>,
 }
@@ -117,15 +126,34 @@ pub struct Queue<'a> {
     store: &'a Store,
     _lock: File,
     state: State,
+    key: Zeroizing<[u8; 32]>,
 }
 impl<'a> Queue<'a> {
-    pub fn open(store: &'a Store) -> io::Result<Self> {
+    pub fn open(store: &'a Store, vault_key: &[u8; 32]) -> io::Result<Self> {
         let lock = store.lock("replication.lock")?;
+        // Legacy queues contain plaintext bearer URLs. Never import unauthenticated jobs.
+        if store.0.join("replication-v1.json").try_exists()? {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let key = Zeroizing::new(blake3::derive_key(
+            "cryptofile replication state v2",
+            vault_key,
+        ));
         let state = match File::open(store.0.join(STATE)) {
-            Ok(f) if f.metadata()?.len() <= MAX_STATE => {
-                serde_json::from_reader(io::BufReader::new(f.take(MAX_STATE)))?
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(MAX_STATE + 41).read_to_end(&mut bytes)?;
+                if !(40..=MAX_STATE as usize + 40).contains(&bytes.len()) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let (nonce, ciphertext) = bytes.split_at(24);
+                let plain = Zeroizing::new(
+                    XChaCha20Poly1305::new((&*key).into())
+                        .decrypt(nonce.into(), ciphertext)
+                        .map_err(|_| io::ErrorKind::InvalidData)?,
+                );
+                serde_json::from_slice(&plain)?
             }
-            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e),
         };
@@ -133,20 +161,89 @@ impl<'a> Queue<'a> {
             store,
             _lock: lock,
             state,
+            key,
         })
     }
     fn save(&self) -> io::Result<()> {
         let mut tmp = NamedTempFile::new_in(&self.store.0)?;
-        let bytes = serde_json::to_vec(&self.state)?;
+        let bytes = Zeroizing::new(serde_json::to_vec(&self.state)?);
         if bytes.len() as u64 > MAX_STATE {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        tmp.write_all(&bytes)?;
+        let nonce = crate::keys::random::<24>()?;
+        let sealed = XChaCha20Poly1305::new((&*self.key).into())
+            .encrypt((&nonce).into(), bytes.as_slice())
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        tmp.write_all(&nonce)?;
+        tmp.write_all(&sealed)?;
         tmp.as_file().sync_all()?;
         tmp.persist(self.store.0.join(STATE)).map_err(|e| e.error)?;
         #[cfg(unix)]
         File::open(&self.store.0)?.sync_all()?;
         Ok(())
+    }
+    /// Pin the permission ID confirmed by the user during account selection.
+    pub fn bind_account(&mut self, permission_id: &str) -> Result<()> {
+        validate_id(permission_id)?;
+        match self.state.account.as_deref() {
+            Some(id) if id == permission_id => return Ok(()),
+            Some(_) => return Err(Error::AccountMismatch),
+            // Never adopt sessions or mappings written before account binding existed.
+            None if !self.state.completed.is_empty()
+                || self.state.jobs.iter().any(|job| {
+                    !matches!(
+                        job,
+                        Job::Upload {
+                            remote: None,
+                            session: None,
+                            ..
+                        }
+                    )
+                }) =>
+            {
+                return Err(Error::AccountMismatch)
+            }
+            None => {}
+        }
+        self.state.account = Some(permission_id.into());
+        self.save()?;
+        Ok(())
+    }
+    pub(crate) fn check_account(&self, drive: &Drive) -> Result<()> {
+        let expected = self
+            .state
+            .account
+            .as_deref()
+            .ok_or(Error::AccountMismatch)?;
+        if drive.permission_id()? != expected {
+            return Err(Error::AccountMismatch);
+        }
+        Ok(())
+    }
+    pub(crate) fn contains_only_uploads(&self, objects: &[ObjectId]) -> bool {
+        let allowed: BTreeSet<_> = objects.iter().copied().collect();
+        self.state
+            .jobs
+            .iter()
+            .all(|job| matches!(job, Job::Upload { id, .. } if allowed.contains(id)))
+    }
+    pub(crate) fn uploads_ordered(&self, objects: &[ObjectId]) -> bool {
+        let mut order = BTreeMap::new();
+        for (index, id) in objects.iter().enumerate() {
+            order.entry(*id).or_insert(index);
+        }
+        let mut previous = None;
+        self.state.jobs.iter().all(|job| {
+            let Job::Upload { id, .. } = job else {
+                return false;
+            };
+            let Some(&index) = order.get(id) else {
+                return false;
+            };
+            let valid = previous.is_none_or(|last| last < index);
+            previous = Some(index);
+            valid
+        })
     }
     pub fn pending(&self) -> usize {
         self.state.jobs.len()
@@ -154,12 +251,45 @@ impl<'a> Queue<'a> {
     pub fn remote_id(&self, id: ObjectId) -> Option<&str> {
         self.state.completed.get(&name(id)).map(String::as_str)
     }
+    /// Check actual remote bytes. Forget stale mappings only on confirmed loss or corruption.
+    pub fn reconcile(&mut self, drive: &Drive, id: ObjectId) -> Result<bool> {
+        let Some(remote) = self.remote_id(id) else {
+            return Ok(false);
+        };
+        self.check_account(drive)?;
+        match drive.download(remote, id, &mut Vec::new()) {
+            Ok(()) => Ok(true),
+            Err(Error::Http(404 | 410) | Error::Corrupt) => {
+                self.state.completed.remove(&name(id));
+                self.save()?;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
     /// Append one authenticated batch, with its encrypted snapshot last.
     pub fn publish(&mut self, objects: &[ObjectId], snapshot: ObjectId) -> io::Result<()> {
+        // Reconciliation may have invalidated dependencies of an already queued snapshot.
+        let position = self
+            .state
+            .jobs
+            .iter()
+            .position(|j| matches!(j, Job::Upload { id, .. } if *id == snapshot))
+            .unwrap_or(self.state.jobs.len());
+        let mut tail = self.state.jobs.split_off(position);
+        if !tail.is_empty() {
+            let required: BTreeSet<_> = objects.iter().copied().collect();
+            let (dependencies, rest) = tail.into_iter().partition::<VecDeque<_>, _>(
+                |j| matches!(j, Job::Upload { id, .. } if *id != snapshot && required.contains(id)),
+            );
+            self.state.jobs.extend(dependencies);
+            tail = rest;
+        }
         let mut seen: BTreeSet<_> = self
             .state
             .jobs
             .iter()
+            .chain(&tail)
             .filter_map(|j| match j {
                 Job::Upload { id, .. } => Some(*id),
                 _ => None,
@@ -179,9 +309,13 @@ impl<'a> Queue<'a> {
                 });
             }
         }
+        self.state.jobs.append(&mut tail);
         self.save()
     }
     pub fn fetch(&mut self, objects: &[(ObjectId, String)]) -> io::Result<()> {
+        if self.state.account.is_none() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         for (_, remote) in objects {
             validate_id(remote).map_err(|_| io::ErrorKind::InvalidInput)?;
         }
@@ -210,9 +344,8 @@ impl<'a> Queue<'a> {
         drive: &Drive,
         key: impl Fn(ObjectId) -> Option<[u8; 32]>,
     ) -> Result<Option<ObjectId>> {
-        let mut partial = Vec::new();
         for attempt in 0..=2 {
-            match self.transfer(drive, &mut partial, &key) {
+            match self.transfer(drive, &key) {
                 Err(Error::Transient) if attempt < 2 => {
                     std::thread::sleep(Duration::from_millis(250 << attempt))
                 }
@@ -224,24 +357,38 @@ impl<'a> Queue<'a> {
     fn transfer(
         &mut self,
         drive: &Drive,
-        partial: &mut Vec<u8>,
         key: &impl Fn(ObjectId) -> Option<[u8; 32]>,
     ) -> Result<Option<ObjectId>> {
         let Some(job) = self.state.jobs.front() else {
             return Ok(None);
         };
+        self.check_account(drive)?;
         let (id, remote) = match job {
             Job::Download { id, remote } => {
-                if !self.store.path(*id).try_exists()? {
-                    drive.download(remote, *id, partial)?;
-                    crate::publish(&self.store.path(*id), partial)?;
+                let local = self.store.path(*id).try_exists()?;
+                if !local {
+                    let mut partial = STANDARD
+                        .decode(&self.state.partial)
+                        .map_err(|_| Error::Corrupt)?;
+                    if let Err(e) = drive.download(remote, *id, &mut partial) {
+                        match e {
+                            Error::Transient => self.state.partial = STANDARD.encode(partial),
+                            Error::Http(416) | Error::Corrupt | Error::InvalidResponse => {
+                                self.state.partial.clear()
+                            }
+                            _ => return Err(e),
+                        }
+                        self.save()?;
+                        return Err(e);
+                    }
+                    crate::publish(&self.store.path(*id), &partial)?;
                 } else {
                     read(self.store, *id)?;
                 }
                 if let Some(k) = key(*id) {
                     self.store.get(&k, *id)?;
                 }
-                (*id, remote.clone())
+                (*id, (!local).then(|| remote.clone()))
             }
             Job::Upload {
                 id,
@@ -267,7 +414,7 @@ impl<'a> Queue<'a> {
                             session = Some(url);
                         }
                         // A lost completion response can leave an already-created file.
-                        Err(Error::Http(409)) => drive.download(&remote, id, partial)?,
+                        Err(Error::Http(409)) => drive.download(&remote, id, &mut Vec::new())?,
                         Err(e) => return Err(e),
                     }
                 }
@@ -280,10 +427,13 @@ impl<'a> Queue<'a> {
                         result => result?,
                     }
                 }
-                (id, remote)
+                (id, Some(remote))
             }
         };
-        self.state.completed.insert(name(id), remote);
+        if let Some(remote) = remote {
+            self.state.completed.insert(name(id), remote);
+        }
+        self.state.partial.clear();
         self.state.jobs.pop_front();
         self.save()?;
         Ok(Some(id))
@@ -353,7 +503,8 @@ fn check(mut response: Response<Body>) -> Result<Response<Body>> {
 
 pub struct Drive {
     agent: ureq::Agent,
-    auth: String,
+    auth: Zeroizing<String>,
+    permission: OnceLock<String>,
     base: String,
 }
 impl Drive {
@@ -367,15 +518,40 @@ impl Drive {
             .into();
         Self {
             agent,
-            auth: format!("Bearer {access_token}"),
+            auth: Zeroizing::new(format!("Bearer {access_token}")),
+            permission: OnceLock::new(),
             base: BASE.into(),
         }
+    }
+    /// The token is immutable for this client. Verify every replacement token afresh.
+    pub fn permission_id(&self) -> Result<&str> {
+        if let Some(id) = self.permission.get() {
+            return Ok(id);
+        }
+        let mut response = check(
+            self.agent
+                .get(format!(
+                    "{}/drive/v3/about?fields=user(permissionId)",
+                    self.base
+                ))
+                .header("Authorization", self.auth.as_str())
+                .call()?,
+        )?;
+        if response.status() != 200 {
+            return Err(Error::InvalidResponse);
+        }
+        let about = json(&mut response)?;
+        let id = about["user"]["permissionId"]
+            .as_str()
+            .ok_or(Error::InvalidResponse)?;
+        validate_id(id)?;
+        Ok(self.permission.get_or_init(|| id.into()))
     }
     fn generate_id(&self) -> Result<String> {
         let mut res = check(
             self.agent
                 .get(format!("{}/drive/v3/files/generateIds?count=1", self.base))
-                .header("Authorization", &self.auth)
+                .header("Authorization", self.auth.as_str())
                 .call()?,
         )?;
         let v = json(&mut res)?;
@@ -401,7 +577,7 @@ impl Drive {
                     "{}/upload/drive/v3/files?uploadType=resumable",
                     self.base
                 ))
-                .header("Authorization", &self.auth)
+                .header("Authorization", self.auth.as_str())
                 .header("X-Upload-Content-Type", "application/octet-stream")
                 .header("X-Upload-Content-Length", len.to_string())
                 .send_json(serde_json::json!({"id":remote,"name":name(id)}))?,
@@ -429,7 +605,7 @@ impl Drive {
             let mut res = check(
                 self.agent
                     .put(url.as_str())
-                    .header("Authorization", &self.auth)
+                    .header("Authorization", self.auth.as_str())
                     .header("Content-Type", "application/octet-stream")
                     .header("Content-Range", range)
                     .send(body)?,
@@ -463,26 +639,48 @@ impl Drive {
         let mut req = self
             .agent
             .get(format!("{}/drive/v3/files/{remote}?alt=media", self.base))
-            .header("Authorization", &self.auth)
+            .header("Authorization", self.auth.as_str())
             .header("Accept-Encoding", "identity");
+        if partial.len() > LIMIT {
+            return Err(Error::Corrupt);
+        }
         if !partial.is_empty() {
             req = req.header("Range", format!("bytes={}-", partial.len()));
         }
         let mut res = check(req.call()?)?;
-        match res.status().as_u16() {
-            200 => partial.clear(),
-            206 if res
-                .headers()
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.starts_with(&format!("bytes {}-", partial.len()))) => {}
+        let expected = match res.status().as_u16() {
+            200 => {
+                partial.clear();
+                None
+            }
+            206 if !partial.is_empty() => {
+                let range = res
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or(Error::InvalidResponse)?;
+                let total = range
+                    .split_once('/')
+                    .and_then(|(_, n)| n.parse::<usize>().ok())
+                    .ok_or(Error::InvalidResponse)?;
+                if total <= partial.len()
+                    || total > LIMIT
+                    || range != format!("bytes {}-{}/{total}", partial.len(), total - 1)
+                {
+                    return Err(Error::InvalidResponse);
+                }
+                Some(total)
+            }
             _ => return Err(Error::InvalidResponse),
-        }
+        };
         res.body_mut()
             .as_reader()
             .take((LIMIT + 1 - partial.len()) as u64)
             .read_to_end(partial)
             .map_err(|_| Error::Transient)?;
+        if expected.is_some_and(|n| partial.len() != n) {
+            return Err(Error::InvalidResponse);
+        }
         verify(id, partial)
     }
 }
@@ -497,7 +695,27 @@ mod tests {
     };
     type Reply = (u16, &'static str, Vec<u8>);
     type Requests = Vec<(String, Vec<u8>)>;
-    fn mock(replies: Vec<Reply>) -> (Drive, thread::JoinHandle<Requests>) {
+    #[test]
+    fn reviewed_batch_rejects_unrelated_or_out_of_order_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut queue = Queue::open(&store, &[8; 32]).unwrap();
+        let a = ObjectId([1; 32]);
+        let b = ObjectId([2; 32]);
+        queue.publish(&[a, b], b).unwrap();
+        assert!(queue.contains_only_uploads(&[a, b]));
+        assert!(queue.uploads_ordered(&[a, b]));
+        assert!(!queue.contains_only_uploads(&[b]));
+        assert!(!queue.uploads_ordered(&[b, a]));
+    }
+
+    fn bound(store: &Store) -> Queue<'_> {
+        let mut queue = Queue::open(store, &[8; 32]).unwrap();
+        queue.bind_account("123").unwrap();
+        queue
+    }
+    fn mock(mut replies: Vec<Reply>) -> (Drive, thread::JoinHandle<Requests>) {
+        replies.insert(0, (200, "", br#"{"user":{"permissionId":"123"}}"#.to_vec()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut drive = Drive::new("mock-token");
         drive.agent = ureq::Agent::config_builder()
@@ -539,11 +757,39 @@ mod tests {
                 write!(socket,"HTTP/1.1 {status} Mock\r\nConnection: close\r\nContent-Length: {len}\r\n{extra}\r\n").unwrap();
                 socket.write_all(&body).unwrap();
             }
+            assert!(requests
+                .remove(0)
+                .0
+                .starts_with("get /drive/v3/about?fields=user(permissionid) "));
             requests
         });
         (drive, handle)
     }
     const LOCATION: &str = "Location: $base/upload/drive/v3/files?upload_id=abc\r\n";
+    #[test]
+    fn protected_queue_rejects_changes_and_rechecks_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let id = store.put(&[1; 32], b"test").unwrap();
+        let mut q = bound(&store);
+        q.state.completed.insert(name(id), "remote".into());
+        q.save().unwrap();
+        drop(q);
+        assert!(Queue::open(&store, &[9; 32]).is_err());
+        let (drive, server) = mock(vec![(401, "", vec![]), (404, "", vec![])]);
+        let mut q = bound(&store);
+        assert!(matches!(q.reconcile(&drive, id), Err(Error::Unauthorized)));
+        assert!(q.remote_id(id).is_some());
+        assert!(!q.reconcile(&drive, id).unwrap());
+        assert!(q.remote_id(id).is_none());
+        server.join().unwrap();
+        drop(q);
+        let path = dir.path().join(STATE);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[30] ^= 1;
+        std::fs::write(path, bytes).unwrap();
+        assert!(Queue::open(&store, &[8; 32]).is_err());
+    }
     #[test]
     fn restart_probe_and_snapshot_last() {
         let dir = tempfile::tempdir().unwrap();
@@ -562,15 +808,15 @@ mod tests {
             (200, LOCATION, vec![]),
             (201, "", br#"{"id":"b"}"#.to_vec()),
         ]);
-        let mut queue = Queue::open(&store).unwrap();
-        assert!(Queue::open(&store).is_err());
+        let mut queue = bound(&store);
+        assert!(Queue::open(&store, &[8; 32]).is_err());
         queue.publish(&[head, id, id], head).unwrap();
         assert!(matches!(
             queue.step(&drive, |_| None),
             Err(Error::Unauthorized)
         ));
         drop(queue);
-        let mut queue = Queue::open(&store).unwrap();
+        let mut queue = bound(&store);
         queue.publish(&[id], head).unwrap();
         assert_eq!(queue.pending(), 2);
         assert_eq!(queue.step(&drive, |_| None).unwrap(), Some(id));
@@ -582,7 +828,7 @@ mod tests {
         assert_eq!(requests[5].1, data[10..]);
         assert_eq!(requests[8].1, read(&store, head).unwrap());
         drop(queue);
-        let mut queue = Queue::open(&store).unwrap();
+        let mut queue = bound(&store);
         queue.publish(&[id], head).unwrap();
         assert_eq!(queue.pending(), 0);
         assert_eq!(queue.remote_id(head), Some("b"));
@@ -597,7 +843,7 @@ mod tests {
         let head = store.put(&key, b"head").unwrap();
         let bytes = read(&store, id).unwrap();
         let replica = Store::open(dst.path()).unwrap();
-        let mut q = Queue::open(&replica).unwrap();
+        let mut q = bound(&replica);
         assert!(q.fetch(&[(id, "a".into()), (head, "../x".into())]).is_err());
         assert_eq!(q.pending(), 0);
         q.fetch(&[(id, "a".into()), (head, "b".into())]).unwrap();
@@ -607,6 +853,7 @@ mod tests {
                 "X-Truncate: yes\r\n",
                 bytes[..bytes.len() - 5].to_vec(),
             ),
+            (401, "", vec![]),
             (
                 206,
                 "Content-Range: bytes 54-58/59\r\n",
@@ -614,10 +861,17 @@ mod tests {
             ),
             (200, "", read(&store, head).unwrap()),
         ]);
+        assert!(matches!(
+            q.step(&drive, |_| Some(key)),
+            Err(Error::Unauthorized)
+        ));
+        assert!(!replica.path(id).exists());
+        drop(q);
+        let mut q = Queue::open(&replica, &[8; 32]).unwrap();
         q.step(&drive, |_| Some(key)).unwrap();
         q.step(&drive, |_| None).unwrap();
         let requests = server.join().unwrap();
-        assert!(requests[1].0.contains("range: bytes=54-"));
+        assert!(requests[2].0.contains("range: bytes=54-"));
         drop(q);
         drop(replica);
         let replica = Store::open(dst.path()).unwrap();
@@ -639,7 +893,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let id = ObjectId([3; 32]);
-        let mut queue = Queue::open(&store).unwrap();
+        let mut queue = bound(&store);
         queue.fetch(&[(id, "a".into())]).unwrap();
         let (drive, server) = mock(vec![
             (
@@ -675,7 +929,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let id = store.put(&[1; 32], b"snapshot").unwrap();
-        let mut queue = Queue::open(&store).unwrap();
+        let mut queue = bound(&store);
         queue.publish(&[], id).unwrap();
         let (drive, server) = mock(vec![
             (200, "", br#"{"ids":["a"]}"#.to_vec()),
@@ -695,5 +949,122 @@ mod tests {
         let req = server.join().unwrap();
         assert_eq!(req[4].1, req[1].1);
         assert!(req[5].0.starts_with("get /drive/v3/files/a?alt=media "));
+    }
+
+    #[test]
+    fn wrong_account_cannot_resume_or_invalidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let id = store.put(&[1; 32], b"payload").unwrap();
+        let mut q = Queue::open(&store, &[8; 32]).unwrap();
+        q.publish(&[], id).unwrap();
+        let (drive, server) = mock(vec![]);
+        assert!(matches!(
+            q.step(&drive, |_| None),
+            Err(Error::AccountMismatch)
+        ));
+        q.bind_account("456").unwrap();
+        q.state.completed.insert(name(id), "remote".into());
+        q.save().unwrap();
+        drop(q);
+        let mut q = Queue::open(&store, &[8; 32]).unwrap();
+        assert!(matches!(q.bind_account("123"), Err(Error::AccountMismatch)));
+        assert!(matches!(
+            q.step(&drive, |_| None),
+            Err(Error::AccountMismatch)
+        ));
+        assert!(matches!(
+            q.reconcile(&drive, id),
+            Err(Error::AccountMismatch)
+        ));
+        assert_eq!(q.remote_id(id), Some("remote"));
+        assert_eq!(q.pending(), 1);
+        assert!(server.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_signed_snapshot_after_account_and_source_loss() {
+        use crate::repository::{hex, Repository};
+        use std::fs;
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("vault");
+        let secret = Repository::create(&root).unwrap();
+        let repo = Repository::open(&root, &secret).unwrap();
+        let head = repo.import("one", b"first").unwrap();
+        let ids = repo.verify(head).unwrap();
+        let expected = repo.coverage(head).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        // Recovery header and approved publication marker travel independently of Drive.
+        fs::create_dir(dst.path().join("refs")).unwrap();
+        for file in ["header-v1".into(), format!("refs/{}.ref", hex(head))] {
+            fs::copy(root.join(&file), dst.path().join(file)).unwrap();
+        }
+        let replica = Store::open(dst.path()).unwrap();
+        let mut q = bound(&replica);
+        let inventory: Vec<_> = ids
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(i, id)| (*id, i.to_string()))
+            .collect();
+        q.fetch(&inventory).unwrap();
+        let mut replies: Vec<_> = inventory
+            .iter()
+            .map(|(id, _)| (200, "", read(repo.store(), *id).unwrap()))
+            .collect();
+        replies.push((401, "", vec![]));
+        let (drive, server) = mock(replies);
+        for (id, _) in inventory {
+            assert_eq!(q.step(&drive, |_| None).unwrap(), Some(id));
+        }
+        assert_eq!(q.pending(), 0);
+        assert!(matches!(
+            q.reconcile(&drive, head),
+            Err(Error::Unauthorized)
+        ));
+        server.join().unwrap();
+        drop((q, drive, repo));
+        drop(replica);
+        src.close().unwrap();
+        let offline = Repository::open(dst.path(), &secret).unwrap();
+        assert_eq!(offline.history(&[head]).unwrap().len(), 1);
+        assert_eq!(offline.coverage(head).unwrap(), expected);
+        assert_eq!(offline.restore(head, "one").unwrap(), b"first");
+        fs::remove_file(offline.store().path(ids[0])).unwrap();
+        assert_eq!(bound(offline.store()).pending(), 0);
+        assert!(offline.coverage(head).is_err());
+        assert!(offline.restore(head, "one").is_err());
+    }
+
+    #[test]
+    fn reconcile_repairs_missing_dependency_before_pending_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let id = store.put(&[1; 32], b"payload").unwrap();
+        let head = store.put(&[1; 32], b"snapshot").unwrap();
+        let mut q = bound(&store);
+        q.state.completed.insert(name(id), "old".into());
+        q.publish(&[id], head).unwrap();
+        let (drive, server) = mock(vec![
+            (200, "", read(&store, id).unwrap()),
+            (200, "", vec![0; 64]),
+            (200, "", br#"{"ids":["fresh"]}"#.to_vec()),
+            (200, LOCATION, vec![]),
+            (200, "", br#"{"id":"fresh"}"#.to_vec()),
+        ]);
+        assert!(q.reconcile(&drive, id).unwrap());
+        assert!(!q.reconcile(&drive, id).unwrap());
+        drop(q);
+        let mut q = bound(&store);
+        assert_eq!(q.remote_id(id), None);
+        // A newer batch may already have queued this repair after the older snapshot.
+        let next = store.put(&[1; 32], b"next").unwrap();
+        q.publish(&[id], next).unwrap();
+        q.publish(&[id], head).unwrap();
+        assert_eq!(q.step(&drive, |_| None).unwrap(), Some(id));
+        assert_eq!(q.remote_id(id), Some("fresh"));
+        assert_eq!(q.pending(), 2);
+        assert!(matches!(q.state.jobs.front(), Some(Job::Upload {id,..}) if *id == head));
+        assert_eq!(server.join().unwrap()[4].1, read(&store, id).unwrap());
     }
 }

@@ -14,6 +14,7 @@ use tempfile::NamedTempFile;
 pub mod client;
 pub mod keys;
 mod manifest;
+pub mod oauth;
 pub mod redundancy;
 pub mod repository;
 pub mod sync;
@@ -38,13 +39,21 @@ fn invalid() -> io::Error {
 
 /// Publish only complete data, without replacing an existing destination.
 pub fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    publish_guarded(path, |f| f.write_all(bytes), || Ok(()))
+}
+fn publish_guarded(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
+    write(tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
+    check()?;
     tmp.persist_noclobber(path).map_err(|e| e.error)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;

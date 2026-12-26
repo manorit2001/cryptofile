@@ -1,0 +1,226 @@
+//! Software test fixture only. No platform calls or real credentials.
+use std::io;
+use vault_core::{
+    client::{client, hardware_client},
+    keys::{Secret, VerifiedPrf},
+    repository::{Authenticator, Repository},
+};
+#[derive(Default)]
+struct Fixture {
+    selected: u8,
+    challenges: Vec<[u8; 32]>,
+    unstable: bool,
+    unavailable: bool,
+    duplicate: bool,
+}
+impl Authenticator for Fixture {
+    fn register(&mut self, _: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let i = if exclude.is_empty() || self.duplicate {
+            1
+        } else {
+            2
+        };
+        Ok((vec![i], vec![i]))
+    }
+    fn select(&mut self, key: &[u8]) -> io::Result<()> {
+        self.selected = key[0];
+        Ok(())
+    }
+}
+impl VerifiedPrf for Fixture {
+    fn evaluate(
+        &mut self,
+        _: &str,
+        id: &[u8],
+        salt: &[u8; 32],
+        challenge: &[u8; 32],
+    ) -> io::Result<Secret> {
+        if self.unavailable {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        assert!(!self.challenges.contains(challenge));
+        self.challenges.push(*challenge);
+        if id != [self.selected] {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut result = Secret::new(*salt);
+        result[0] ^= self.selected;
+        if self.unstable {
+            result[1] ^= self.challenges.len() as u8;
+        }
+        Ok(result)
+    }
+}
+const RP: &str = "vault.example";
+#[test]
+fn independent_slots_backup_and_legacy() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let mut f = Fixture::default();
+    let secret = Repository::create_hardware(&root, RP, &mut f, true)?.unwrap();
+    assert_eq!(f.challenges.len(), 5);
+    let primary = Repository::open_hardware(&root, RP, &mut f, false)?;
+    assert_eq!(f.selected, 2);
+    assert!(primary.import("sample", b"blocked").is_err());
+    let drill = tmp.path().join("offline");
+    primary.backup(&drill)?;
+    assert!(Repository::drill(&root, &root, RP, &mut f).is_err());
+    Repository::drill(&root, &drill, RP, &mut f)?;
+    let recovery = Repository::open(&root, &secret)?;
+    assert_eq!(
+        recovery.import("x", b"blocked").unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let id = primary.import("sample", b"test")?;
+    let layouts = primary.protect(id, 20)?;
+    let dest = tmp.path().join("copy");
+    primary.backup(&dest)?;
+    let backup = Repository::open_hardware(&dest, RP, &mut f, true)?;
+    assert_eq!(f.selected, 1);
+    assert_eq!(backup.restore(id, "sample")?, b"test");
+    assert_eq!(backup.layouts()?, layouts);
+    assert_eq!(backup.scrub()?, (1, 1));
+    let (objects, bytes) = backup.coverage(id)?;
+    assert_eq!(objects, 3);
+    assert!(bytes > 4);
+    let repair = vault_core::Store::open(tmp.path().join("repaired"))?;
+    backup.repair(&repair, layouts[0])?;
+    assert_eq!(
+        Repository::open(&dest, &secret)?.restore(id, "sample")?,
+        b"test"
+    );
+    assert!(Repository::open(&dest, &[0; 32]).is_err());
+    assert!(Repository::open_hardware(&root, "wrong.example", &mut f, false).is_err());
+    f.unavailable = true;
+    assert!(Repository::open_hardware(&root, RP, &mut f, false).is_err());
+    let legacy = tmp.path().join("legacy");
+    let old = Repository::create(&legacy)?;
+    assert!(Repository::open_hardware(&legacy, RP, &mut f, false).is_err());
+    assert!(Repository::create_hardware(&legacy, RP, &mut f, true).is_err());
+    Repository::open(&legacy, &old)?;
+    Ok(())
+}
+#[test]
+fn hardware_only_never_falls_back() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let init = br#"{"op":"init","hardware":"hardware-only"}"#;
+    assert!(client(&root, init).is_err());
+    for mut f in [
+        Fixture {
+            unstable: true,
+            ..Default::default()
+        },
+        Fixture {
+            duplicate: true,
+            ..Default::default()
+        },
+        Fixture {
+            unavailable: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(hardware_client(&root, init, RP, &mut f).is_err());
+        assert!(!root.exists());
+    }
+    let mut f = Fixture::default();
+    let result = hardware_client(&root, init, RP, &mut f)?;
+    assert!(result["secret"].is_null());
+    assert_eq!(f.challenges.len(), 4);
+    assert!(Repository::open(&root, &[0; 32]).is_err());
+    let list = br#"{"op":"list","hardware":"primary"}"#;
+    assert!(client(&root, list).is_err());
+    hardware_client(&root, list, RP, &mut f)?;
+    assert!(hardware_client(
+        &root,
+        br#"{"op":"list","hardware":"primary","secret":"invalid"}"#,
+        RP,
+        &mut f
+    )
+    .is_err());
+    std::fs::write(root.join("header-v1"), b"invalid")?;
+    assert!(hardware_client(&root, list, RP, &mut f).is_err());
+    Ok(())
+}
+#[test]
+fn lost_or_replaced_checkpoint_blocks_access() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root");
+    let base = dir.path().join("trusted");
+    let secret = Repository::create(&root)?;
+    Repository::initialize_checkpoint(&root, &base)?;
+    let repo = Repository::open(&root, &secret)?.checked(&base)?;
+    let id = repo.import("sample", b"one")?;
+    let next = repo.import("sample", b"two")?;
+    let marker = root
+        .join("refs")
+        .join(format!("{}.ref", vault_core::repository::hex(next)));
+    std::fs::remove_file(&marker)?;
+    assert!(repo.history(&[]).is_err());
+    assert!(repo.import("other", b"wrong branch").is_err());
+    assert!(repo.backup(&dir.path().join("backup")).is_err());
+    assert!(repo.enqueue(id).is_err());
+    assert!(Repository::open(&root, &secret)?.checked(&base).is_err());
+    std::fs::write(marker, [])?;
+    let pin = std::fs::read_dir(&base)?.next().unwrap()?.path();
+    std::fs::remove_file(pin)?;
+    assert!(Repository::open(&root, &secret)?.checked(&base).is_err());
+    assert!(Repository::initialize_checkpoint(&root, &base).is_err());
+    Ok(())
+}
+#[test]
+fn windows_dispatch_requires_checkpoint_or_explicit_read_only_restore() -> io::Result<()> {
+    use vault_core::client::dispatch;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let base = tmp.path().join("trusted");
+    let copy = tmp.path().join("copy");
+    let mut f = Fixture::default();
+    let mut run = |path: &std::path::Path, input: &[u8]| {
+        dispatch(path, input, Some((RP, &mut f)), Some(&base))
+    };
+    run(&root, br#"{"op":"init","hardware":"hardware-only"}"#)?;
+    let list = br#"{"op":"list","hardware":"primary"}"#;
+    assert_eq!(run(&root, list)?["needsDrill"], true);
+    let req = |op: &str, role: &str| {
+        serde_json::to_vec(&serde_json::json!({"op":op,"hardware":role,"path":copy})).unwrap()
+    };
+    run(&root, &req("backup", "primary"))?;
+    assert!(run(&copy, list).is_err());
+    run(
+        &copy,
+        br#"{"op":"list","hardware":"backup","offline_restore":true}"#,
+    )?;
+    assert!(run(
+        &copy,
+        br#"{"op":"capture","name":"x","data":"YQ==","hardware":"backup","offline_restore":true}"#
+    )
+    .is_err());
+    let drill = copy.join("drill-v2");
+    let bytes = std::fs::read(&drill)?;
+    std::fs::write(&drill, [0; 32])?;
+    assert!(run(&root, &req("drill", "backup")).is_err());
+    std::fs::write(&drill, bytes)?;
+    run(&root, &req("drill", "backup"))?;
+    assert_eq!(run(&root, list)?["needsDrill"], false);
+    run(
+        &root,
+        br#"{"op":"capture","name":"x","data":"YQ==","hardware":"primary"}"#,
+    )?;
+    std::fs::remove_file(
+        std::fs::read_dir(root.join("refs"))?
+            .next()
+            .unwrap()?
+            .path(),
+    )?;
+    assert!(run(&root, list).is_err());
+    let other = tmp.path().join("other");
+    let old = Repository::create(&other)?;
+    std::fs::remove_file(root.join("header-v2"))?;
+    std::fs::copy(other.join("header-v1"), root.join("header-v1"))?;
+    let legacy = serde_json::to_vec(
+        &serde_json::json!({"op":"list","secret":vault_core::repository::hex(vault_core::ObjectId(*old))}),
+    )?;
+    assert!(run(&root, &legacy).is_err());
+    Ok(())
+}

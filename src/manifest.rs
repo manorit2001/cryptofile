@@ -1,13 +1,15 @@
 use super::{ObjectId, Store, MAX_CHUNK};
-use std::io;
+use std::io::{self, Read};
+use zeroize::Zeroizing;
 
 const PREFIX: &[u8] = b"vault-file-v1";
 const KEY_CONTEXT: &str = "cryptofile file manifest v1";
-const MAX_CHUNKS: usize = 16;
 /// Maximum plaintext size for the in-memory file API.
-pub const MAX_FILE: usize = MAX_CHUNKS * MAX_CHUNK;
+pub const MAX_FILE: usize = 16 * MAX_CHUNK;
 const HEADER: usize = PREFIX.len() + 16 + 16 + 8 + 8 + 4;
 const ENTRY: usize = 32 + 4;
+// The v1 manifest itself must fit in one encrypted object.
+pub(crate) const MAX_STREAM: u64 = ((MAX_CHUNK - HEADER) / ENTRY) as u64 * MAX_CHUNK as u64;
 
 /// Trusted identity of a file revision, supplied independently at restore time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -22,31 +24,30 @@ fn invalid() -> io::Error {
 }
 
 impl FileVersion {
-    fn header(self, len: usize) -> Vec<u8> {
-        let count = len.div_ceil(MAX_CHUNK);
+    fn header(self, len: u64) -> Vec<u8> {
+        let count = len.div_ceil(MAX_CHUNK as u64) as usize;
         let mut bytes = Vec::with_capacity(HEADER + count * ENTRY);
         bytes.extend_from_slice(PREFIX);
         bytes.extend_from_slice(&self.vault_id);
         bytes.extend_from_slice(&self.file_id);
         bytes.extend_from_slice(&self.generation.to_le_bytes());
-        bytes.extend_from_slice(&(len as u64).to_le_bytes());
+        bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(&(count as u32).to_le_bytes());
         bytes
     }
 
-    fn validate(self, bytes: &[u8]) -> io::Result<usize> {
+    fn validate(self, bytes: &[u8]) -> io::Result<u64> {
         let header = bytes.get(..HEADER).ok_or_else(invalid)?;
         let len = u64::from_le_bytes(header[HEADER - 12..HEADER - 4].try_into().unwrap());
-        let len = usize::try_from(len).map_err(|_| invalid())?;
         // The bounded total determines the only valid count and chunk sizes.
-        if len > MAX_FILE
+        if len > MAX_STREAM
             || header != self.header(len)
-            || bytes.len() != HEADER + len.div_ceil(MAX_CHUNK) * ENTRY
+            || bytes.len() != HEADER + len.div_ceil(MAX_CHUNK as u64) as usize * ENTRY
         {
             return Err(invalid());
         }
         for (i, entry) in bytes[HEADER..].as_chunks::<ENTRY>().0.iter().enumerate() {
-            let expected = (len - i * MAX_CHUNK).min(MAX_CHUNK) as u32;
+            let expected = (len - i as u64 * MAX_CHUNK as u64).min(MAX_CHUNK as u64) as u32;
             if entry[32..] != expected.to_le_bytes() {
                 return Err(invalid());
             }
@@ -64,25 +65,39 @@ impl Store {
         version: FileVersion,
         plain: &[u8],
     ) -> io::Result<ObjectId> {
-        let manifest = self.stage_file(key, version, plain)?;
-        self.put(&blake3::derive_key(KEY_CONTEXT, key), &manifest)
-    }
-
-    fn stage_file(
-        &self,
-        key: &[u8; 32],
-        version: FileVersion,
-        plain: &[u8],
-    ) -> io::Result<Vec<u8>> {
         if plain.len() > MAX_FILE {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut manifest = version.header(plain.len());
-        for chunk in plain.chunks(MAX_CHUNK) {
+        Ok(self.put_reader(key, version, plain, plain.len() as u64)?.0)
+    }
+
+    pub(crate) fn put_reader(
+        &self,
+        key: &[u8; 32],
+        version: FileVersion,
+        mut reader: impl Read,
+        size: u64,
+    ) -> io::Result<(ObjectId, blake3::Hash)> {
+        if size > MAX_STREAM {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut manifest = version.header(size);
+        let mut digest = blake3::Hasher::new();
+        let mut buffer = Zeroizing::new(vec![0; size.min(MAX_CHUNK as u64) as usize]);
+        let mut remaining = size;
+        while remaining > 0 {
+            let chunk = &mut buffer[..remaining.min(MAX_CHUNK as u64) as usize];
+            reader.read_exact(chunk)?;
+            digest.update(chunk);
             manifest.extend_from_slice(&self.put(key, chunk)?.0);
             manifest.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            remaining -= chunk.len() as u64;
         }
-        Ok(manifest)
+        if reader.read(&mut [0])? != 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let id = self.put(&blake3::derive_key(KEY_CONTEXT, key), &manifest)?;
+        Ok((id, digest.finalize()))
     }
 
     /// Authenticate and validate the complete manifest before opening any chunks.
@@ -92,8 +107,11 @@ impl Store {
         version: FileVersion,
         id: ObjectId,
     ) -> io::Result<Vec<u8>> {
-        let mut plain = zeroize::Zeroizing::new(Vec::new());
+        let mut plain = Zeroizing::new(Vec::new());
         self.visit_file(key, version, id, |chunk| {
+            if plain.len() + chunk.len() > MAX_FILE {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
             plain.extend_from_slice(chunk);
             Ok(())
         })?;
@@ -106,7 +124,7 @@ impl Store {
         version: FileVersion,
         id: ObjectId,
         mut visit: impl FnMut(&[u8]) -> io::Result<()>,
-    ) -> io::Result<(usize, Vec<ObjectId>)> {
+    ) -> io::Result<(u64, Vec<ObjectId>)> {
         let manifest = self.get(&blake3::derive_key(KEY_CONTEXT, key), id)?;
         let mut ids = Vec::new();
         let len = version.validate(&manifest)?;
@@ -114,7 +132,7 @@ impl Store {
         for entry in manifest[HEADER..].as_chunks::<ENTRY>().0 {
             let id = ObjectId(entry[..32].try_into().unwrap());
             ids.push(id);
-            let chunk = zeroize::Zeroizing::new(self.get(key, id)?);
+            let chunk = Zeroizing::new(self.get(key, id)?);
             if chunk.len() != u32::from_le_bytes(entry[32..].try_into().unwrap()) as usize {
                 return Err(invalid());
             }
@@ -200,7 +218,8 @@ mod tests {
         let store = Store::open(dir.path())?;
         let key = file_key();
         let manifest_key = blake3::derive_key(KEY_CONTEXT, &key);
-        let mut valid = store.stage_file(&key, VERSION, b"x")?;
+        let valid_id = store.put_file(&key, VERSION, b"x")?;
+        let mut valid = store.get(&manifest_key, valid_id)?;
         let chunk = ObjectId(valid[HEADER..HEADER + 32].try_into().unwrap());
         valid[HEADER - 12] = 2;
         valid[HEADER + 32] = 2;
@@ -257,7 +276,7 @@ mod tests {
             ..VERSION
         };
         // Stop after writing new chunks, before publishing the new manifest.
-        drop(store.stage_file(&key, next, b"second")?);
+        store.put(&key, b"second")?;
         drop(store);
         let store = Store::open(dir.path())?;
         assert_eq!(store.restore_file(&key, VERSION, old)?, b"first");

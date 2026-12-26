@@ -10,3 +10,15 @@ crate-type = ["cdylib", "staticlib"]
 [dependencies]
 vault-core = { path = ".." }
 zeroize = "1"
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+ring = "0.17"
+base64 = "0.23"
+
+[dev-dependencies]
+ring = "0.17"
+base64 = "0.23"
+
+[build-dependencies]
+cc = "1"

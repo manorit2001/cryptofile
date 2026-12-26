@@ -91,6 +91,14 @@ fn conflict_rollback_and_repair() -> io::Result<()> {
     assert!(repo.import("other", b"x").is_err());
     assert_eq!(repo.restore(first, "sample")?, b"old");
     assert!(repo.enqueue(second).is_err());
+    assert!(repo.resolve(second, &[second, second]).is_err());
+    let merged = repo.resolve(second, &[deleted, second])?;
+    assert_eq!(repo.history(&[])?.iter().filter(|r| r.head).count(), 1);
+    assert!(repo.move_entry(merged, "sample", "../bad").is_err());
+    let moved = repo.move_entry(merged, "sample", "folder/sample")?;
+    assert_eq!(repo.restore(moved, "folder/sample")?, b"new");
+    assert_eq!(repo.restore(merged, "sample")?, b"new");
+    assert!(repo.move_entry(merged, "sample", "stale").is_err());
     let layout = repo.protect(second, 20)?[0];
     let chunk = repo.verify(second)?[0];
     fs::write(root.join(hex(chunk)), b"damaged")?;

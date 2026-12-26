@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+ring = "0.17"
 blake3 = "1"
 tempfile = "3"
 chacha20poly1305 = "0.10"
@@ -24,5 +25,5 @@ members = ["bridge"]
 default-members = [".", "bridge"]
 resolver = "2"
 
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

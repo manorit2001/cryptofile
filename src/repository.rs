@@ -1,5 +1,11 @@
 //! Immutable encrypted directory snapshots. The local administrator owns the signing seed.
-use crate::keys::{random, Admin, Header, Slot};
+mod checkpoint;
+mod conflict;
+mod maintenance;
+mod peers;
+mod stream;
+mod sync;
+use crate::keys::{random, Admin, Header, Secret, Slot, VerifiedPrf};
 use crate::{publish, FileVersion, ObjectId, Store, MAX_CHUNK};
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
@@ -25,7 +31,7 @@ pub fn parse_id(text: &str) -> io::Result<ObjectId> {
         .map(|h| ObjectId(*h.as_bytes()))
         .map_err(|_| invalid())
 }
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
@@ -59,7 +65,7 @@ impl Drop for Entry {
     }
 }
 #[derive(Serialize, Deserialize)]
-struct Directory {
+pub(crate) struct Directory {
     vault: [u8; 16],
     signer: [u8; 32],
     generation: u64,
@@ -86,11 +92,73 @@ pub struct Revision {
     pub changed: String,
 }
 
+/// Platform boundary: select a registered ES256 key before verifying each assertion.
+pub trait Authenticator: VerifiedPrf {
+    fn register(&mut self, rp: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)>;
+    fn select(&mut self, public: &[u8]) -> io::Result<()>;
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Token {
+    slot: Slot,
+    public: Vec<u8>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HardwareHeader {
+    header: Header,
+    primary: Token,
+    backup: Token,
+    recovery: Option<Slot>,
+}
+const PROBE: &[u8] = b"Cryptofile offline recovery check v2";
+const RECEIPT: &str = "recovery-verified-v2";
+impl HardwareHeader {
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let (sig, body) = bytes.split_at_checked(64).ok_or_else(invalid)?;
+        let h: Self = serde_json::from_slice(body)?;
+        let public = ed25519_dalek::VerifyingKey::from_bytes(&h.header.state.admin)
+            .map_err(|_| invalid())?;
+        public
+            .verify_strict(
+                &[b"cryptofile hardware header v2\0", body].concat(),
+                &Signature::from_slice(sig).map_err(|_| invalid())?,
+            )
+            .map_err(|_| invalid())?;
+        Ok(h)
+    }
+}
+const LEGACY: &str = "header-v1";
+const HARDWARE: &str = "header-v2";
+const HEADER_LIMIT: usize = 24576;
+
+fn read_header(root: &Path) -> io::Result<(&'static str, Vec<u8>)> {
+    let name = match (
+        root.join(LEGACY).try_exists()?,
+        root.join(HARDWARE).try_exists()?,
+    ) {
+        (true, false) => LEGACY,
+        (false, true) => HARDWARE,
+        _ => return Err(invalid()),
+    };
+    let mut bytes = Vec::new();
+    File::open(root.join(name))?
+        .take(HEADER_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > HEADER_LIMIT {
+        return Err(invalid());
+    }
+    Ok((name, bytes))
+}
+
 pub struct Repository {
     store: Store,
     vault: [u8; 16],
     key: Zeroizing<[u8; 32]>,
     signing: SigningKey,
+    checkpoint: Option<std::path::PathBuf>,
+    recovery_only: bool,
+    header_name: &'static str,
     header: Vec<u8>,
 }
 fn private_root(root: &Path) -> io::Result<()> {
@@ -117,23 +185,116 @@ impl Repository {
         Ok(secret)
     }
     pub fn open(root: &Path, secret: &[u8; 32]) -> io::Result<Self> {
-        let mut bytes = Vec::new();
-        File::open(root.join("header-v1"))?
-            .take(8193)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 8192 {
+        let (name, bytes) = read_header(root)?;
+        let (slot, header) = if name == LEGACY {
+            serde_json::from_slice::<(Slot, Header)>(&bytes)?
+        } else {
+            let h = HardwareHeader::decode(&bytes)?;
+            (h.recovery.ok_or(io::ErrorKind::PermissionDenied)?, h.header)
+        };
+        let admin = slot.recover(header.state.admin, &Zeroizing::new(*secret))?;
+        let mut repo = Self::unlocked(root, name, bytes, header, admin)?;
+        repo.recovery_only = name == HARDWARE;
+        Ok(repo)
+    }
+    /// Create only after both external keys have independently reopened their slots.
+    pub fn create_hardware(
+        root: &Path,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        offline: bool,
+    ) -> io::Result<Option<Secret>> {
+        if root.try_exists()? || rp.is_empty() {
             return Err(invalid());
         }
-        let (slot, header): (Slot, Header) = serde_json::from_slice(&bytes)?;
-        let admin = slot.recover(header.state.admin, &Zeroizing::new(*secret))?;
+        let (id, public) = adapter.register(rp, &[])?;
+        adapter.select(&public)?;
+        let slot = Admin::provision_prf(rp, id, adapter)?;
+        let admin_id = slot.admin_id();
+        let backup = Token { slot, public };
+        let unlock_backup = |a: &mut _| backup.slot.unlock_prf(admin_id, rp, a);
+        let admin = unlock_backup(adapter)?;
+        let (id, public) = adapter.register(rp, backup.slot.credential_id()?)?;
+        if id == backup.slot.credential_id()? || public == backup.public {
+            return Err(invalid());
+        }
+        adapter.select(&public)?;
+        let slot = admin.add_prf(rp, id, adapter)?;
+        let primary = Token { slot, public };
+        let unlock = |a: &mut _| primary.slot.unlock_prf(admin_id, rp, a);
+        let (header, signer) = unlock(adapter)?.initialize()?;
+        let (recovery, secret) = if offline {
+            let (slot, secret) = unlock(adapter)?.add_recovery()?;
+            slot.recover(admin_id, &secret)?
+                .open(&header, header.state)?;
+            (Some(slot), Some(secret))
+        } else {
+            (None, None)
+        };
+        let body = serde_json::to_vec(&HardwareHeader {
+            header,
+            primary,
+            backup,
+            recovery,
+        })?;
+        let sig = signer.sign(&[&b"cryptofile hardware header v2\0"[..], &body].concat());
+        let bytes = [&sig.to_bytes()[..], &body].concat();
+        if bytes.len() > HEADER_LIMIT {
+            return Err(invalid());
+        }
+        private_root(root)?;
+        publish(&root.join(HARDWARE), &bytes)?;
+        Ok(secret)
+    }
+    pub fn open_hardware(
+        root: &Path,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        backup: bool,
+    ) -> io::Result<Self> {
+        let (name, bytes) = read_header(root)?;
+        if name != HARDWARE {
+            return Err(invalid());
+        }
+        let h = HardwareHeader::decode(&bytes)?;
+        let token = if backup { h.backup } else { h.primary };
+        adapter.select(&token.public)?;
+        let admin = token.slot.unlock_prf(h.header.state.admin, rp, adapter)?;
+        Self::unlocked(root, name, bytes, h.header, admin)
+    }
+    fn unlocked(
+        root: &Path,
+        name: &'static str,
+        bytes: Vec<u8>,
+        header: Header,
+        admin: Admin,
+    ) -> io::Result<Self> {
         let (key, signing) = admin.repository_keys(&header, header.state)?;
         Ok(Self {
             store: Store::open(root)?,
             vault: header.state.id,
             key,
             signing,
+            checkpoint: None,
+            recovery_only: false,
+            header_name: name,
             header: bytes,
         })
+    }
+    pub(crate) fn drive_slot(&self) -> String {
+        format!("drive-{}", blake3::hash(&self.vault).to_hex())
+    }
+    pub(crate) fn recovery_only(&self) -> bool {
+        self.recovery_only
+    }
+    fn require_writer(&self) -> io::Result<()> {
+        if self.recovery_only {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+    pub(crate) fn is_hardware(&self) -> bool {
+        self.header_name == HARDWARE
     }
     pub fn store(&self) -> &Store {
         &self.store
@@ -219,6 +380,7 @@ impl Repository {
             })
             .collect();
         result.sort_by_key(|r| std::cmp::Reverse(r.generation));
+        self.validate_checkpoint(&result)?;
         Ok((result, remaining))
     }
     pub fn restore(&self, id: ObjectId, name: &str) -> io::Result<Vec<u8>> {
@@ -232,7 +394,7 @@ impl Repository {
             let (size, chunks) =
                 self.store
                     .visit_file(&e.key, e.version, e.manifest, |_| Ok(()))?;
-            if size as u64 != e.size {
+            if size != e.size {
                 return Err(invalid());
             }
             ids.extend(chunks);
@@ -241,8 +403,40 @@ impl Repository {
         ids.push(id);
         Ok(ids)
     }
+    /// Count only fully authenticated objects. Queue completion alone says nothing about Drive availability.
+    pub fn coverage(&self, id: ObjectId) -> io::Result<(usize, u64)> {
+        let objects = self.verify(id)?.into_iter().collect::<BTreeSet<_>>();
+        let mut total = 0u64;
+        for obj in &objects {
+            total = total
+                .checked_add(self.store.path(*obj).metadata()?.len())
+                .ok_or_else(invalid)?;
+        }
+        Ok((objects.len(), total))
+    }
+    pub fn scrub(&self) -> io::Result<(usize, usize)> {
+        let history = self.history(&[])?;
+        for rev in &history {
+            self.verify(parse_id(&rev.snapshot)?)?;
+        }
+        let layouts = self.layouts()?;
+        for &layout in &layouts {
+            let ids = crate::redundancy::inventory(&self.store, &self.key, layout)?;
+            if !crate::redundancy::scrub(&self.store, &ids).is_empty() {
+                return Err(invalid());
+            }
+        }
+        Ok((history.len(), layouts.len()))
+    }
     /// Copy every published revision to a fresh offline destination. The header is the commit marker.
     pub fn backup(&self, destination: &Path) -> io::Result<()> {
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if parent.canonicalize()?.starts_with(&self.store.0) {
+            return Err(invalid());
+        }
         let revisions = self.history(&[])?;
         private_root(destination)?;
         let target = Store::open(destination)?;
@@ -262,56 +456,230 @@ impl Repository {
                 b"",
             )?;
         }
+        for id in self.layouts()? {
+            let inventory = crate::redundancy::inventory(&self.store, &self.key, id)?;
+            let missing: Vec<_> = inventory
+                .into_iter()
+                .filter(|obj| copied.insert(*obj))
+                .collect();
+            crate::redundancy::mirror(&self.store, &target, &missing)?;
+            publish(
+                &destination.join("refs").join(format!("{}.stripe", hex(id))),
+                b"",
+            )?;
+        }
         if !crate::redundancy::scrub(&target, &copied.into_iter().collect::<Vec<_>>()).is_empty() {
             return Err(invalid());
         }
-        publish(&destination.join("header-v1"), &self.header)
+        if self.header_name == HARDWARE {
+            let (key, version) = self.probe();
+            let manifest = target.put_file(&key, version, PROBE)?;
+            publish(&destination.join("drill-v2"), &manifest.0)?;
+        }
+        publish(&destination.join(self.header_name), &self.header)
+    }
+    fn probe(&self) -> (Secret, FileVersion) {
+        (
+            Zeroizing::new(blake3::derive_key(
+                "cryptofile recovery check v2",
+                &*self.key,
+            )),
+            FileVersion {
+                vault_id: self.vault,
+                file_id: self.vault,
+                generation: 1,
+            },
+        )
+    }
+    fn receipt(&self) -> Vec<u8> {
+        [
+            &b"cryptofile verified backup v2\0"[..],
+            blake3::hash(&self.header).as_bytes(),
+        ]
+        .concat()
+    }
+    pub fn needs_drill(&self) -> io::Result<bool> {
+        if self.header_name != HARDWARE {
+            return Ok(false);
+        }
+        let mut sig = [0; 64];
+        match File::open(self.store.0.join(RECEIPT)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Ok(mut file) => file.read_exact(&mut sig)?,
+            Err(e) => return Err(e),
+        }
+        self.signing
+            .verifying_key()
+            .verify_strict(&self.receipt(), &Signature::from_bytes(&sig))
+            .map_err(|_| invalid())?;
+        Ok(false)
+    }
+    /// Verify a separate backup using its backup slot, never the live repository key.
+    pub fn drill(
+        root: &Path,
+        copy: &Path,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+    ) -> io::Result<()> {
+        let root = root.canonicalize()?;
+        let copy = copy.canonicalize()?;
+        if copy.starts_with(&root) || root.starts_with(&copy) {
+            return Err(invalid());
+        }
+        let backup = Self::open_hardware(&copy, rp, adapter, true)?;
+        if read_header(&root)?.1 != backup.header {
+            return Err(invalid());
+        }
+        let mut id = [0; 32];
+        File::open(copy.join("drill-v2"))?.read_exact(&mut id)?;
+        let (key, version) = backup.probe();
+        if backup.store.restore_file(&key, version, ObjectId(id))? != PROBE {
+            return Err(invalid());
+        }
+        backup.scrub()?;
+        publish(
+            &root.join(RECEIPT),
+            &backup.signing.sign(&backup.receipt()).to_bytes(),
+        )
     }
     pub fn enqueue(&self, id: ObjectId) -> io::Result<usize> {
-        let history = self.history(&[id])?;
-        if history.iter().filter(|r| r.head).count() != 1 {
-            return Err(io::Error::other(
-                "resolve conflicting heads before publication",
-            ));
-        }
-        let index = history
-            .iter()
-            .position(|r| r.snapshot == hex(id))
-            .ok_or_else(invalid)?;
-        if needs_review(&history[index..]) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "bulk changes require review",
-            ));
-        }
-        let ids = self.verify(id)?;
-        let mut queue = crate::sync::Queue::open(&self.store)?;
+        let _lock = self.store.lock("write.lock")?;
+        let ids = self.publication_objects(id)?;
+        let mut queue = crate::sync::Queue::open(&self.store, &self.key)?;
         queue.publish(&ids, id)?;
         Ok(queue.pending())
     }
+    /// Upper bound for the encoded objects, excluding filesystem overhead.
+    pub fn protection_bytes(&self, id: ObjectId, percent: u8) -> io::Result<u64> {
+        self.stripe_bytes(&self.verify(id)?, percent)
+    }
+    fn stripe_bytes(&self, ids: &[ObjectId], percent: u8) -> io::Result<u64> {
+        ids.chunks(10).try_fold(0u64, |total, group| {
+            let bytes = crate::redundancy::protection_bytes(&self.store, group, percent)?;
+            total.checked_add(bytes).ok_or_else(invalid)
+        })
+    }
     pub fn protect(&self, id: ObjectId, percent: u8) -> io::Result<Vec<ObjectId>> {
+        self.protect_with_capacity(id, percent, Self::disk_capacity)
+    }
+    /// Query (total bytes, available bytes) on the repository volume under the writer lock.
+    pub fn protect_with_capacity(
+        &self,
+        id: ObjectId,
+        percent: u8,
+        capacity: impl FnOnce(&Path) -> io::Result<(u64, u64)>,
+    ) -> io::Result<Vec<ObjectId>> {
+        self.require_writer()?;
+        let _lock = self.store.lock("write.lock")?;
+        let ids = self.verify(id)?;
+        if percent != 0 && self.layouts()?.len() + ids.len().div_ceil(10) > LIMIT {
+            return Err(invalid());
+        }
+        if percent != 0 {
+            let needed = self.stripe_bytes(&ids, percent)?;
+            let (total, free) = capacity(&self.store.0)?;
+            if !crate::redundancy::space_available(total, free, needed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "parity would breach the 10% free-space reserve",
+                ));
+            }
+        }
         let mut stripes = Vec::new();
-        for group in self.verify(id)?.chunks(10) {
+        for group in ids.chunks(10) {
             if let Some(layout) =
                 crate::redundancy::protect(&self.store, &self.key, group, percent)?
             {
+                publish(
+                    &self
+                        .store
+                        .0
+                        .join("refs")
+                        .join(format!("{}.stripe", hex(layout))),
+                    b"",
+                )?;
                 stripes.push(layout)
             }
         }
         Ok(stripes)
     }
+    #[cfg(unix)]
+    fn disk_capacity(path: &Path) -> io::Result<(u64, u64)> {
+        let stats = rustix::fs::statvfs(path)?;
+        let bytes = |blocks: u64| blocks.checked_mul(stats.f_frsize).ok_or_else(invalid);
+        Ok((bytes(stats.f_blocks)?, bytes(stats.f_bavail)?))
+    }
+    #[cfg(windows)]
+    fn disk_capacity(path: &Path) -> io::Result<(u64, u64)> {
+        use std::os::windows::process::CommandExt;
+        let system = std::env::var_os("SystemRoot").ok_or_else(invalid)?;
+        let output = std::process::Command::new(Path::new(&system).join(
+            r"System32\WindowsPowerShell\v1.0\powershell.exe",
+        ))
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .env("VAULT_SPACE_FILE", path.join("write.lock"))
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$v = Get-Volume -FilePath $env:VAULT_SPACE_FILE -ErrorAction Stop; $v.Size; $v.SizeRemaining"])
+        .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("cannot query repository disk space"));
+        }
+        let mut lines = std::str::from_utf8(&output.stdout)
+            .map_err(|_| invalid())?
+            .lines();
+        let mut bytes = || {
+            lines
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(invalid)
+        };
+        Ok((bytes()?, bytes()?))
+    }
+    #[cfg(not(any(unix, windows)))]
+    fn disk_capacity(_: &Path) -> io::Result<(u64, u64)> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    pub fn layouts(&self) -> io::Result<Vec<ObjectId>> {
+        let mut ids = Vec::new();
+        for item in fs::read_dir(self.store.0.join("refs"))? {
+            let name = item?.file_name();
+            if let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".stripe")) {
+                if ids.len() >= LIMIT {
+                    return Err(invalid());
+                }
+                ids.push(parse_id(stem)?);
+            }
+        }
+        Ok(ids)
+    }
     pub fn repair(&self, target: &Store, layout: ObjectId) -> io::Result<()> {
         crate::redundancy::repair(&self.store, target, &self.key, layout)
     }
+    /// Read the authenticated layout from an independent copy and shards from this repository.
+    pub fn repair_with_layout(
+        &self,
+        layouts: &Store,
+        target: &Store,
+        layout: ObjectId,
+    ) -> io::Result<()> {
+        crate::redundancy::repair_with_layout(&self.store, layouts, target, &self.key, layout)
+    }
     pub fn import(&self, name: &str, data: &[u8]) -> io::Result<ObjectId> {
-        self.change(name, Some(data))
+        if data.len() > crate::MAX_FILE {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.import_reader(name, data, data.len() as u64)
     }
     pub fn tombstone(&self, name: &str) -> io::Result<ObjectId> {
         self.change(name, None)
     }
-    fn change(&self, name: &str, data: Option<&[u8]>) -> io::Result<ObjectId> {
+    fn change(&self, name: &str, data: Option<(&mut dyn Read, u64)>) -> io::Result<ObjectId> {
+        self.require_writer()?;
         if !safe_name(name) {
             return Err(invalid());
+        }
+        if self.needs_drill()? {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         let _lock = self.store.lock("write.lock")?;
         let (history, remaining) = self.scan(&[])?;
@@ -347,7 +715,7 @@ impl Repository {
             .max(d.timestamp);
         d.changed = name.to_owned();
         d.generation = d.generation.checked_add(1).ok_or_else(invalid)?;
-        if let Some(bytes) = data {
+        if let Some((reader, size)) = data {
             let file_id = match d.files.get(name) {
                 Some(e) => e.version.file_id,
                 None => random()?,
@@ -358,27 +726,22 @@ impl Repository {
                 generation: d.generation,
             };
             let key = Zeroizing::new(random()?);
-            let manifest = self.store.put_file(&key, version, bytes)?;
+            let manifest = self.import_verified(&key, version, reader, size)?;
             let entry = Entry {
                 version,
                 key: *key,
                 manifest,
-                size: bytes.len() as u64,
+                size,
             };
-            let mut remaining_bytes = bytes;
-            self.store.visit_file(&key, version, manifest, |chunk| {
-                remaining_bytes = remaining_bytes.strip_prefix(chunk).ok_or_else(invalid)?;
-                Ok(())
-            })?;
-            if !remaining_bytes.is_empty() {
-                return Err(invalid());
-            }
             d.tombstones.remove(name);
             d.files.insert(name.to_owned(), entry);
         } else {
             d.files.remove(name).ok_or(io::ErrorKind::NotFound)?;
             d.tombstones.insert(name.to_owned());
         }
+        self.commit_directory(d, remaining)
+    }
+    fn commit_directory(&self, d: Directory, remaining: usize) -> io::Result<ObjectId> {
         if d.files.len() + d.tombstones.len() > LIMIT {
             return Err(invalid());
         }
@@ -392,14 +755,14 @@ impl Repository {
         data[..64].copy_from_slice(&sig.to_bytes());
         let id = self.store.put(&snapshot_key(&self.key), &data)?;
         self.load(id)?;
-        publish(
-            &self.store.0.join("refs").join(format!("{}.ref", hex(id))),
-            b"",
-        )?;
+        self.publish_head(id, &d)?;
         Ok(id)
     }
 }
 
+fn safe_entry(name: &str) -> bool {
+    name.len() <= 1024 && name.split('/').count() <= 32 && name.split('/').all(safe_name)
+}
 fn snapshot_key(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(blake3::derive_key("cryptofile directory v1", key))
 }
@@ -429,15 +792,21 @@ impl Directory {
         {
             return Err(invalid());
         }
+        if d.files.keys().any(|name| {
+            name.match_indices('/')
+                .any(|(i, _)| d.files.contains_key(&name[..i]))
+        }) {
+            return Err(invalid());
+        }
         if d.files.iter().any(|(n, e)| {
-            !safe_name(n)
+            !safe_entry(n)
                 || e.version.vault_id != vault
                 || e.version.generation > d.generation
-                || e.size > crate::MAX_FILE as u64
+                || e.size > crate::manifest::MAX_STREAM
         }) || d
             .tombstones
             .iter()
-            .any(|n| !safe_name(n) || d.files.contains_key(n))
+            .any(|n| !safe_entry(n) || d.files.contains_key(n))
         {
             return Err(invalid());
         }

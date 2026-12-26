@@ -6,21 +6,88 @@ use std::{
     path::Path,
     ptr,
 };
-use vault_core::client::client;
+#[cfg(windows)]
+mod custody;
+#[cfg(any(windows, test))]
+mod prf;
+use std::sync::atomic::{AtomicU64, Ordering};
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+#[no_mangle]
+pub extern "C" fn vault_generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+#[no_mangle]
+pub extern "C" fn vault_lock() {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    vault_core::client::lock_session();
+}
+fn client(root: &Path, input: &[u8], generation: u64) -> std::io::Result<serde_json::Value> {
+    let check = || {
+        if generation == vault_generation() {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::Interrupted.into())
+        }
+    };
+    check()?;
+    #[cfg(windows)]
+    {
+        let base = std::path::PathBuf::from(
+            std::env::var_os("LOCALAPPDATA").ok_or(std::io::ErrorKind::NotFound)?,
+        )
+        .join("Cryptofile/checkpoints-v2");
+        let mut usb = prf::Usb::default();
+        let hardware = option_env!("CRYPTOFILE_RP_ID")
+            .filter(|rp| !rp.is_empty())
+            .map(|rp| {
+                (
+                    rp,
+                    &mut usb as &mut dyn vault_core::repository::Authenticator,
+                )
+            });
+        vault_core::client::dispatch_host(
+            root,
+            input,
+            hardware,
+            Some(&base),
+            Some(&custody::Windows),
+            check,
+        )
+    }
+    #[cfg(not(windows))]
+    vault_core::client::dispatch_guarded(root, input, None, None, check)
+}
 use zeroize::Zeroize;
+
+/// Build configuration only. No hardware probe or assertion is performed.
+#[no_mangle]
+pub extern "C" fn vault_prf_configured() -> bool {
+    cfg!(windows) && option_env!("CRYPTOFILE_RP_ID").is_some_and(|s| !s.is_empty())
+}
 
 /// # Safety
 /// Both arguments must be valid, immutable NUL-terminated UTF-8 buffers for this call.
 /// Pass a non-null result to vault_free exactly once after copying it.
 #[no_mangle]
 pub unsafe extern "C" fn vault_request(root: *const c_char, input: *const c_char) -> *mut c_char {
+    // SAFETY: identical buffer requirements to vault_request.
+    unsafe { vault_request_at(root, input, vault_generation()) }
+}
+/// # Safety
+/// Same pointer and allocation contract as vault_request.
+#[no_mangle]
+pub unsafe extern "C" fn vault_request_at(
+    root: *const c_char,
+    input: *const c_char,
+    generation: u64,
+) -> *mut c_char {
     if root.is_null() || input.is_null() {
         return ptr::null_mut();
     }
     catch_unwind(|| {
         // SAFETY: Dart retains both strings until this synchronous call returns.
         let (root, input) = unsafe { (CStr::from_ptr(root), CStr::from_ptr(input)) };
-        let value = match client(Path::new(root.to_str().ok()?), input.to_bytes()) {
+        let value = match client(Path::new(root.to_str().ok()?), input.to_bytes(), generation) {
             Ok(value) => value,
             Err(e) => {
                 return Some(

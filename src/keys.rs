@@ -101,7 +101,7 @@ struct Credential {
     salt: Key,
 }
 impl Credential {
-    fn evaluate(&self, rp: &str, adapter: &mut impl VerifiedPrf) -> io::Result<Secret> {
+    fn evaluate(&self, rp: &str, adapter: &mut (impl VerifiedPrf + ?Sized)) -> io::Result<Secret> {
         if rp.is_empty() || rp != self.rp || self.id.is_empty() || self.id.len() > 1023 {
             return Err(invalid());
         }
@@ -118,6 +118,12 @@ fn signing(master: &Key) -> SigningKey {
     SigningKey::from_bytes(&derive("cryptofile admin signing v1", master))
 }
 impl Slot {
+    pub(crate) fn credential_id(&self) -> io::Result<&[u8]> {
+        self.credential
+            .as_ref()
+            .map(|c| c.id.as_slice())
+            .ok_or_else(invalid)
+    }
     pub fn admin_id(&self) -> Key {
         self.admin
     }
@@ -156,7 +162,7 @@ impl Slot {
         &self,
         expected: Key,
         rp: &str,
-        adapter: &mut impl VerifiedPrf,
+        adapter: &mut (impl VerifiedPrf + ?Sized),
     ) -> io::Result<Admin> {
         if self.admin != expected {
             return Err(invalid());
@@ -195,7 +201,7 @@ impl Admin {
     pub fn provision_prf(
         rp: &str,
         id: Vec<u8>,
-        adapter: &mut impl VerifiedPrf,
+        adapter: &mut (impl VerifiedPrf + ?Sized),
     ) -> io::Result<Slot> {
         Self::generate()?.add_prf(rp, id, adapter)
     }
@@ -208,7 +214,7 @@ impl Admin {
         self,
         rp: &str,
         id: Vec<u8>,
-        adapter: &mut impl VerifiedPrf,
+        adapter: &mut (impl VerifiedPrf + ?Sized),
     ) -> io::Result<Slot> {
         self.fresh()?;
         let credential = Credential {
@@ -222,6 +228,9 @@ impl Admin {
     }
     pub fn create_vault(self) -> io::Result<Header> {
         self.header(random()?, 1)
+    }
+    pub(crate) fn initialize(self) -> io::Result<(Header, SigningKey)> {
+        Ok((self.header(random()?, 1)?, signing(&self.master)))
     }
     fn header(&self, id: [u8; 16], epoch: u64) -> io::Result<Header> {
         self.fresh()?;
@@ -255,6 +264,8 @@ impl Admin {
     pub fn open(self, header: &Header, trusted: VaultState) -> io::Result<Vault> {
         Ok(Vault::new(trusted, self.vault_key(header, trusted)?))
     }
+    /// Persist the new header and trusted state together, then reapprove retained devices.
+    /// Old grants still unlock old copies; close existing sessions separately.
     pub fn rotate(self, header: &Header, trusted: VaultState) -> io::Result<Header> {
         self.vault_key(header, trusted)?;
         self.header(
@@ -345,6 +356,8 @@ impl Device {
             challenge: random()?,
         })
     }
+    /// Supply the independently pinned current state and the locally saved request.
+    /// Replaying an old pin alongside an old grant restores access to that epoch.
     pub fn unlock(
         &self,
         trusted: VaultState,

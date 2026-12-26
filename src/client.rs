@@ -1,6 +1,6 @@
 //! Shared, bounded request handler for Flutter and the recovery executable.
+mod peer;
 use crate::{
-    publish,
     repository::{hex, parse_id, Repository},
     ObjectId, MAX_FILE,
 };
@@ -9,38 +9,96 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Write},
     path::Path,
 };
 use zeroize::Zeroizing;
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid request")
 }
-pub fn source(path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
+pub fn import_file(repo: &Repository, path: &Path) -> io::Result<ObjectId> {
     if !path.symlink_metadata()?.is_file() {
         return Err(invalid());
     }
-    let mut file = File::open(path)?;
-    let len = usize::try_from(file.metadata()?.len()).map_err(|_| invalid())?;
-    if len > MAX_FILE {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(invalid());
     }
-    let mut bytes = Zeroizing::new(vec![0; len]);
-    file.read_exact(&mut bytes)?;
-    if file.read(&mut [0])? != 0 {
-        return Err(invalid());
-    }
-    Ok(bytes)
+    repo.import_reader(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(invalid)?,
+        file,
+        meta.len(),
+    )
+}
+pub fn export_file(
+    repo: &Repository,
+    root: &Path,
+    id: ObjectId,
+    name: &str,
+    dest: &Path,
+) -> io::Result<()> {
+    export_guarded(root, dest, |f| repo.restore_to(id, name, f), || Ok(()))
 }
 pub fn export(root: &Path, dest: &Path, bytes: Zeroizing<Vec<u8>>) -> io::Result<()> {
+    export_guarded(root, dest, |f| f.write_all(&bytes), || Ok(()))
+}
+fn export_guarded(
+    root: &Path,
+    dest: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if parent.canonicalize()?.starts_with(root.canonicalize()?) {
+    let parent = parent.canonicalize()?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(invalid)?;
+    if !crate::repository::safe_name(name) || parent.starts_with(root.canonicalize()?) {
         return Err(invalid());
     }
-    publish(dest, &bytes)
+    // Keep the resolved directory stable through staging and the no-clobber rename.
+    #[cfg(windows)]
+    let _parents = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let mut handles = Vec::new();
+        for ancestor in parent
+            .ancestors()
+            .filter(|p| p.is_absolute())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let dir = File::options()
+                .read(true)
+                .share_mode(3)
+                .custom_flags(0x02000000 | 0x00200000)
+                .open(ancestor)?;
+            if dir.metadata()?.file_attributes() & 0x400 != 0 {
+                return Err(invalid());
+            }
+            handles.push(dir);
+        }
+        handles
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let directory = File::open(&parent)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let parent = {
+        use std::os::fd::AsRawFd;
+        let fd = std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        if fd.canonicalize()? != parent {
+            return Err(invalid());
+        }
+        fd
+    };
+    crate::publish_guarded(&parent.join(name), write, check)
 }
 pub fn key(text: &str) -> io::Result<Zeroizing<[u8; 32]>> {
     Ok(Zeroizing::new(parse_id(text)?.0))
@@ -49,22 +107,111 @@ pub fn key(text: &str) -> io::Result<Zeroizing<[u8; 32]>> {
 #[serde(deny_unknown_fields)]
 struct Request<'a> {
     op: &'a str,
+    hardware: Option<&'a str>,
+    #[serde(default)]
+    offline_restore: bool,
     secret: Option<&'a str>,
+    session: Option<&'a str>,
     path: Option<String>,
     name: Option<String>,
     snapshot: Option<&'a str>,
+    percent: Option<u8>,
+    header: Option<&'a str>,
+    heads: Option<Vec<&'a str>>,
     data: Option<&'a str>,
+}
+struct Session {
+    handle: Zeroizing<[u8; 32]>,
+    secret: Zeroizing<[u8; 32]>,
+    root: std::path::PathBuf,
+    read_only: bool,
+    last: std::time::Instant,
+}
+static SESSION: std::sync::Mutex<Option<Session>> = std::sync::Mutex::new(None);
+pub fn lock_session() {
+    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+fn resume(root: &Path, handle: &str, read_only: bool) -> io::Result<Zeroizing<[u8; 32]>> {
+    let mut state = SESSION.lock().map_err(|_| invalid())?;
+    let current = state.as_mut().ok_or(io::ErrorKind::PermissionDenied)?;
+    if current.last.elapsed() >= std::time::Duration::from_secs(300) {
+        *state = None;
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if current.root != root || current.read_only != read_only || current.handle != key(handle)? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    current.last = std::time::Instant::now();
+    Ok(current.secret.clone())
 }
 pub const MAX_REQUEST: usize = MAX_FILE.div_ceil(3) * 4 + 8192;
 pub fn client(root: &Path, input: &[u8]) -> io::Result<Value> {
+    dispatch(root, input, None, None)
+}
+pub fn hardware_client(
+    root: &Path,
+    input: &[u8],
+    rp: &str,
+    adapter: &mut dyn crate::repository::Authenticator,
+) -> io::Result<Value> {
+    dispatch(root, input, Some((rp, adapter)), None)
+}
+pub fn dispatch(
+    root: &Path,
+    input: &[u8],
+    hardware: Option<(&str, &mut dyn crate::repository::Authenticator)>,
+    trusted: Option<&Path>,
+) -> io::Result<Value> {
+    dispatch_guarded(root, input, hardware, trusted, || Ok(()))
+}
+pub fn dispatch_guarded(
+    root: &Path,
+    input: &[u8],
+    hardware: Option<(&str, &mut dyn crate::repository::Authenticator)>,
+    trusted: Option<&Path>,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<Value> {
+    dispatch_host(root, input, hardware, trusted, None, check)
+}
+
+/// Platform key storage. Neither the credential nor the device secret enters Dart.
+pub trait Custody {
+    fn load(&self, name: &str) -> io::Result<Zeroizing<Vec<u8>>>;
+    fn save(&self, name: &str, bytes: &[u8]) -> io::Result<()>;
+    fn remove(&self, name: &str) -> io::Result<()>;
+}
+pub fn dispatch_host(
+    root: &Path,
+    input: &[u8],
+    hardware: Option<(&str, &mut dyn crate::repository::Authenticator)>,
+    trusted: Option<&Path>,
+    custody: Option<&dyn Custody>,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<Value> {
     if input.len() > MAX_REQUEST || !root.is_absolute() {
         return Err(invalid());
     }
     let req: Request = serde_json::from_slice(input).map_err(|_| invalid())?;
-    if req.op == "init" {
-        return Ok(json!({"secret":hex(ObjectId(*Repository::create(root)?))}));
+    if req.offline_restore
+        && !matches!(
+            req.op,
+            "unlock" | "list" | "verify" | "export" | "document" | "scrub"
+        )
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let repo = Repository::open(root, &*key(req.secret.ok_or_else(invalid)?)?)?;
+    if [req.hardware, req.secret, req.session]
+        .iter()
+        .flatten()
+        .count()
+        > 1
+        || (req.op == "unlock" && req.secret.is_none())
+    {
+        return Err(invalid());
+    }
+    if req.op == "init" && (req.session.is_some() || req.secret.is_some()) {
+        return Err(invalid());
+    }
     let path = || {
         req.path
             .as_deref()
@@ -72,24 +219,226 @@ pub fn client(root: &Path, input: &[u8]) -> io::Result<Value> {
             .filter(|p| p.is_absolute())
             .ok_or_else(invalid)
     };
+    if matches!(req.op, "peer-request" | "peer-list" | "peer-export") {
+        if input.len() > 32768
+            || req.hardware.is_some()
+            || req.secret.is_some()
+            || req.session.is_some()
+        {
+            return Err(invalid());
+        }
+        return peer::operate(
+            root,
+            &req,
+            custody.ok_or(io::ErrorKind::Unsupported)?,
+            check,
+        );
+    }
+    if let Some(base) = trusted {
+        if req.op != "init" && !req.offline_restore {
+            Repository::check_identity(root, base)?;
+        }
+    }
+    let mut hardware = hardware;
+    let mut platform = || {
+        hardware
+            .take()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))
+    };
+    if req.op == "drill" {
+        if req.hardware != Some("backup") {
+            return Err(invalid());
+        }
+        let (rp, adapter) = platform()?;
+        Repository::drill(root, path()?, rp, adapter)?;
+        return Ok(json!({"ok":true}));
+    }
+    if req.op == "init" {
+        if let Some(policy) = req.hardware {
+            let (rp, adapter) = platform()?;
+            let secret = Repository::create_hardware(
+                root,
+                rp,
+                adapter,
+                match policy {
+                    "with-recovery" => true,
+                    "hardware-only" => false,
+                    _ => return Err(invalid()),
+                },
+            )?;
+            if let Some(base) = trusted {
+                Repository::initialize_checkpoint(root, base)?;
+            }
+            return Ok(json!({"ok":true,"secret":secret.map(|s|hex(ObjectId(*s)))}));
+        }
+        return Ok(json!({"secret":hex(ObjectId(*Repository::create(root)?))}));
+    }
+    if req.op == "approve" {
+        if input.len() > 32768 || !matches!(req.hardware, Some("primary" | "backup")) {
+            return Err(invalid());
+        }
+        let request: crate::keys::Request = peer::decode(req.data.ok_or_else(invalid)?)?;
+        let confirmed = parse_id(req.name.as_deref().ok_or_else(invalid)?)?.0;
+        if request.code()? != confirmed {
+            return Err(invalid());
+        }
+        let (rp, adapter) = platform()?;
+        let backup = req.hardware == Some("backup");
+        let owner = Repository::open_hardware(root, rp, adapter, backup)?
+            .checked(trusted.ok_or_else(invalid)?)?;
+        if owner.needs_drill()? || owner.peer_header() != req.header.ok_or_else(invalid)? {
+            return Err(invalid());
+        }
+        check()?;
+        let grant = owner.approve_peer_hardware(rp, adapter, backup, request, confirmed)?;
+        check()?;
+        return Ok(json!({"ok":true,"grant":STANDARD.encode(serde_json::to_vec(&grant)?)}));
+    }
+    let repo = match req.hardware {
+        Some(role @ ("primary" | "backup")) => {
+            let (rp, adapter) = platform()?;
+            Repository::open_hardware(root, rp, adapter, role == "backup")?
+        }
+        Some(_) => return Err(invalid()),
+        None => {
+            let secret = match req.session {
+                Some(handle) => resume(root, handle, req.offline_restore)?,
+                None => key(req.secret.ok_or_else(invalid)?)?,
+            };
+            Repository::open(root, &secret)?
+        }
+    };
+    let repo = match trusted {
+        Some(base) if repo.is_hardware() && !req.offline_restore => repo.checked(base)?,
+        _ => repo,
+    };
+    check()?;
     let name = || req.name.as_deref().ok_or_else(invalid);
     let snapshot = || parse_id(req.snapshot.ok_or_else(invalid)?);
-    match req.op {
-        "list" => return Ok(json!({"versions":repo.history(&[])?})),
-        "verify" => {
-            repo.verify(snapshot()?)?;
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|t| t.as_secs())
+            .map_err(|_| invalid())
+    };
+    let drive_config = option_env!("CRYPTOFILE_GOOGLE_CLIENT_ID")
+        .filter(|s| !s.is_empty())
+        .zip(option_env!("CRYPTOFILE_GOOGLE_CLIENT_SECRET").filter(|s| !s.is_empty()));
+    if matches!(
+        req.op,
+        "connect-drive" | "disconnect-drive" | "sync-drive" | "check-drive"
+    ) {
+        if repo.recovery_only() || repo.needs_drill()? {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        "export" => export(
+        let store = custody.ok_or(io::ErrorKind::Unsupported)?;
+        let (client_id, client_secret) = drive_config.ok_or(io::ErrorKind::Unsupported)?;
+        let slot = repo.drive_slot();
+        match req.op {
+            "connect-drive" => {
+                match store.load(&slot) {
+                    Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
+                let refresh = crate::oauth::connect(client_id, client_secret, &check)?;
+                check()?;
+                store.save(&slot, refresh.as_bytes())?;
+            }
+            "disconnect-drive" => store.remove(&slot)?,
+            _ => {
+                let id = snapshot()?;
+                let refresh = store.load(&slot)?;
+                let access = crate::oauth::refresh(
+                    client_id,
+                    client_secret,
+                    std::str::from_utf8(&refresh).map_err(|_| invalid())?,
+                )?;
+                check()?;
+                if req.op == "check-drive" {
+                    let (verified, total) = repo.check_drive(id, &access, check)?;
+                    return Ok(json!({"ok":true,"verified":verified,"total":total}));
+                }
+                let pending = repo.sync_drive(id, &access, check)?;
+                return Ok(json!({"ok":true,"pending":pending}));
+            }
+        }
+        return Ok(json!({"ok":true}));
+    }
+    match req.op {
+        "move" => {
+            repo.move_entry(snapshot()?, name()?, req.data.ok_or_else(invalid)?)?;
+        }
+        "resolve" => {
+            let heads = req
+                .heads
+                .ok_or_else(invalid)?
+                .into_iter()
+                .map(parse_id)
+                .collect::<io::Result<Vec<_>>>()?;
+            repo.resolve(snapshot()?, &heads)?;
+        }
+        "review" => return Ok(json!({"ok":true,"review":repo.maintenance_review(now()?,true)?})),
+        "stage-repair" if !repo.recovery_only() => {
+            return Ok(json!({"ok":true,"layouts":repo.stage_repair(path()?)?}))
+        }
+        "list" | "unlock" => {
+            let mut response = json!({"versions":repo.history(&[])?,"needsDrill":!req.offline_restore && !repo.recovery_only() && repo.needs_drill()?,"recoveryOnly":repo.recovery_only()});
+            if req.hardware.is_some() && !req.offline_restore && custody.is_some() {
+                response["header"] = json!(repo.peer_header());
+            }
+            if !req.offline_restore && !repo.recovery_only() {
+                response["scrubDue"] = json!(repo.weekly_check_due(now()?));
+            }
+            response["driveConfigured"] = json!(custody.is_some() && drive_config.is_some());
+            if req.op == "unlock" {
+                let handle = Zeroizing::new(crate::keys::random()?);
+                let mut state = SESSION.lock().map_err(|_| invalid())?;
+                check()?;
+                response["session"] = json!(hex(ObjectId(*handle)));
+                *state = Some(Session {
+                    handle,
+                    secret: key(req.secret.ok_or_else(invalid)?)?,
+                    root: root.to_owned(),
+                    read_only: req.offline_restore,
+                    last: std::time::Instant::now(),
+                });
+            }
+            return Ok(response);
+        }
+        "backup" => repo.backup(path()?)?,
+        "verify" => {
+            let (objects, bytes) = repo.coverage(snapshot()?)?;
+            return Ok(json!({"ok":true,"objects":objects,"verifiedBytes":bytes}));
+        }
+        "scrub" => {
+            let (snapshots, layouts) = if req.offline_restore || repo.recovery_only() {
+                repo.scrub()?
+            } else {
+                repo.run_scrub(now()?)?
+            };
+            return Ok(json!({"ok":true,"snapshots":snapshots,"layouts":layouts}));
+        }
+        "protect" => {
+            let layouts = repo.protect(snapshot()?, req.percent.ok_or_else(invalid)?)?;
+            return Ok(json!({"ok":true,"layouts":layouts.len()}));
+        }
+        "export" => export_guarded(
             root,
             path()?,
-            Zeroizing::new(repo.restore(snapshot()?, name()?)?),
+            |f| repo.restore_to(snapshot()?, name()?, f),
+            check,
         )?,
         "import" => {
-            let p = path()?;
-            repo.import(
-                p.file_name().and_then(|n| n.to_str()).ok_or_else(invalid)?,
-                &source(p)?,
-            )?;
+            import_file(&repo, path()?)?;
+        }
+        "document" => {
+            let bytes = Zeroizing::new(repo.restore(snapshot()?, name()?)?);
+            if bytes.len() > crate::MAX_CHUNK {
+                return Err(invalid());
+            }
+            check()?;
+            return Ok(json!({"ok":true,"data":STANDARD.encode(&*bytes)}));
         }
         "capture" => {
             let bytes = Zeroizing::new(

@@ -1102,6 +1102,10 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 name = "vault-bridge"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "cc",
+ "ring",
+ "serde_json",
  "vault-core",
  "zeroize",
 ]
@@ -1116,6 +1120,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
  "reed-solomon-simd",
+ "ring",
  "rustix",
  "serde",
  "serde_json",

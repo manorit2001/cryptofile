@@ -6,7 +6,7 @@ use std::{
     path::Path,
     process::ExitCode,
 };
-use vault_core::client::{client, export, key, source, MAX_REQUEST};
+use vault_core::client::{client, export, export_file, import_file, key, MAX_REQUEST};
 use vault_core::{
     repository::{hex, parse_id, Repository},
     FileVersion, ObjectId, Store,
@@ -73,12 +73,11 @@ fn run() -> io::Result<Value> {
             Ok(json!({"versions":repo.history(&pins)?}))
         }
         ("import", [path]) => {
-            let p = Path::new(path);
-            let id = repo.import(
-                p.file_name().and_then(|n| n.to_str()).ok_or_else(invalid)?,
-                &source(p)?,
-            )?;
+            let id = import_file(&repo, Path::new(path))?;
             Ok(json!({"snapshot":hex(id)}))
+        }
+        ("layouts", []) => {
+            Ok(json!({"layouts":repo.layouts()?.into_iter().map(hex).collect::<Vec<_>>()}))
         }
         ("backup", [dest]) => {
             repo.backup(Path::new(dest))?;
@@ -88,6 +87,17 @@ fn run() -> io::Result<Value> {
         ("protect", [id, percent]) => Ok(
             json!({"layouts":repo.protect(parse_id(id)?,percent.parse().map_err(|_|invalid())?)?.into_iter().map(hex).collect::<Vec<_>>()}),
         ),
+        ("repair-from", [saved, dest, layouts @ ..]) if !layouts.is_empty() => {
+            if !Path::new(saved).is_dir() {
+                return Err(invalid());
+            }
+            let saved = Store::open(saved)?;
+            let target = Store::open(dest)?;
+            for layout in layouts {
+                repo.repair_with_layout(&saved, &target, parse_id(layout)?)?
+            }
+            Ok(json!({"ok":true}))
+        }
         ("repair", [dest, layouts @ ..]) if !layouts.is_empty() => {
             let target = Store::open(dest)?;
             for layout in layouts {
@@ -97,8 +107,7 @@ fn run() -> io::Result<Value> {
         }
         ("verify", [id]) => Ok(json!({"verified_objects":repo.verify(parse_id(id)?)?.len()})),
         ("restore", [id, name, dest]) => {
-            let bytes = Zeroizing::new(repo.restore(parse_id(id)?, name)?);
-            export(root, Path::new(dest), bytes)?;
+            export_file(&repo, root, parse_id(id)?, name, Path::new(dest))?;
             Ok(json!({"ok":true}))
         }
         _ => Err(invalid()),
