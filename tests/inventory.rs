@@ -23,8 +23,11 @@ fn export_is_verified_private_and_no_clobber() -> io::Result<()> {
     assert!(bytes.windows(header.len()).any(|w| w == header));
     let start = 49 + header.len();
     let ids: BTreeSet<_> = bytes[start..]
-        .chunks_exact(32)
-        .map(|c| vault_core::ObjectId(c.try_into().unwrap()))
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .copied()
+        .map(vault_core::ObjectId)
         .collect();
     assert_eq!(ids, expected);
     assert!(repo.write_inventory(snapshot, &path).is_err());
