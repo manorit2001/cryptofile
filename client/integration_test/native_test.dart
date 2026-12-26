@@ -10,6 +10,8 @@ import 'package:integration_test/integration_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../test/support/windows_webauthn.dart';
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   testWidgets('platform provider and Rust agree on credential capabilities', (
@@ -33,8 +35,7 @@ void main() {
       }
       expect(await channel.invokeMethod<bool>('available'), isTrue);
     } else if (Platform.isWindows) {
-      expect(config['hardware_available'], isTrue);
-      expect(config['enrollment_available'], isTrue);
+      expectWindowsWebAuthn(config);
       expect(config['passkey_available'], isNot(true));
     }
   });

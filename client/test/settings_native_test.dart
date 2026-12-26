@@ -1,8 +1,9 @@
-import 'dart:ffi';
 import 'dart:io';
 
 import 'package:cryptofile/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'support/windows_webauthn.dart';
 
 void main() {
   if (Platform.isWindows && const bool.fromEnvironment('REQUIRE_TRANSPORTS')) {
@@ -11,14 +12,7 @@ void main() {
         'op': 'get-config',
       });
       expect(result['ok'], isTrue);
-      final apiVersion =
-          DynamicLibrary.open(
-            '${Platform.environment['SystemRoot']}\\System32\\webauthn.dll',
-          ).lookupFunction<Uint32 Function(), int Function()>(
-            'WebAuthNGetApiVersionNumber',
-          );
-      expect(result['enrollment_available'], apiVersion() >= 6);
-      expect(result['hardware_available'], apiVersion() >= 6);
+      expectWindowsWebAuthn(result);
       for (final key in [
         'hardware_available',
         'enrollment_available',
