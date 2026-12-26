@@ -14,9 +14,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - run: cargo +stable fmt --check
-      - run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - run: cargo +stable test --locked
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo +stable test --workspace --locked
   flutter:
     runs-on: ubuntu-latest
     steps:
@@ -36,6 +36,11 @@ jobs:
           flutter analyze --no-pub
           flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true --dart-define="VAULT_CLI=$GITHUB_WORKSPACE/target/release/vault" --dart-define="VAULT_LIBRARY=$GITHUB_WORKSPACE/target/release/libvault_bridge.so"
   windows-preview:
+    needs: [verify, flutter]
+    env:
+      CRYPTOFILE_RP_ID: ${{ vars.CRYPTOFILE_RP_ID }}
+      CRYPTOFILE_GOOGLE_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_CLIENT_ID }}
+      CRYPTOFILE_GOOGLE_CLIENT_SECRET: ${{ vars.CRYPTOFILE_GOOGLE_CLIENT_SECRET }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
@@ -59,9 +64,24 @@ jobs:
           flutter build windows --release --no-pub
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item ..\target\release\vault_bridge.dll, ..\target\release\vault.exe build\windows\x64\runner\Release
+      - name: Test extracted Windows archive
+        working-directory: client
+        run: |
+          $archive = "$env:RUNNER_TEMP\cryptofile.zip"
+          $dir = "$env:RUNNER_TEMP\extracted preview"
+          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath $archive
+          Expand-Archive -Path $archive -DestinationPath $dir
+          foreach ($file in 'cryptofile.exe','flutter_windows.dll','vault.exe','vault_bridge.dll','data\app.so','data\icudtl.dat','data\flutter_assets\AssetManifest.bin') {
+            if ((Get-Item "$dir\$file" -ErrorAction Stop).Length -eq 0) { throw "Empty staged file: $file" }
+          }
+          & ..\.github\scripts\check-windows.ps1 -Directory $dir
+          flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true "--dart-define=VAULT_CLI=$dir\vault.exe" "--dart-define=VAULT_LIBRARY=$dir\vault_bridge.dll"
       - uses: actions/upload-artifact@v6
+        if: github.event_name == 'workflow_dispatch' && vars.CRYPTOFILE_RP_ID != '' && vars.CRYPTOFILE_PREVIEW_SHA == github.sha
         with:
           name: cryptofile-windows-x64
-          path: client/build/windows/x64/runner/Release/
+          # upload-artifact creates the download ZIP itself.
+          path: ${{ runner.temp }}/extracted preview/
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
