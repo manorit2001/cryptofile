@@ -443,6 +443,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn configured_desktop_client_is_valid() {
+        let configured = match std::env::consts::OS {
+            "windows" => option_env!("CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID"),
+            "linux" => option_env!("CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID"),
+            "macos" => option_env!("CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID"),
+            _ => None,
+        };
+        if let Some(id) = configured.filter(|id| !id.is_empty()) {
+            assert_eq!(desktop_client(), Some(id));
+        } else {
+            assert_eq!(desktop_client(), None);
+        }
+    }
+
+    #[test]
     fn public_client_uses_s256_and_only_drive_file() {
         let url = authorize(
             "app.apps.googleusercontent.com",

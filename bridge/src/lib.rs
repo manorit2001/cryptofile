@@ -10,6 +10,10 @@ use std::{
 pub mod ctap2;
 #[cfg(windows)]
 mod custody;
+#[cfg(target_os = "linux")]
+mod linux_drive;
+#[cfg(target_os = "macos")]
+mod macos_drive;
 #[cfg(any(
     test,
     all(feature = "ctap2", any(target_os = "android", target_os = "ios"))
@@ -51,10 +55,9 @@ fn client(
     check()?;
     #[cfg(not(any(
         windows,
-        all(
-            feature = "ctap2",
-            any(target_os = "linux", target_os = "ios", target_os = "android")
-        )
+        target_os = "linux",
+        target_os = "macos",
+        all(feature = "ctap2", any(target_os = "ios", target_os = "android"))
     )))]
     if provider.is_none() {
         return vault_core::client::dispatch_guarded(root, input, None, None, check);
@@ -76,7 +79,16 @@ fn client(
         direct: None,
         webauthn: None,
         custody: None,
+        drive_custody: None,
     };
+    #[cfg(target_os = "linux")]
+    {
+        host.drive_custody = Some(&linux_drive::LinuxDrive);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        host.drive_custody = Some(&macos_drive::MacDrive);
+    }
     #[cfg(windows)]
     let mut usb = prf::WindowsAuth::default();
     #[cfg(windows)]

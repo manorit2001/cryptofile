@@ -195,6 +195,9 @@ pub fn dispatch_guarded(
 
 /// Platform key storage. Neither the credential nor the device secret enters Dart.
 pub trait Custody {
+    fn drive_available(&self) -> bool {
+        true
+    }
     fn load(&self, name: &str) -> io::Result<Zeroizing<Vec<u8>>>;
     fn save(&self, name: &str, bytes: &[u8]) -> io::Result<()>;
     fn remove(&self, name: &str) -> io::Result<()>;
@@ -228,7 +231,7 @@ pub fn dispatch_host_with_power(
         );
     }
     dispatch_configured(
-        root, request, hardware, trusted, custody, check, on_ac, mobile,
+        root, request, hardware, trusted, custody, custody, check, on_ac, mobile,
     )
 }
 
@@ -245,6 +248,7 @@ pub struct HardwareHost<'a> {
     pub direct: Option<&'a mut dyn crate::repository::Authenticator>,
     pub webauthn: Option<&'a mut dyn crate::repository::Authenticator>,
     pub custody: Option<&'a dyn Custody>,
+    pub drive_custody: Option<&'a dyn Custody>,
 }
 fn valid_passkey_rp(rp: &str) -> bool {
     rp == "localhost" || valid_rp(rp)
@@ -273,9 +277,26 @@ pub fn dispatch_with_passkeys<'a>(
 ) -> io::Result<Value> {
     use crate::keys::{PrfMode, CTAP2_RP_ID};
     let (req, size) = parse_request(root, input)?;
-    let drive = host
-        .custody
-        .and_then(|_| crate::oauth::desktop_client())
+    let drive_custody = host.drive_custody.or(
+        if cfg!(any(windows, target_os = "android", target_os = "ios")) {
+            host.custody
+        } else {
+            None
+        },
+    );
+    let drive = drive_custody
+        .and_then(|store| {
+            let id = crate::oauth::desktop_client()?;
+            // Other operations check the store on access. Keep keyring I/O off local file requests.
+            if matches!(
+                req.op,
+                "get-config" | "unlock" | "list" | "restore-drive" | "start-replica"
+            ) && !store.drive_available()
+            {
+                return None;
+            }
+            Some(id)
+        })
         .or_else(crate::oauth::mobile::client);
     let legacy = || {
         host.custody
@@ -331,6 +352,7 @@ pub fn dispatch_with_passkeys<'a>(
         hardware,
         Some(base),
         host.custody,
+        drive_custody,
         check,
         on_ac,
         drive,
@@ -344,6 +366,7 @@ fn dispatch_configured(
     hardware: Option<(&str, &mut dyn crate::repository::Authenticator)>,
     trusted: Option<&Path>,
     custody: Option<&dyn Custody>,
+    drive_custody: Option<&dyn Custody>,
     check: impl Fn() -> io::Result<()>,
     on_ac: bool,
     drive_config: Option<&str>,
@@ -396,7 +419,7 @@ fn dispatch_configured(
     };
     let drive_access = |repo: &Repository| {
         let client_id = drive_config.ok_or(io::ErrorKind::Unsupported)?;
-        let Some(store) = custody else {
+        let Some(store) = drive_custody else {
             return crate::oauth::mobile::access(&drive_slot(repo, client_id));
         };
         let refresh = store.load(&drive_slot(repo, client_id))?;
@@ -433,7 +456,7 @@ fn dispatch_configured(
         return Ok(json!({"ok":true,"status":status,"pending":pending}));
     }
     if req.op == "restore-drive" {
-        if custody.is_none()
+        if drive_custody.is_none()
             || root.try_exists()?
             || req.secret.is_some()
             || req.session.is_some()
@@ -679,12 +702,12 @@ fn dispatch_configured(
         let client_id = drive_config.ok_or(io::ErrorKind::Unsupported)?;
         let slot = drive_slot(&repo, client_id);
         match req.op {
-            "begin-drive" if custody.is_none() => {
+            "begin-drive" if drive_custody.is_none() => {
                 return Ok(
                     json!({"url":crate::oauth::mobile::begin(slot,client_id,&check)?,"ok":true}),
                 )
             }
-            "finish-drive" if custody.is_none() => crate::oauth::mobile::finish(
+            "finish-drive" if drive_custody.is_none() => crate::oauth::mobile::finish(
                 &slot,
                 client_id,
                 req.path.as_deref().ok_or_else(invalid)?,
@@ -692,7 +715,7 @@ fn dispatch_configured(
             )?,
             "begin-drive" | "finish-drive" => return Err(invalid()),
             "connect-drive" => {
-                let store = custody.ok_or(io::ErrorKind::Unsupported)?;
+                let store = drive_custody.ok_or(io::ErrorKind::Unsupported)?;
                 match store.load(&slot) {
                     Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -703,7 +726,7 @@ fn dispatch_configured(
                 store.save(&slot, refresh.as_bytes())?;
             }
             "disconnect-drive" => {
-                if let Some(store) = custody {
+                if let Some(store) = drive_custody {
                     store.remove(&slot)?
                 } else {
                     crate::oauth::mobile::clear()
@@ -926,5 +949,99 @@ fn lock_revokes_replica_handle_even_on_battery() -> io::Result<()> {
     lock_session();
     assert!(weak.upgrade().is_none());
     assert!(tick().is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn drive_custody_is_separate_from_peer_custody() -> io::Result<()> {
+    use std::cell::RefCell;
+    #[derive(Default)]
+    struct Tokens(RefCell<Vec<String>>, bool);
+    impl Custody for Tokens {
+        fn drive_available(&self) -> bool {
+            !self.1
+        }
+        fn load(&self, _: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn save(&self, _: &str, _: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.0.borrow_mut().push(name.to_owned());
+            Ok(())
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let secret = Repository::create(&root)?;
+    let tokens = Tokens::default();
+    let locked = Tokens(RefCell::default(), true);
+    let host = |is_locked| HardwareHost {
+        direct: None,
+        webauthn: None,
+        custody: None,
+        drive_custody: Some(if is_locked { &locked } else { &tokens }),
+    };
+    let config = dispatch_with_settings(
+        &root,
+        br#"{"op":"get-config"}"#,
+        host(false),
+        tmp.path(),
+        || Ok(()),
+        false,
+    )?;
+    assert_eq!(
+        config["drive_available"],
+        crate::oauth::desktop_client().is_some()
+    );
+    let unavailable = dispatch_with_settings(
+        &root,
+        br#"{"op":"get-config"}"#,
+        host(true),
+        tmp.path(),
+        || Ok(()),
+        false,
+    )?;
+    assert_eq!(unavailable["drive_available"], false);
+    assert_eq!(config["hardware_available"], false);
+    assert_eq!(config["enrollment_available"], false);
+    let input =
+        serde_json::to_vec(&json!({"op":"disconnect-drive", "secret":hex(ObjectId(*secret))}))?;
+    let request = parse_request(&root, &input)?;
+    dispatch_configured(
+        &root,
+        request,
+        None,
+        None,
+        None,
+        Some(&tokens),
+        || Ok(()),
+        false,
+        Some("app.apps.googleusercontent.com"),
+    )?;
+    let repo = Repository::open(&root, &secret)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(repo.drive_slot().as_bytes());
+    hash.update(b"app.apps.googleusercontent.com");
+    assert_eq!(
+        &*tokens.0.borrow(),
+        &[format!("google-{}", hash.finalize().to_hex())]
+    );
+    let input = br#"{"op":"peer-list"}"#;
+    let error = dispatch_configured(
+        &root,
+        parse_request(&root, input)?,
+        None,
+        None,
+        None,
+        Some(&tokens),
+        || Ok(()),
+        false,
+        Some("app.apps.googleusercontent.com"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     Ok(())
 }

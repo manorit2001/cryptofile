@@ -368,6 +368,7 @@ fn passkey_dispatch_is_explicit_and_mode_bound() -> io::Result<()> {
             direct,
             webauthn: None,
             custody: None,
+            drive_custody: None,
         }
     }
     let result = dispatch_with_passkeys(

@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [preview/windows-desktop]
-    paths: ['client/ios/**', 'client/macos/**', 'client/apple/**', 'bridge/**', 'scripts/apple.*', 'scripts/*fido*', 'scripts/fido/**', '.github/workflows/ios.yml']
+    paths: ['client/ios/**', 'client/macos/**', 'client/apple/**', 'bridge/**', 'scripts/apple.*', 'scripts/*fido*', 'scripts/fido/**', 'src/oauth.rs', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ios.yml']
 permissions:
   contents: read
 jobs:
@@ -41,4 +41,15 @@ jobs:
           nm -gU "$app" | grep '_vault_passkey_request$'
       - name: Build macOS with AuthenticationServices
         working-directory: client
-        run: flutter build macos --release --no-pub
+        env:
+          CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID }}
+        run: |
+          id="$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID"
+          if [[ -n $id && ! $id =~ ^[A-Za-z0-9-]{1,128}\.apps\.googleusercontent\.com$ ]]; then
+            echo 'Invalid publisher macOS OAuth client ID' >&2
+            exit 1
+          fi
+          flutter build macos --release --no-pub
+          if [[ -n "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" ]]; then
+            LC_ALL=C grep -aFq -- "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" build/macos/Build/Products/Release/cryptofile.app/Contents/MacOS/cryptofile
+          fi
