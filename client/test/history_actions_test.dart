@@ -34,6 +34,7 @@ void main() {
         hardware: true,
         transport: (_, request) async {
           calls.add(request);
+          if (request['op'] == 'unlock') return {...data, 'session': 'de' * 32};
           return request['op'] == 'list' ? data : {'ok': true};
         },
       ),
@@ -73,6 +74,7 @@ void main() {
         hardware: true,
         transport: (_, request) async {
           calls.add(request);
+          if (request['op'] == 'unlock') return {...data, 'session': 'de' * 32};
           return request['op'] == 'list' ? data : {'ok': true};
         },
       ),

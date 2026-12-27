@@ -3,31 +3,45 @@ use super::*;
 impl Repository {
     /// Preserve every branch. The chosen tree becomes the next signed revision.
     pub fn resolve(&self, chosen: ObjectId, reviewed: &[ObjectId]) -> io::Result<ObjectId> {
+        self.resolve_guarded(chosen, reviewed, &|| Ok(()))
+    }
+    pub(crate) fn resolve_guarded(
+        &self,
+        chosen: ObjectId,
+        reviewed: &[ObjectId],
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<ObjectId> {
         if reviewed.len() < 2 || reviewed.len() > LIMIT {
             return Err(invalid());
         }
-        self.revise(chosen, reviewed, |d| {
+        self.revise(chosen, reviewed, check, |d| {
             d.changed.clear();
             Ok(())
         })
     }
-    pub(crate) fn delete_entry(&self, expected: ObjectId, name: &str) -> io::Result<ObjectId> {
-        self.revise(expected, &[expected], |d| {
+    pub(crate) fn delete_entry_guarded(
+        &self,
+        expected: ObjectId,
+        name: &str,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<ObjectId> {
+        self.revise(expected, &[expected], check, |d| {
             d.files.remove(name).ok_or(io::ErrorKind::NotFound)?;
             d.tombstones.insert(name.to_owned());
             d.changed = name.to_owned();
             Ok(())
         })
     }
-    pub(crate) fn restore_version(
+    pub(crate) fn restore_version_guarded(
         &self,
         expected: ObjectId,
         previous: ObjectId,
+        check: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<ObjectId> {
         if previous == expected {
             return Err(invalid());
         }
-        self.revise(previous, &[expected], |d| {
+        self.revise(previous, &[expected], check, |d| {
             d.changed.clear();
             Ok(())
         })
@@ -38,10 +52,19 @@ impl Repository {
         name: &str,
         destination: &str,
     ) -> io::Result<ObjectId> {
+        self.move_entry_guarded(expected, name, destination, &|| Ok(()))
+    }
+    pub(crate) fn move_entry_guarded(
+        &self,
+        expected: ObjectId,
+        name: &str,
+        destination: &str,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<ObjectId> {
         if !safe_entry(destination) {
             return Err(invalid());
         }
-        self.revise(expected, &[expected], |d| {
+        self.revise(expected, &[expected], check, |d| {
             if d.files.contains_key(destination) {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
@@ -57,10 +80,12 @@ impl Repository {
         &self,
         chosen: ObjectId,
         reviewed: &[ObjectId],
+        check: &dyn Fn() -> io::Result<()>,
         edit: impl FnOnce(&mut Directory) -> io::Result<()>,
     ) -> io::Result<ObjectId> {
         self.require_local_edit()?;
         let _lock = self.store.lock("write.lock")?;
+        check()?;
         let (history, remaining) = self.scan(reviewed)?;
         let heads = history
             .iter()
@@ -91,6 +116,6 @@ impl Repository {
                     .as_secs(),
             );
         edit(&mut d)?;
-        self.commit_directory(d, remaining)
+        self.commit_directory_guarded(d, remaining, check)
     }
 }

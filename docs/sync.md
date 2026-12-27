@@ -23,29 +23,38 @@ clients, or reconcile completed mappings. A zero pending count is not evidence o
 remote coverage, freshness, or absence of conflicts. Exchange trusted heads and
 inventory independently and reconcile remote objects before relying on them.
 
-## Windows two-way sync (experimental)
+## Native two-way sync (experimental)
 
-On a second PC, register a separate full backup using the primary hardware key
-and the current header fingerprint and sole head ID obtained directly from the
-owner. Registration refuses existing checkpoints. Keep the original backup
+On a second supported desktop, register a separate full backup as an owner copy
+using the primary hardware key and the current header fingerprint and sole head ID
+obtained directly from the owner. Registration refuses existing checkpoints. Keep the original backup
 separate and complete the backup drill before editing the new copy.
 
-Connect the same Drive account on each PC and explicitly start two-way sync.
-This shares **all history**, including deleted content. A hardware authorization
-opens a session for this vault. The app checks immediately and every two minutes
-while unlocked and on AC power. Checks skip busy periods and do not extend the
-inactivity timer. Lock or stop ends the session; an in-flight request may finish.
-If bulk-change protection pauses publication, review the replacements and
+In **My files**, open **Google Drive**, connect the same Google account on each
+enrolled copy and explicitly start two-way sync. The first check runs immediately; use
+**Sync now** to push and pull manually, including on battery. This shares **all
+history**, including deleted content. A hardware authorization opens the session.
+On desktop, automatic checks are attempted after saves and every two minutes while
+unlocked, when AC power is confirmed. Only Windows currently reports AC power;
+unknown power skips automatic checks. Mobile uses manual checks and requires an
+already enrolled owner copy; registering another owner copy requires desktop
+setup. Eligibility also requires a hardware-unlocked owner, completed backup
+verification, and no blocking edit or review.
+
+Checks skip busy periods and do not extend the inactivity timer. Lock or stop
+ends the session; an in-flight request may finish. Conflicts or bulk-change
+protection stop sync and lock the vault for review. Review replacements and
 deletions, verify the selected current version and explicitly approve it in the
-sync confirmation dialog. Approval applies only to that exact head for this
-session. A single replacement can trigger the 5% threshold in small vaults.
-There is no Windows service or sync while locked or closed.
+sync confirmation dialog when needed. Approval applies only to that exact head for
+this session. A single replacement can trigger the 5% threshold in small vaults.
+There is no background service or sync while locked or closed.
 
 Each announcement is a signed inventory bound to the vault header and encrypted
 as a vault chunk. Incoming branches require complete, verified ancestry before
 publication. Concurrent edits retain separate heads; unlock to review and resolve
 them. A provider can hide announcements or delete objects. Check backup coverage
-separately. A failed check stops the session; restart after addressing the error.
+separately. A failed check stops the session and locks the vault; unlock and
+restart after addressing the error.
 The implementation limits history to 4,096 snapshots and each announcement to
 one 4 MiB plaintext chunk. Large histories require repeated reads and verification.
 
@@ -79,7 +88,13 @@ There is no timer, wakeup or unattended hardware prompt.
 The inventory selects exactly one version. It does not include parent history,
 parity, the unwrap key or evidence that no newer version exists. Keep an offline
 backup: an inaccessible account, missing objects or expired access can block
-recovery. Large restores cannot currently resume after an expired sign-in.
+recovery. Large restores cannot currently resume after an expired sign-in. This
+restores one read-only snapshot, not an enrolled full-history owner copy. Browser
+`.locker` backups use a separate, incompatible format. Browser Drive supports
+upload-on-change and explicit import, not background two-way sync. Restore a
+browser backup into an empty profile, or confirm replacement of an existing
+locker after recovery-key verification. Replacement removes all local files;
+export changes first.
 
 ## API
 

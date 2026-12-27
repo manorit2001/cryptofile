@@ -20,6 +20,7 @@ void main() {
             'drive_available': false,
             'hardware_available': true,
             'enrollment_available': true,
+            'session': 'de' * 32,
             'versions': [],
             'needsDrill': true,
           };

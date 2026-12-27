@@ -307,6 +307,32 @@ mod tests {
         );
         assert_eq!(tick(&second)?.0, "changed");
         assert_eq!(second.restore(replacement, "memo")?, b"replacement");
+        let deletion = second.tombstone("memo")?;
+        assert_eq!(tick(&second)?.0, "review");
+        assert_eq!(
+            second
+                .replication_pass(&drive, Some(deletion), || Ok(()))?
+                .0,
+            "current"
+        );
+        assert_eq!(tick(&first)?.0, "changed");
+        assert!(first.restore(deletion, "memo").is_err());
+        assert_eq!(first.restore(replacement, "memo")?, b"replacement");
+        assert_eq!(second.restore(base, "memo")?, b"base");
+        for repo in [&first, &second] {
+            let history = repo.history(&[])?;
+            for snapshot in [base, edited, other, branch, merged, replacement, deletion] {
+                assert!(history.iter().any(|entry| entry.snapshot == hex(snapshot)));
+            }
+        }
+        for (id, remote) in drive.announcements("", &|| Ok(())).map_err(sync_error)? {
+            let bytes = drive.retrieve(id, &remote).map_err(sync_error)?;
+            for plaintext in [b"replacement".as_slice(), b"concurrent", b"edited"] {
+                assert!(!bytes
+                    .windows(plaintext.len())
+                    .any(|window| window == plaintext));
+            }
+        }
         Ok(())
     }
     #[test]

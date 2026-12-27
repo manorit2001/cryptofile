@@ -61,3 +61,4 @@ op.import
 op.export
 op.get-config
 op.restore-drive
+op.replace

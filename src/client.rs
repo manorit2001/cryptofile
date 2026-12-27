@@ -19,7 +19,17 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid request")
 }
 pub fn import_file(repo: &Repository, path: &Path) -> io::Result<ObjectId> {
-    if !path.symlink_metadata()?.is_file() {
+    let (file, size) = open_import_source(path)?;
+    repo.import_reader(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(invalid)?,
+        file,
+        size,
+    )
+}
+fn open_import_source(path: &Path) -> io::Result<(File, u64)> {
+    if !path.is_absolute() || !path.symlink_metadata()?.is_file() {
         return Err(invalid());
     }
     let file = File::open(path)?;
@@ -27,13 +37,7 @@ pub fn import_file(repo: &Repository, path: &Path) -> io::Result<ObjectId> {
     if !meta.is_file() {
         return Err(invalid());
     }
-    repo.import_reader(
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(invalid)?,
-        file,
-        meta.len(),
-    )
+    Ok((file, meta.len()))
 }
 pub fn export_file(
     repo: &Repository,
@@ -118,6 +122,8 @@ struct Request<'a> {
     auto_upload: bool,
     #[serde(default)]
     auto_scrub: bool,
+    #[serde(default)]
+    manual: bool,
     secret: Option<&'a str>,
     session: Option<&'a str>,
     path: Option<String>,
@@ -129,9 +135,18 @@ struct Request<'a> {
     data: Option<&'a str>,
     proof: Option<&'a str>,
 }
+#[derive(Clone)]
+enum SessionCredential {
+    Recovery(Zeroizing<[u8; 32]>),
+    Hardware(
+        crate::repository::RoutineKeys,
+        bool,
+        Option<std::path::PathBuf>,
+    ),
+}
 struct Session {
     handle: Zeroizing<[u8; 32]>,
-    secret: Zeroizing<[u8; 32]>,
+    credential: SessionCredential,
     root: std::path::PathBuf,
     read_only: bool,
     last: std::time::Instant,
@@ -145,12 +160,16 @@ struct ReplicaSession {
     last: std::time::Instant,
 }
 static REPLICA: std::sync::Mutex<Option<ReplicaSession>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static CLIENT_STATE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn lock_session() {
+    SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::oauth::mobile::clear();
     *REPLICA.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
-fn resume(root: &Path, handle: &str, read_only: bool) -> io::Result<Zeroizing<[u8; 32]>> {
+fn resume(root: &Path, handle: &str, read_only: bool) -> io::Result<SessionCredential> {
     let mut state = SESSION.lock().map_err(|_| invalid())?;
     let current = state.as_mut().ok_or(io::ErrorKind::PermissionDenied)?;
     if current.last.elapsed() >= std::time::Duration::from_secs(300) {
@@ -161,7 +180,7 @@ fn resume(root: &Path, handle: &str, read_only: bool) -> io::Result<Zeroizing<[u
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     current.last = std::time::Instant::now();
-    Ok(current.secret.clone())
+    Ok(current.credential.clone())
 }
 pub const MAX_REQUEST: usize = MAX_FILE.div_ceil(3) * 4 + 8192;
 pub fn client(root: &Path, input: &[u8]) -> io::Result<Value> {
@@ -290,7 +309,12 @@ pub fn dispatch_with_passkeys<'a>(
             // Other operations check the store on access. Keep keyring I/O off local file requests.
             if matches!(
                 req.op,
-                "get-config" | "unlock" | "list" | "restore-drive" | "start-replica"
+                "get-config"
+                    | "unlock"
+                    | "list"
+                    | "restore-drive"
+                    | "start-replica"
+                    | "replica-tick"
             ) && !store.drive_available()
             {
                 return None;
@@ -371,7 +395,20 @@ fn dispatch_configured(
     on_ac: bool,
     drive_config: Option<&str>,
 ) -> io::Result<Value> {
+    let generation = SESSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let check = || {
+        check()?;
+        if (req.session.is_some() || req.op == "unlock")
+            && generation != SESSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    };
     crate::diagnostics::operation(req.op);
+    if req.manual && req.op != "replica-tick" {
+        return Err(invalid());
+    }
     if req.defer_backup && (req.op != "init" || req.hardware.is_none() || trusted.is_none()) {
         return Err(invalid());
     }
@@ -396,7 +433,7 @@ fn dispatch_configured(
     .flatten()
     .count()
         > 1
-        || (req.op == "unlock" && req.secret.is_none())
+        || (req.op == "unlock" && req.secret.is_none() && req.hardware.is_none())
     {
         return Err(invalid());
     }
@@ -434,6 +471,7 @@ fn dispatch_configured(
     };
     if req.op == "replica-tick" {
         let handle = key(req.session.ok_or_else(invalid)?)?;
+        check()?;
         let (repo, reviewed) = {
             let mut slot = REPLICA.lock().map_err(|_| invalid())?;
             let current = slot.as_mut().ok_or_else(invalid)?;
@@ -444,17 +482,39 @@ fn dispatch_configured(
             if current.root != root
                 || current.handle != handle
                 || trusted.is_none()
-                || custody.is_none()
+                || drive_config.is_none()
             {
                 return Err(invalid());
             }
             current.last = std::time::Instant::now();
             (current.repo.clone(), current.reviewed)
         };
-        if !on_ac {
+        let replica_check = || {
+            check()?;
+            let slot = REPLICA.lock().map_err(|_| invalid())?;
+            if !slot
+                .as_ref()
+                .is_some_and(|current| current.root == root && current.handle == handle)
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        };
+        if let Err(error) = repo.history(&[]) {
+            let mut slot = REPLICA.lock().map_err(|_| invalid())?;
+            if slot
+                .as_ref()
+                .is_some_and(|current| current.root == root && current.handle == handle)
+            {
+                *slot = None;
+            }
+            return Err(error);
+        }
+        replica_check()?;
+        if !on_ac && !req.manual {
             return Ok(json!({"ok":true,"status":"battery","pending":0}));
         }
-        let (status, pending) = repo.replicate(&drive_access(&repo)?, reviewed, &check)?;
+        let (status, pending) = repo.replicate(&drive_access(&repo)?, reviewed, replica_check)?;
         check()?;
         return Ok(json!({"ok":true,"status":status,"pending":pending}));
     }
@@ -473,7 +533,7 @@ fn dispatch_configured(
             parse_id(req.header.ok_or_else(invalid)?)?,
         )?;
         let snapshot = inventory.snapshot;
-        let access = crate::oauth::authorize_once(id, &check)?;
+        let access = crate::oauth::authorize_once(id, check)?;
         crate::repository::restore_drive::restore_drive(
             root,
             inventory,
@@ -627,20 +687,58 @@ fn dispatch_configured(
         check()?;
         return Ok(json!({"ok":true,"grant":STANDARD.encode(serde_json::to_vec(&grant)?)}));
     }
+    let resumed = req
+        .session
+        .map(|handle| resume(root, handle, req.offline_restore))
+        .transpose()?;
+    // A routine handle is never a substitute for fresh privileged authorization.
+    if matches!(resumed, Some(SessionCredential::Hardware(..)))
+        && !matches!(
+            req.op,
+            "list"
+                | "verify"
+                | "export"
+                | "document"
+                | "scrub"
+                | "import"
+                | "capture"
+                | "replace"
+                | "delete"
+                | "move"
+                | "restore-version"
+                | "resolve"
+        )
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let hardware_role = match &resumed {
+        Some(SessionCredential::Hardware(_, backup, _)) => {
+            Some(if *backup { "backup" } else { "primary" })
+        }
+        _ => req.hardware,
+    };
     let repo = match req.hardware {
         Some(role @ ("primary" | "backup")) => {
             let (rp, adapter) = platform()?;
             Repository::open_hardware(root, rp, adapter, role == "backup")?
         }
         Some(_) => return Err(invalid()),
-        None => {
-            let secret = match req.session {
-                Some(handle) => resume(root, handle, req.offline_restore)?,
-                None => key(req.secret.ok_or_else(invalid)?)?,
-            };
-            Repository::open(root, &secret)?
-        }
+        None => match &resumed {
+            Some(SessionCredential::Hardware(keys, _, _)) => {
+                Repository::resume_hardware(root, keys)?
+            }
+            Some(SessionCredential::Recovery(secret)) => Repository::open(root, secret)?,
+            None => Repository::open(root, &*key(req.secret.ok_or_else(invalid)?)?)?,
+        },
     };
+    let session_trust = match &resumed {
+        Some(SessionCredential::Hardware(_, _, base)) => base.as_deref(),
+        _ => None,
+    };
+    if session_trust.is_some() && trusted.is_some() && session_trust != trusted {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let trusted = session_trust.or(trusted);
     let repo = match trusted {
         Some(base) if repo.is_hardware() && !req.offline_restore => repo.checked(base)?,
         _ => repo,
@@ -671,8 +769,11 @@ fn dispatch_configured(
         repo.bind_replica(&drive_access(&repo)?)?;
         let handle = Zeroizing::new(crate::keys::random()?);
         let response = json!({"ok":true,"replica":hex(ObjectId(*handle))});
-        let mut slot = REPLICA.lock().map_err(|_| invalid())?;
         check()?;
+        let mut slot = REPLICA.lock().map_err(|_| invalid())?;
+        if generation != SESSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         *slot = Some(ReplicaSession {
             reviewed,
             root: root.to_owned(),
@@ -727,13 +828,14 @@ fn dispatch_configured(
                         return Err(e);
                     }
                 }
-                let refresh = crate::oauth::connect(client_id, &check)?;
+                let refresh = crate::oauth::connect(client_id, check)?;
                 check()?;
                 store.save(&slot, refresh.as_bytes()).inspect_err(|_| {
                     crate::diagnostics::event("drive.token_store.save", "failure", None);
                 })?;
             }
             "disconnect-drive" => {
+                *REPLICA.lock().map_err(|_| invalid())? = None;
                 if let Some(store) = drive_custody {
                     store.remove(&slot).inspect_err(|_| {
                         crate::diagnostics::event("drive.token_store.remove", "failure", None);
@@ -758,16 +860,16 @@ fn dispatch_configured(
     }
     match req.op {
         "delete" => {
-            repo.delete_entry(snapshot()?, name()?)?;
+            repo.delete_entry_guarded(snapshot()?, name()?, &check)?;
         }
         "restore-version" => {
             let [head] = req.heads.as_deref().ok_or_else(invalid)? else {
                 return Err(invalid());
             };
-            repo.restore_version(parse_id(head)?, snapshot()?)?;
+            repo.restore_version_guarded(parse_id(head)?, snapshot()?, &check)?;
         }
         "move" => {
-            repo.move_entry(snapshot()?, name()?, req.data.ok_or_else(invalid)?)?;
+            repo.move_entry_guarded(snapshot()?, name()?, req.data.ok_or_else(invalid)?, &check)?;
         }
         "resolve" => {
             let heads = req
@@ -776,7 +878,7 @@ fn dispatch_configured(
                 .into_iter()
                 .map(parse_id)
                 .collect::<io::Result<Vec<_>>>()?;
-            repo.resolve(snapshot()?, &heads)?;
+            repo.resolve_guarded(snapshot()?, &heads, &check)?;
         }
         "review" => return Ok(json!({"ok":true,"review":repo.maintenance_review(now()?,on_ac)?})),
         "stage-repair" if !repo.recovery_only() => {
@@ -788,7 +890,7 @@ fn dispatch_configured(
                 !req.offline_restore && !repo.recovery_only() && repo.needs_drill()?;
             let mut response = json!({"versions":history,"needsDrill":needs_drill,"recoveryOnly":repo.recovery_only()});
             response["can_add_recovery"] = json!(
-                req.hardware == Some("primary")
+                hardware_role == Some("primary")
                     && trusted.is_some()
                     && !req.offline_restore
                     && repo.can_add_recovery()?
@@ -805,7 +907,7 @@ fn dispatch_configured(
                     };
                     if req.op != "list"
                         || req.offline_restore
-                        || req.hardware.is_none()
+                        || hardware_role.is_none()
                         || trusted.is_none()
                         || needs_drill
                         || req.header != Some(repo.peer_header().as_str())
@@ -824,7 +926,7 @@ fn dispatch_configured(
                     }
                     if req.auto_upload {
                         let id = parse_id(&head.snapshot)?;
-                        let pending = repo.sync_current(id, &drive_access(&repo)?, &check)?;
+                        let pending = repo.sync_current(id, &drive_access(&repo)?, check)?;
                         return Ok((
                             if pending == 0 { "uploaded" } else { "pending" },
                             Some(pending),
@@ -840,7 +942,10 @@ fn dispatch_configured(
                     response["pending"] = json!(count);
                 }
             }
-            if req.hardware.is_some() && !req.offline_restore && custody.is_some() {
+            if hardware_role.is_some()
+                && !req.offline_restore
+                && (custody.is_some() || drive_config.is_some())
+            {
                 response["header"] = json!(repo.peer_header());
             }
             if !req.offline_restore && !repo.recovery_only() {
@@ -849,12 +954,23 @@ fn dispatch_configured(
             response["driveConfigured"] = json!(drive_config.is_some());
             if req.op == "unlock" {
                 let handle = Zeroizing::new(crate::keys::random()?);
-                let mut state = SESSION.lock().map_err(|_| invalid())?;
                 check()?;
+                let mut state = SESSION.lock().map_err(|_| invalid())?;
+                if generation != SESSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
                 response["session"] = json!(hex(ObjectId(*handle)));
                 *state = Some(Session {
                     handle,
-                    secret: key(req.secret.ok_or_else(invalid)?)?,
+                    credential: if let Some(role) = req.hardware {
+                        SessionCredential::Hardware(
+                            repo.routine_keys(),
+                            role == "backup",
+                            trusted.map(Path::to_owned),
+                        )
+                    } else {
+                        SessionCredential::Recovery(key(req.secret.ok_or_else(invalid)?)?)
+                    },
                     root: root.to_owned(),
                     read_only: req.offline_restore,
                     last: std::time::Instant::now(),
@@ -893,7 +1009,41 @@ fn dispatch_configured(
             check,
         )?,
         "import" => {
-            import_file(&repo, path()?)?;
+            let source = path()?;
+            let (file, size) = open_import_source(source)?;
+            repo.import_reader_guarded(
+                source
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(invalid)?,
+                file,
+                size,
+                &check,
+            )?;
+        }
+        "replace" => {
+            let expected = snapshot()?;
+            let name = name()?;
+            match (req.path.as_deref(), req.data) {
+                (Some(_), None) => {
+                    let (file, size) = open_import_source(path()?)?;
+                    repo.replace_reader_guarded(expected, name, file, size, &check)?;
+                }
+                (None, Some(data)) => {
+                    let bytes = Zeroizing::new(STANDARD.decode(data).map_err(|_| invalid())?);
+                    if bytes.len() > crate::MAX_CHUNK {
+                        return Err(invalid());
+                    }
+                    repo.replace_reader_guarded(
+                        expected,
+                        name,
+                        bytes.as_slice(),
+                        bytes.len() as u64,
+                        &check,
+                    )?;
+                }
+                _ => return Err(invalid()),
+            }
         }
         "document" => {
             let bytes = Zeroizing::new(repo.restore(snapshot()?, name()?)?);
@@ -909,7 +1059,7 @@ fn dispatch_configured(
                     .decode(req.data.ok_or_else(invalid)?)
                     .map_err(|_| invalid())?,
             );
-            repo.import(name()?, &bytes)?;
+            repo.import_reader_guarded(name()?, bytes.as_slice(), bytes.len() as u64, &check)?;
         }
         _ => return Err(invalid()),
     }
@@ -919,10 +1069,11 @@ fn dispatch_configured(
 #[cfg(test)]
 #[test]
 fn lock_revokes_replica_handle_even_on_battery() -> io::Result<()> {
+    let _state = CLIENT_STATE_TEST.lock().unwrap();
     struct NoSecrets;
     impl Custody for NoSecrets {
         fn load(&self, _: &str) -> io::Result<Zeroizing<Vec<u8>>> {
-            panic!("unexpected credential access")
+            Err(io::ErrorKind::NotFound.into())
         }
         fn save(&self, _: &str, _: &[u8]) -> io::Result<()> {
             unreachable!()
@@ -945,17 +1096,47 @@ fn lock_revokes_replica_handle_even_on_battery() -> io::Result<()> {
     });
     let input = serde_json::to_vec(&json!({"op":"replica-tick","session":"07".repeat(32)}))?;
     let tick = || {
-        dispatch_host_with_power(
+        dispatch_configured(
             &root,
-            &input,
+            parse_request(&root, &input)?,
             None,
             Some(tmp.path()),
+            None,
             Some(&NoSecrets),
             || Ok(()),
             false,
+            Some("app.apps.googleusercontent.com"),
         )
     };
     assert_eq!(tick()?["status"], "battery");
+    let manual =
+        serde_json::to_vec(&json!({"op":"replica-tick","session":"07".repeat(32),"manual":true}))?;
+    let error = dispatch_configured(
+        &root,
+        parse_request(&root, &manual)?,
+        None,
+        Some(tmp.path()),
+        None,
+        Some(&NoSecrets),
+        || Ok(()),
+        false,
+        Some("app.apps.googleusercontent.com"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let error = dispatch_configured(
+        &root,
+        parse_request(&root, &input)?,
+        None,
+        Some(tmp.path()),
+        None,
+        Some(&NoSecrets),
+        || Err(io::ErrorKind::Interrupted.into()),
+        false,
+        Some("app.apps.googleusercontent.com"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     lock_session();
     assert!(weak.upgrade().is_none());
     assert!(tick().is_err());
@@ -965,6 +1146,7 @@ fn lock_revokes_replica_handle_even_on_battery() -> io::Result<()> {
 #[cfg(test)]
 #[test]
 fn drive_custody_is_separate_from_peer_custody() -> io::Result<()> {
+    let _state = CLIENT_STATE_TEST.lock().unwrap();
     use std::cell::RefCell;
     #[derive(Default)]
     struct Tokens(RefCell<Vec<String>>, bool);
@@ -1020,6 +1202,15 @@ fn drive_custody_is_separate_from_peer_custody() -> io::Result<()> {
     let input =
         serde_json::to_vec(&json!({"op":"disconnect-drive", "secret":hex(ObjectId(*secret))}))?;
     let request = parse_request(&root, &input)?;
+    let replica = std::sync::Arc::new(Repository::open(&root, &secret)?);
+    let weak = std::sync::Arc::downgrade(&replica);
+    *REPLICA.lock().unwrap() = Some(ReplicaSession {
+        reviewed: None,
+        root: root.clone(),
+        handle: Zeroizing::new([8; 32]),
+        repo: replica,
+        last: std::time::Instant::now(),
+    });
     dispatch_configured(
         &root,
         request,
@@ -1031,6 +1222,21 @@ fn drive_custody_is_separate_from_peer_custody() -> io::Result<()> {
         false,
         Some("app.apps.googleusercontent.com"),
     )?;
+    assert!(REPLICA.lock().unwrap().is_none());
+    assert!(weak.upgrade().is_none());
+    let tick = serde_json::to_vec(&json!({"op":"replica-tick","session":"08".repeat(32)}))?;
+    assert!(dispatch_configured(
+        &root,
+        parse_request(&root, &tick)?,
+        None,
+        Some(tmp.path()),
+        None,
+        Some(&tokens),
+        || Ok(()),
+        false,
+        Some("app.apps.googleusercontent.com"),
+    )
+    .is_err());
     let repo = Repository::open(&root, &secret)?;
     let mut hash = blake3::Hasher::new();
     hash.update(repo.drive_slot().as_bytes());
@@ -1053,5 +1259,153 @@ fn drive_custody_is_separate_from_peer_custody() -> io::Result<()> {
     )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn replace_requires_current_existing_entry_and_one_source() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let secret = Repository::create(&root)?;
+    let repo = Repository::open(&root, &secret)?;
+    let original = repo.import("note", b"old")?;
+    let request = |snapshot: ObjectId, name: &str| {
+        json!({"op":"replace", "secret":hex(ObjectId(*secret)),
+            "snapshot":hex(snapshot), "name":name, "data":STANDARD.encode(b"new")})
+    };
+    let send = |value: Value| client(&root, &serde_json::to_vec(&value)?);
+    let mut missing_snapshot = request(original, "note");
+    missing_snapshot.as_object_mut().unwrap().remove("snapshot");
+    assert!(send(missing_snapshot).is_err());
+    assert!(send(request(original, "missing")).is_err());
+    let mut no_source = request(original, "note");
+    no_source.as_object_mut().unwrap().remove("data");
+    assert!(send(no_source).is_err());
+    let source = tmp.path().join("different-name");
+    std::fs::write(&source, b"from file")?;
+    let mut relative = request(original, "note");
+    relative.as_object_mut().unwrap().remove("data");
+    relative["path"] = json!("relative-file");
+    assert!(send(relative).is_err());
+    let mut both = request(original, "note");
+    both["path"] = json!(source);
+    assert!(send(both).is_err());
+    let mut malformed = request(original, "note");
+    malformed["data"] = json!("!");
+    assert!(send(malformed).is_err());
+    assert_eq!(repo.history(&[])?.len(), 1);
+    send(request(original, "note"))?;
+    let history = repo.history(&[])?;
+    let updated = parse_id(&history.iter().find(|r| r.head).unwrap().snapshot)?;
+    assert_ne!(updated, original);
+    assert_eq!(repo.restore(original, "note")?, b"old");
+    assert_eq!(repo.restore(updated, "note")?, b"new");
+    assert!(send(request(original, "note")).is_err());
+    let mut from_file = request(updated, "note");
+    from_file.as_object_mut().unwrap().remove("data");
+    from_file["path"] = json!(source);
+    send(from_file)?;
+    let history = repo.history(&[])?;
+    let head = parse_id(&history.iter().find(|r| r.head).unwrap().snapshot)?;
+    assert_eq!(repo.restore(head, "note")?, b"from file");
+    assert!(repo.restore(head, "different-name").is_err());
+    assert_eq!(history.len(), 3);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn routine_session_timeout_and_read_only_binding() -> io::Result<()> {
+    let _state = CLIENT_STATE_TEST.lock().unwrap();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("session-timeout");
+    let handle = "09".repeat(32);
+    *SESSION.lock().unwrap() = Some(Session {
+        handle: Zeroizing::new([9; 32]),
+        credential: SessionCredential::Recovery(Zeroizing::new([1; 32])),
+        root: root.clone(),
+        read_only: true,
+        last: std::time::Instant::now(),
+    });
+    assert!(resume(&root, &handle, false).is_err());
+    assert!(resume(&root, &handle, true).is_ok());
+    SESSION.lock().unwrap().as_mut().unwrap().last =
+        std::time::Instant::now() - std::time::Duration::from_secs(300);
+    assert!(resume(&root, &handle, true).is_err());
+    assert!(SESSION.lock().unwrap().is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn manual_is_only_accepted_for_replica_ticks() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let input = br#"{"op":"get-config","manual":true}"#;
+    assert!(dispatch_configured(
+        tmp.path(),
+        parse_request(tmp.path(), input)?,
+        None,
+        None,
+        None,
+        None,
+        || Ok(()),
+        false,
+        None,
+    )
+    .is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn replica_header_change_revokes_handle_before_battery_return() -> io::Result<()> {
+    let _state = CLIENT_STATE_TEST.lock().unwrap();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let base = tmp.path().join("trusted");
+    let secret = Repository::create(&root)?;
+    Repository::initialize_checkpoint(&root, &base)?;
+    let repo = std::sync::Arc::new(Repository::open(&root, &secret)?.checked(&base)?);
+    let weak = std::sync::Arc::downgrade(&repo);
+    *REPLICA.lock().unwrap() = Some(ReplicaSession {
+        reviewed: None,
+        root: root.clone(),
+        handle: Zeroizing::new([6; 32]),
+        repo,
+        last: std::time::Instant::now(),
+    });
+    let input = serde_json::to_vec(&json!({"op":"replica-tick","session":"06".repeat(32)}))?;
+    let tick = || {
+        dispatch_configured(
+            &root,
+            parse_request(&root, &input)?,
+            None,
+            Some(&base),
+            None,
+            None,
+            || {
+                assert!(
+                    REPLICA.try_lock().is_ok(),
+                    "cancellation must run outside replica mutex"
+                );
+                Ok(())
+            },
+            false,
+            Some("app.apps.googleusercontent.com"),
+        )
+    };
+    assert_eq!(tick()?["status"], "battery");
+    let header = root.join("header-v1");
+    let original = std::fs::read(&header)?;
+    std::fs::write(&header, b"changed header")?;
+    assert!(tick().is_err());
+    assert!(REPLICA.lock().unwrap().is_none());
+    assert!(weak.upgrade().is_none());
+    std::fs::write(&header, original)?;
+    assert!(
+        tick().is_err(),
+        "restoring the header must not revive a revoked handle"
+    );
     Ok(())
 }

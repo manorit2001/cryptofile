@@ -110,6 +110,7 @@ class Vault {
     Map<String, Object> fields,
   ) async {
     final hardware = secret == 'primary' || secret == 'backup';
+    // The prefix is local only. Send the opaque handle without a role or key.
     final session = secret.startsWith('session:');
     if (!hardware && !validKey(session ? secret.substring(8) : secret)) {
       throw const VaultError();
@@ -306,8 +307,10 @@ class Vault {
     return handle;
   }
 
-  Future<Map<String, dynamic>> replicaTick(String handle) =>
-      _request('replica-tick', 'session:$handle', {});
+  Future<Map<String, dynamic>> replicaTick(
+    String handle, {
+    bool manual = false,
+  }) => _request('replica-tick', 'session:$handle', {if (manual) 'manual': true});
 
   Future<void> connectDrive(String secret) async {
     await _request('connect-drive', secret, {});
@@ -375,6 +378,45 @@ class Vault {
       'name': file.name,
       'data': destination,
     });
+  }
+
+  Future<String?> readNote(String secret, Version version, Entry file) async {
+    final bytes = await exportDocument(secret, version, file);
+    try {
+      if (bytes.contains(0)) return null;
+      return utf8.decode(bytes);
+    } on FormatException {
+      return null;
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  }
+
+  Future<void> replaceEntry(
+    String secret,
+    Version version,
+    Entry file, {
+    String? source,
+    String? text,
+  }) async {
+    if ((source == null) == (text == null) ||
+        (source != null && !p.isAbsolute(source))) {
+      throw const VaultError();
+    }
+    final bytes = text == null ? null : utf8.encode(text);
+    try {
+      if (bytes != null && bytes.length > 4 * 1024 * 1024) {
+        throw const VaultError();
+      }
+      await _request('replace', secret, {
+        'snapshot': version.snapshot,
+        'name': file.name,
+        'path': ?source,
+        if (bytes != null) 'data': base64Encode(bytes),
+      });
+    } finally {
+      bytes?.fillRange(0, bytes.length, 0);
+    }
   }
 
   Future<void> deleteEntry(String secret, Version version, Entry file) async {

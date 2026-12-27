@@ -28,6 +28,7 @@ void main() {
   final snapshot = 'cd' * 32;
   final repo = p.absolute('example vault');
   final versions = {
+    'session': 'de' * 32,
     'versions': [
       {
         'snapshot': snapshot,
@@ -83,12 +84,12 @@ void main() {
   ) async {
     await tester.binding.setSurfaceSize(const Size(320, 640));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    final calls = <String>[];
+    final calls = <Map<String, Object>>[];
     await tester.pumpWidget(
       VaultApp(
         hardware: true,
         transport: (_, request) async {
-          calls.add(request['op'] as String);
+          calls.add(request);
           return request['op'] == 'capture' ? {'ok': true} : versions;
         },
       ),
@@ -121,9 +122,18 @@ void main() {
     );
     await tester.enterText(find.widgetWithText(TextField, 'Note'), 'hello');
     await tap('Encrypt note');
-    expect(calls, ['list', 'capture', 'list']);
+    expect(calls.first, {'op': 'unlock', 'hardware': 'primary'});
+    expect(calls.skip(1).map((r) => r['op']), ['capture', 'list']);
+    for (final request in calls.skip(1)) {
+      expect(request['session'], 'de' * 32);
+      expect(request.containsKey('hardware'), isFalse);
+      expect(request.containsKey('secret'), isFalse);
+    }
     expect(find.text('Encrypt note'), findsNothing);
     await tap('Lock');
+    final dynamic state = tester.state(find.byType(Home));
+    expect(state.secret, isNull);
+    expect(state.hardwareRole, isNull);
     expect(find.text('one.txt'), findsNothing);
   });
 
@@ -458,8 +468,9 @@ void main() {
         hardware: true,
         transport: (_, req) async {
           calls.add(req);
-          if (req['op'] == 'list') {
+          if (req['op'] == 'unlock' || req['op'] == 'list') {
             return {
+              'session': 'de' * 32,
               'versions': [],
               'needsDrill': registered,
               'needsBackupKey': !registered,
@@ -524,7 +535,11 @@ void main() {
             eligible = false;
             return {'ok': true};
           }
-          return {'versions': [], 'can_add_recovery': eligible};
+          return {
+            'session': 'de' * 32,
+            'versions': [],
+            'can_add_recovery': eligible,
+          };
         },
       ),
     );
@@ -577,7 +592,7 @@ void main() {
         hardware: true,
         transport: (_, req) async {
           calls.add(req);
-          if (req['op'] == 'list') return {...versions, 'needsDrill': true};
+          if (req['op'] == 'unlock') return {...versions, 'needsDrill': true};
           return {'ok': true};
         },
       ),
@@ -634,13 +649,42 @@ void main() {
       expect(find.textContaining('Security key unavailable'), findsOneWidget);
       expect(calls.length, 2);
       await press('Use backup key');
-      expect(calls.last, {'op': 'list', 'hardware': 'backup'});
+      expect(calls.last, {'op': 'unlock', 'hardware': 'backup'});
       expect(find.text('one.txt'), findsOneWidget);
       await removeDevice(tester);
       expect(find.text('one.txt'), findsNothing);
       expect(find.text('Unlock with primary key'), findsOneWidget);
     },
   );
+
+  testWidgets('expired hardware session locks without a second prompt', (
+    tester,
+  ) async {
+    final calls = <Map<String, Object>>[];
+    await tester.pumpWidget(
+      VaultApp(
+        hardware: true,
+        root: repo,
+        transport: (_, request) async {
+          calls.add(request);
+          if (request['op'] == 'unlock') return versions;
+          throw const VaultError('list: PermissionDenied (null)');
+        },
+      ),
+    );
+    await tester.tap(find.text('Unlock with primary key'));
+    await tester.pumpAndSettle();
+    final dynamic state = tester.state(find.byType(Home));
+    await state.run(state.refresh);
+    await tester.pumpAndSettle();
+    expect(calls, [
+      {'op': 'unlock', 'hardware': 'primary'},
+      {'op': 'list', 'session': 'de' * 32},
+    ]);
+    expect(find.text('Unlock with primary key'), findsOneWidget);
+    expect(state.secret, isNull);
+    expect(state.hardwareRole, isNull);
+  });
 
   testWidgets('device removal invalidates a pending hardware unlock', (
     tester,
@@ -850,6 +894,46 @@ void main() {
     ('CLI', send, supported),
     ('FFI', nativeRequest, nativeAvailable),
   ]) {
+    test(
+      'real $label note edits reject stale writes and preserve history',
+      () async {
+        final temp = await Directory.systemTemp.createTemp('note test ');
+        addTearDown(() => temp.delete(recursive: true));
+        final vault = Vault(p.join(temp.path, 'vault'), transport);
+        final secret = await vault.init();
+        if (transport == nativeRequest) {
+          addTearDown(lockNative);
+          await vault.list(secret, unlock: true);
+        }
+        final auth = transport == nativeRequest ? vault.handle! : secret;
+        await vault.capture(auth, 'note.txt', 'original');
+        final original = (await vault.list(auth)).single;
+        final file = original.files.single;
+        await vault.replaceEntry(auth, original, file, text: 'updated café');
+        await expectLater(
+          vault.replaceEntry(auth, original, file, text: 'stale'),
+          throwsA(isA<VaultError>()),
+        );
+        final updated = (await vault.list(auth)).singleWhere((v) => v.head);
+        expect(
+          await vault.readNote(auth, updated, updated.files.single),
+          'updated café',
+        );
+        await vault.deleteEntry(auth, updated, updated.files.single);
+        final history = await vault.list(auth);
+        expect(history.singleWhere((v) => v.head).files, isEmpty);
+        final previous = history.singleWhere(
+          (v) => v.snapshot == updated.snapshot,
+        );
+        expect(
+          await vault.readNote(auth, previous, previous.files.single),
+          'updated café',
+        );
+        expect(await vault.readNote(auth, original, file), 'original');
+      },
+      skip: !enabled,
+    );
+
     test('real $label round trip and wrong-key rejection', () async {
       final temp = await Directory.systemTemp.createTemp('client test ');
       addTearDown(() => temp.delete(recursive: true));

@@ -209,6 +209,13 @@ pub struct Repository {
     header_name: &'static str,
     header: Vec<u8>,
 }
+/// Routine-operation keys only; deliberately excludes the hardware admin credential.
+#[derive(Clone)]
+pub(crate) struct RoutineKeys {
+    key: Zeroizing<[u8; 32]>,
+    signing: Zeroizing<[u8; 32]>,
+    header: Vec<u8>,
+}
 fn private_root(root: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -375,6 +382,30 @@ impl Repository {
             vault: header.state.id,
             key,
             signing,
+            checkpoint: None,
+            recovery_only: root.join("pinned-snapshot").try_exists()?,
+            header_name: name,
+            header: bytes,
+        })
+    }
+    pub(crate) fn routine_keys(&self) -> RoutineKeys {
+        RoutineKeys {
+            key: self.key.clone(),
+            signing: Zeroizing::new(self.signing.to_bytes()),
+            header: self.header.clone(),
+        }
+    }
+    pub(crate) fn resume_hardware(root: &Path, keys: &RoutineKeys) -> io::Result<Self> {
+        let (name, bytes) = read_header(root)?;
+        if name != HARDWARE || bytes != keys.header {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let header = HardwareHeader::decode(&bytes)?;
+        Ok(Self {
+            store: Store::open(root)?,
+            vault: header.header.state.id,
+            key: keys.key.clone(),
+            signing: SigningKey::from_bytes(&keys.signing),
             checkpoint: None,
             recovery_only: root.join("pinned-snapshot").try_exists()?,
             header_name: name,
@@ -803,12 +834,51 @@ impl Repository {
     pub fn tombstone(&self, name: &str) -> io::Result<ObjectId> {
         self.change(name, None)
     }
+    #[cfg(test)]
+    pub(crate) fn replace_reader(
+        &self,
+        expected: ObjectId,
+        name: &str,
+        mut reader: impl Read,
+        size: u64,
+    ) -> io::Result<ObjectId> {
+        self.replace_reader_guarded(expected, name, &mut reader, size, &|| Ok(()))
+    }
+    pub(crate) fn replace_reader_guarded(
+        &self,
+        expected: ObjectId,
+        name: &str,
+        mut reader: impl Read,
+        size: u64,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<ObjectId> {
+        self.change_expected(name, Some((&mut reader, size)), Some(expected), check)
+    }
+    pub(crate) fn import_reader_guarded(
+        &self,
+        name: &str,
+        mut reader: impl Read,
+        size: u64,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<ObjectId> {
+        self.change_expected(name, Some((&mut reader, size)), None, check)
+    }
     fn change(&self, name: &str, data: Option<(&mut dyn Read, u64)>) -> io::Result<ObjectId> {
+        self.change_expected(name, data, None, &|| Ok(()))
+    }
+    fn change_expected(
+        &self,
+        name: &str,
+        data: Option<(&mut dyn Read, u64)>,
+        expected: Option<ObjectId>,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<ObjectId> {
         self.require_local_edit()?;
         if !safe_name(name) {
             return Err(invalid());
         }
         let _lock = self.store.lock("write.lock")?;
+        check()?;
         let (history, remaining) = self.scan(&[])?;
         if history.len() >= LIMIT {
             return Err(invalid());
@@ -817,6 +887,11 @@ impl Repository {
         let head = heads.next();
         if heads.next().is_some() {
             return Err(io::Error::other("conflicting heads require review"));
+        }
+        if let Some(expected) = expected {
+            if head.map(|r| r.snapshot.as_str()) != Some(hex(expected).as_str()) {
+                return Err(invalid());
+            }
         }
         let mut d = if let Some(r) = head {
             let id = parse_id(&r.snapshot)?;
@@ -835,6 +910,9 @@ impl Repository {
                 tombstones: BTreeSet::new(),
             }
         };
+        if expected.is_some() && !d.files.contains_key(name) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         d.timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| invalid())?
@@ -866,9 +944,18 @@ impl Repository {
             d.files.remove(name).ok_or(io::ErrorKind::NotFound)?;
             d.tombstones.insert(name.to_owned());
         }
-        self.commit_directory(d, remaining)
+        self.commit_directory_guarded(d, remaining, check)
     }
     fn commit_directory(&self, d: Directory, remaining: usize) -> io::Result<ObjectId> {
+        self.commit_directory_guarded(d, remaining, &|| Ok(()))
+    }
+    fn commit_directory_guarded(
+        &self,
+        d: Directory,
+        remaining: usize,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<ObjectId> {
+        check()?;
         if d.files.len() + d.tombstones.len() > LIMIT {
             return Err(invalid());
         }
@@ -882,6 +969,7 @@ impl Repository {
         data[..64].copy_from_slice(&sig.to_bytes());
         let id = self.store.put(&snapshot_key(&self.key), &data)?;
         self.load(id)?;
+        check()?;
         self.publish_head(id, &d)?;
         Ok(id)
     }
@@ -1006,4 +1094,95 @@ fn needs_review(history: &[Revision]) -> bool {
         }
     }
     crate::redundancy::pause_publication(existing, changed.len(), deletions, false)
+}
+
+#[cfg(test)]
+#[test]
+fn replacement_preserves_identity_and_rejects_ambiguous_heads() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("local");
+    let other = tmp.path().join("other");
+    let secret = Repository::create(&root)?;
+    let repo = Repository::open(&root, &secret)?;
+    let original = repo.import("note", b"old")?;
+    repo.backup(&other)?;
+    let updated = repo.replace_reader(original, "note", &b"new"[..], 3)?;
+    let before = repo.load(original)?;
+    let after = repo.load(updated)?;
+    assert_eq!(
+        before.files["note"].version.file_id,
+        after.files["note"].version.file_id
+    );
+    assert_eq!(after.parents, vec![original]);
+    assert!(after.generation > before.generation);
+    assert!(repo
+        .replace_reader(updated, "note", &b"short"[..], 6)
+        .is_err());
+    assert!(repo
+        .replace_reader(updated, "note", &b"long"[..], 3)
+        .is_err());
+    assert!(repo
+        .replace_reader(updated, "note", &b""[..], crate::MAX_FILE as u64 + 1)
+        .is_err());
+    let remote = Repository::open(&other, &secret)?;
+    let branch = remote.import("note", b"branch")?;
+    for object in remote.verify(branch)? {
+        if !repo.store.path(object).exists() {
+            fs::copy(remote.store.path(object), repo.store.path(object))?;
+        }
+    }
+    fs::copy(
+        other.join("refs").join(format!("{}.ref", hex(branch))),
+        root.join("refs").join(format!("{}.ref", hex(branch))),
+    )?;
+    assert_eq!(repo.history(&[])?.iter().filter(|r| r.head).count(), 2);
+    assert!(repo
+        .replace_reader(updated, "note", &b"lost"[..], 4)
+        .is_err());
+    assert_eq!(repo.restore(updated, "note")?, b"new");
+    assert_eq!(repo.restore(branch, "note")?, b"branch");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_local_edits_never_publish_revision() -> io::Result<()> {
+    use std::cell::Cell;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let secret = Repository::create(&root)?;
+    let repo = Repository::open(&root, &secret)?;
+    let previous = repo.import("note", b"old")?;
+    let head = repo.import("note", b"current")?;
+    for stop in 1..=3 {
+        for operation in 0..6 {
+            let calls = Cell::new(0);
+            let check = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == stop {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            };
+            let result = match operation {
+                0 => repo.replace_reader_guarded(head, "note", &b"new"[..], 3, &check),
+                1 => repo.import_reader_guarded("new", &b"new"[..], 3, &check),
+                2 => repo.delete_entry_guarded(head, "note", &check),
+                3 => repo.move_entry_guarded(head, "note", "renamed", &check),
+                4 => repo.restore_version_guarded(head, previous, &check),
+                _ => repo.import_reader_guarded("note", &b"new"[..], 3, &check),
+            };
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(calls.get(), stop);
+            let history = repo.history(&[])?;
+            assert_eq!(history.len(), 2);
+            assert_eq!(history.iter().filter(|r| r.head).count(), 1);
+            assert_eq!(history.iter().find(|r| r.head).unwrap().snapshot, hex(head));
+            assert_eq!(repo.restore(head, "note")?, b"current");
+        }
+    }
+    let reopened = Repository::open(&root, &secret)?;
+    assert_eq!(reopened.history(&[])?.len(), 2);
+    Ok(())
 }

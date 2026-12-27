@@ -98,9 +98,10 @@ Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Rel
 - When available, the system passkey picker is selected by default. Windows
   Security controls which providers appear. For two credentials, register
   and verify the backup first, then the primary.
-  Each authenticated hardware request requires an assertion. If selected, the
-  independent recovery key must be saved offline immediately. Its confirmation
-  checks the slot, then returns to primary unlock. Copies may remain in clipboard
+  Unlock opens a hardware-backed session for routine vault operations; privileged
+  actions such as key changes and Drive setup may require fresh hardware
+  authorization. If selected, the independent recovery key must be saved offline
+  immediately. Its confirmation checks the slot, then returns to primary unlock. Copies may remain in clipboard
   history. Hardware-only vaults have no software recovery slot.
 - New vaults default to one security key or passkey. Leave **Set up two keys now**
   off, create the vault, then unlock to import and edit files immediately.
@@ -117,10 +118,9 @@ Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Rel
   offline, re-enter it, then verify the primary credential again to activate it.
   Cancelling, locking or minimizing before confirmation discards the proposed
   key. Unlock again with the primary credential. Make a fresh backup; older copies lack this key.
-- **Vault settings** also offers a one-minute idle lock and, on eligible Windows
-  vaults, two-way Drive sync and automatic uploads. These choices reset on lock.
-  Opening settings does not request credentials. Stop sync and unlock again
-  before adding keys.
+- **Vault settings** also offers a one-minute idle lock. This choice resets on
+  lock. Opening settings does not request credentials. Stop sync and unlock
+  again before adding keys.
 - With two keys, verify an offline backup before importing or editing. The app locks before the key swap.
   Verify the copy with the backup key, then unlock the original again. If
   interrupted, use **Verify an existing backup**. Use separate physical media;
@@ -140,9 +140,11 @@ Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Rel
   resolved parent directory before export. Use trusted local directories;
   this check cannot prevent concurrent filesystem changes.
 - The current vault session locks after five minutes of inactivity (optionally
-  one), on Flutter hidden/paused events or on manual lock. A running CLI command
-  may finish after lock, including export. Lock discards late results. The native bridge clears its recovery session;
-  in-flight work can still finish. Windows HID removal locks active hardware
+  one), on Flutter hidden/paused events or on manual lock. Lock ends the unlocked
+  session and two-way sync. A running CLI command may finish after lock,
+  including export. Lock discards late results. The native bridge clears its
+  recovery session; in-flight work can still finish. Windows HID removal locks
+  active hardware
   sessions and cancels pending unlock results. Unrelated HID removals can also
   lock the app. Setup deliberately permits the requested token changes.
 
@@ -152,18 +154,25 @@ Dart's `Process.run` cannot supply stdin. `Process.start` invokes the CLI
 without a shell with arguments `client` and the vault directory (visible in
 process listings). Each command sends one JSON object to stdin, closes the pipe,
 reads stdout, discards stderr and requires exit code zero. Errors shown in the
-UI omit request data. The app does not persist recovery sessions or plaintext notes. Mutable request buffers are cleared where possible; Dart strings, input
+UI omit request data. The app does not persist recovery sessions or plaintext
+notes. Mutable request buffers are cleared where possible; Dart strings, input
 methods, clipboard history, swap, crash dumps, screenshots and OS previews can
 retain sensitive data. OS screen locks may not trigger Flutter lifecycle events.
 Lock manually before leaving the device.
 
 No camera or microphone permissions are requested. Camera, audio and locked
 capture remain disabled pending leakage tests and an isolated write-only
-capture design. Path-based file transfers stream through Rust. Inline notes and Android documents use memory buffers. Large media,
+capture design. Path-based file transfers stream through Rust. Inline notes and
+Android documents use memory buffers. Large media,
 concurrent sync, forced termination, physical device security, backup exclusion
 and platform-specific leakage tests remain release blockers.
 
 ## Local workflow additions
+
+On the current head, replace a file from a source file or edit a UTF-8 note,
+and delete an entry after confirmation. These create a new version: earlier
+versions, including deleted content, remain in history. Import leaves the source
+file unchanged.
 
 Move or rename an entry in the restore preview, using `/` between virtual folders.
 Names are metadata; export always takes an explicit destination. Only the current
@@ -182,7 +191,8 @@ request to the owner and compare the full confirmation code on a trusted channel
 The owner approves with fresh hardware verification. Keep the returned grant to
 reopen the copy on that Windows account. DPAPI protects the local device key;
 it does not isolate other processes running as that user. A grant shares the
-vault epoch key, even though the UI reads one pinned snapshot. Peer export streams to a fresh path.
+vault epoch key, even though the UI reads one pinned snapshot. Peer export streams
+to a fresh path.
 
 To revoke all peer grants for future data, select the sole current head and
 create a new vault copy under fresh keys. Only current files transfer. Stop
@@ -191,3 +201,18 @@ Keep the same hardware keys and optional recovery secret. Complete another
 backup drill, reconnect Drive and approve only the intended peers in the new
 copy. A failed operation can leave a partial directory; retry with a new
 destination.
+
+## Drive and browser boundaries
+
+Open **Google Drive** under **My files** to connect an account, start two-way sync,
+and check or resume it manually. See [sync](sync.md) for eligibility, full-copy
+enrollment, scheduling and recovery. Sync includes all history, including deleted
+content; it is not a substitute for an independently verified offline backup.
+
+The browser preview uses a separate `.locker` format, incompatible with native
+vaults and native Drive replication. Browser Drive can upload after local changes,
+but importing a remote backup is explicit, not background two-way sync. Restore
+a browser backup into an empty profile, or confirm replacement of an existing
+locker after recovery-key verification. Replacement removes all local files;
+export changes first. Native recovery uses its own inventory and credentials.
+Do not treat either format as a backup of the other.

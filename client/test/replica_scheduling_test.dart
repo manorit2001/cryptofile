@@ -19,8 +19,9 @@ void main() {
         transport: (_, request) async {
           calls.add(request);
           switch (request['op']) {
-            case 'list':
+            case 'unlock':
               return {
+                'session': 'de' * 32,
                 'versions': [],
                 'header': 'ab' * 32,
                 'driveConfigured': true,
@@ -47,11 +48,17 @@ void main() {
     await tester.tap(find.text('Sync all versions'));
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
+    expect(calls[1]['hardware'], 'primary');
     expect(ticks, 1);
-    expect(calls.last, {'op': 'replica-tick', 'session': 'cd' * 32});
+    expect(calls.last, {
+      'op': 'replica-tick',
+      'session': 'cd' * 32,
+      'manual': true,
+    });
 
     await tester.pump(const Duration(minutes: 2));
     expect(ticks, 2);
+    expect(calls.last.containsKey('manual'), isFalse);
     await tester.pump(const Duration(minutes: 2));
     expect(ticks, 2);
     state.arm();
@@ -78,8 +85,9 @@ void main() {
         root: p.absolute('vault'),
         transport: (_, request) async {
           switch (request['op']) {
-            case 'list':
+            case 'unlock':
               return {
+                'session': 'de' * 32,
                 'versions': [],
                 'header': 'ab' * 32,
                 'driveConfigured': true,
@@ -131,8 +139,9 @@ void main() {
         root: p.absolute('vault'),
         transport: (_, request) async {
           switch (request['op']) {
-            case 'list':
+            case 'unlock':
               return {
+                'session': 'de' * 32,
                 'versions': [],
                 'header': 'ab' * 32,
                 'driveConfigured': true,

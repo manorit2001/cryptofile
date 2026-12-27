@@ -127,6 +127,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       destination = TextEditingController(),
       stage = TextEditingController(),
       rotationPath = TextEditingController(),
+      replacement = TextEditingController(),
+      editedNote = TextEditingController(),
       note = TextEditingController();
   bool passkeyAvailable = false, usePasskeys = true;
   bool? hardwareAvailable,
@@ -148,6 +150,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   String? confirmBranch;
   RecoverySetup? recoverySetup;
   String? pending, secret, ownerPin, pairingOutput, confirmation;
+  String? hardwareRole;
+  String get privilegedCredential => hardwareRole ?? secret!;
   bool scrubDue = false, autoScrub = false, autoUpload = false;
   String? maintenanceMessage;
   final pairHeader = TextEditingController(),
@@ -157,6 +161,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   List<String> peerFiles = [];
   bool pairingOpen = false;
   final recoveryKit = TextEditingController(),
+      driveDestination = TextEditingController(),
       recoveryPin = TextEditingController();
   String? inventoryPin;
   bool driveConfigured = false,
@@ -230,6 +235,33 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   int parity = 0;
   Timer? timer, replicaTimer;
   String? replicaStatus;
+  Future<void> Function(int, {bool manual})? syncNow;
+  String? syncHeader;
+  bool get replicaSupported => syncHeader != null && hardwareRole != null;
+
+  bool get syncBlocked =>
+      adding != null ||
+      restore != null ||
+      incoming != null ||
+      destinationReady ||
+      choosingDocument ||
+      review != null ||
+      confirmBranch != null ||
+      selected?.head == false ||
+      pairingOpen ||
+      inventoryPin != null ||
+      note.text.isNotEmpty ||
+      name.text.isNotEmpty ||
+      path.text.isNotEmpty ||
+      editedNote.text.isNotEmpty ||
+      replacement.text.isNotEmpty ||
+      destination.text.isNotEmpty ||
+      rotationPath.text.isNotEmpty ||
+      stage.text.isNotEmpty ||
+      pairData.text.isNotEmpty ||
+      pairCode.text.isNotEmpty ||
+      ModalRoute.of(context)?.isCurrent == false;
+
   void endReplica(String reason) {
     final root = repo.text;
     lock();
@@ -240,7 +272,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   Future<void> startReplica(int token) async {
-    final pin = ownerPin!;
+    if (syncBlocked ||
+        !replicaSupported ||
+        needsBackupKey ||
+        needsDrill ||
+        offlineRestore ||
+        recoveryOnly) {
+      message = 'Finish editing or reviewing your vault before starting sync.';
+      return;
+    }
+    final pin = syncHeader!;
     final version = selected;
     final canReview =
         version != null && version.head && verified == version.snapshot;
@@ -249,8 +290,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       builder: (context) => AlertDialog(
         scrollable: true,
         title: const Text('Sync all versions with Drive?'),
-        content: const Text(
-          'This includes deleted files and earlier versions. Bind this vault to the connected Google account. Rust keeps this vault unlocked until lock or stop. On AC power, sync runs every two minutes. Incoming changes lock the vault for review.',
+        content: Text(
+          'This includes deleted files and earlier versions. Bind this vault to the connected Google account. Sync runs now, even on battery. '
+          '${mobileOAuth ? 'Use Sync now again to send or receive changes.' : 'While unlocked on AC power, it runs after each save and every two minutes.'} Conflicts or bulk changes lock the vault for review.',
         ),
         actions: [
           TextButton(
@@ -274,15 +316,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (!mounted || token != epoch || choice == null) return;
     final session = vault;
     final handle = await session.startReplica(
-      secret!,
+      privilegedCredential,
       pin,
       reviewed: choice == 'reviewed' ? version!.snapshot : null,
     );
     if (!mounted || token != epoch) return;
     autoUpload = false;
-    Future<void> tick(int t) async {
+    Future<void> tick(int t, {bool manual = false}) async {
+      if (syncBlocked) {
+        replicaStatus =
+            'Finish editing or reviewing your vault, then use Sync now.';
+        return;
+      }
       try {
-        final result = await session.replicaTick(handle);
+        final result = await session.replicaTick(handle, manual: manual);
         if (!mounted || t != epoch) return;
         switch (result['status']) {
           case 'review':
@@ -291,7 +338,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             );
             return;
           case 'changed':
-            endReplica('Incoming versions verified. Unlock to review.');
+            if (secret?.startsWith('session:') != true) {
+              endReplica('Incoming versions verified. Unlock to review.');
+              return;
+            }
+            await refresh(t, null, false, true);
+            if (!mounted || t != epoch) return;
+            replicaStatus = 'Incoming versions verified. Files updated.';
             return;
           case 'conflict':
             endReplica(
@@ -299,10 +352,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             );
             return;
           case 'battery':
-            replicaStatus = 'Sync paused until AC power is confirmed.';
+            replicaStatus =
+                'Automatic sync paused: AC power unconfirmed. Use Sync now to check for pending changes.';
           case 'pending':
             replicaStatus =
-                '${result["pending"]} objects pending. Sync will continue while unlocked.';
+                '${result["pending"]} objects pending. Use Sync now to continue.';
           case 'current':
             replicaStatus =
                 'Sync checked. Remote backup coverage is unverified.';
@@ -319,10 +373,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       }
     }
 
-    replicaTimer = Timer.periodic(const Duration(minutes: 2), (_) {
-      if (mounted && token == epoch && !busy) run(tick);
-    });
-    await tick(token);
+    syncNow = tick;
+    if (!mobileOAuth) {
+      replicaTimer = Timer.periodic(const Duration(minutes: 2), (_) {
+        if (mounted && token == epoch && !busy && !syncBlocked) run(tick);
+      });
+    }
+    await tick(token, manual: true);
   }
 
   Vault get vault =>
@@ -339,7 +396,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         if (call.method != 'deviceRemoved') return;
         diagnostics.event(DiagnosticEvent.deviceRemoved);
         if (mounted &&
-            (unlockingHardware || secret == 'primary' || secret == 'backup')) {
+            (unlockingHardware || hardwareRole != null)) {
           lock();
         }
       });
@@ -365,6 +422,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       path,
       name,
       note,
+      replacement,
+      editedNote,
       backupPath,
       search,
       destination,
@@ -375,6 +434,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       pairData,
       pairCode,
       recoveryKit,
+      driveDestination,
       recoveryPin,
     ]) {
       field.dispose();
@@ -415,10 +475,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     maintenanceMessage = null;
     replicaTimer?.cancel();
     replicaTimer = null;
+    syncNow = null;
+    syncHeader = null;
     replicaStatus = null;
     timer?.cancel();
     recoverySetup = null;
-    pending = secret = verified = null;
+    pending = secret = hardwareRole = verified = null;
     deferBackup = true;
     canAddRecovery = needsBackupKey = false;
     awaitingDrill = recoveryOnly = needsDrill = false;
@@ -435,6 +497,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       path,
       name,
       note,
+      replacement,
+      editedNote,
       backupPath,
       search,
       destination,
@@ -445,6 +509,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       pairData,
       pairCode,
       recoveryKit,
+      driveDestination,
       recoveryPin,
     ]) {
       field.clear();
@@ -568,6 +633,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     } catch (e) {
       _actionFailed(e);
       if (mounted && token == epoch) {
+        if (secret?.startsWith('session:') == true &&
+            e is VaultError &&
+            e.detail.contains(': PermissionDenied')) {
+          final root = repo.text;
+          lock();
+          repo.text = root;
+          message = 'Vault access denied. Unlock again to continue.';
+          return;
+        }
         message = e is VaultError && e.detail.startsWith('restore-drive:')
             ? 'Drive recovery failed. Check the Google client, account, inventory fingerprint and a new destination directory.'
             : e is VaultError &&
@@ -605,6 +679,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     int token, [
     String? hardware,
     bool afterWrite = false,
+    bool fromSync = false,
   ]) async {
     unlockingHardware = hardware != null;
     final candidate = hardware ?? secret ?? key.text;
@@ -652,10 +727,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         autoUpload: maintenance && autoUpload,
         headerPin: maintenance ? ownerPin : null,
         unlock:
-            widget.transport == nativeRequest &&
             !hardwarePending &&
             secret == null &&
-            hardware == null,
+            (hardware != null || widget.transport == nativeRequest),
       );
     } catch (e) {
       _actionFailed(e);
@@ -700,7 +774,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       return;
     }
     justCreated = false;
-    ownerPin = session.header;
+    syncHeader = session.header;
+    // Drive identity alone does not grant Windows peer or file permissions.
+    ownerPin = Platform.isWindows || !widget.runtimeConfig
+        ? session.header
+        : null;
     pairingOutput = null;
     peerFiles = [];
     pairData.clear();
@@ -712,6 +790,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     canAddRecovery = session.canAddRecovery;
     needsDrill = session.needsDrill;
     recoveryOnly = session.recoveryOnly;
+    hardwareRole ??= hardware;
     secret = session.handle ?? candidate;
     pending = null;
     key.clear();
@@ -719,6 +798,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     confirmBranch = null;
     search.clear();
     destination.clear();
+    editedNote.clear();
+    replacement.clear();
     adding = null;
     versions = result;
     selected = result.firstOrNull;
@@ -726,7 +807,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     restore = null;
     verified = null;
     path.clear();
-    arm();
+    if (!fromSync) arm();
+    if (afterWrite && syncNow != null) {
+      if (mobileOAuth) {
+        replicaStatus = 'Saved locally. Use Sync now to send changes.';
+      } else {
+        await syncNow!(token);
+      }
+    }
   }
 
   Widget input(
@@ -792,7 +880,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           onPressed: () => run((t) async {
             pairingOutput = null;
             final grant = await vault.approve(
-              secret!,
+              privilegedCredential,
               ownerPin!,
               pairData.text,
               pairCode.text,
@@ -820,27 +908,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           child: const Text('Show device request'),
         ),
         input(pairSnapshot, 'Trusted snapshot ID'),
-        if (hardwareReady &&
-            (enrollmentAvailable ?? !widget.runtimeConfig) &&
-            !offlineRestore) ...[
-          const Text(
-            'Owner setup: use a separate full backup, the current head ID and the primary security key. Keep the original backup offline. Verify a new backup before editing.',
-          ),
-          OutlinedButton(
-            onPressed: () => run((t) async {
-              final pin = pairHeader.text.trim(),
-                  head = pairSnapshot.text.trim();
-              if (!validKey(pin) || !validKey(head)) throw const VaultError();
-              await vault.enrollCopy(pin, head);
-              if (mounted && t == epoch) {
-                endReplica(
-                  'Owner copy verified. Unlock with your primary key and complete the backup check.',
-                );
-              }
-            }),
-            child: const Text('Register full backup as an owner copy'),
-          ),
-        ],
         input(pairData, 'Grant from owner', lines: 3),
         OutlinedButton(
           onPressed: () => run((t) async {
@@ -951,6 +1018,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     run(action);
   }
 
+  String get driveUnavailable => driveAvailable == null
+      ? 'Drive support could not be confirmed. Restart the app to retry.'
+      : 'Use a build configured for Google Drive by the publisher. Offline backups remain available.';
+
+  Widget driveNotice(String reason) => ListTile(
+    leading: const Icon(Icons.cloud_off_outlined),
+    title: const Text('Google Drive sync and backup'),
+    subtitle: Text(reason),
+  );
+
   String get pickerHint {
     if (creating && passkeyAvailable && !passkeys) {
       return 'Use your security key directly. The system passkey picker is off.';
@@ -1042,6 +1119,77 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ] else
           const Text(
             'Stored privately on this device. Uninstalling the app deletes local files.',
+          ),
+        if (!creating &&
+            !justCreated &&
+            driveReady &&
+            !mobileOAuth &&
+            widget.root == null)
+          ExpansionTile(
+            leading: const Icon(Icons.cloud_download_outlined),
+            subtitle: const Text('Import an encrypted vault into a new folder'),
+            initiallyExpanded: recoveryKit.text.isNotEmpty,
+            title: const Text('Restore from Google Drive recovery kit'),
+            children: [
+              const Text(
+                'Use the Google account that holds this backup, the offline inventory and its independently trusted fingerprint. You still need a vault credential. Only the recorded snapshot is restored, read-only.',
+              ),
+              folder(
+                driveDestination,
+                'New restore folder',
+                suggested: 'Cryptofile Restore',
+              ),
+              input(recoveryKit, 'Recovery inventory file'),
+              OutlinedButton(
+                onPressed: () => run((token) async {
+                  final file = await pickFile(save: false);
+                  if (mounted && token == epoch && file != null) {
+                    recoveryKit.text = file;
+                  }
+                }),
+                child: const Text('Choose recovery inventory'),
+              ),
+              input(recoveryPin, 'Trusted inventory fingerprint'),
+              FilledButton(
+                onPressed: () => run((token) async {
+                  final root = driveDestination.text.trim(),
+                      kit = recoveryKit.text.trim(),
+                      pin = recoveryPin.text.trim();
+                  if (!p.isAbsolute(root) ||
+                      !p.isAbsolute(kit) ||
+                      !validKey(pin) ||
+                      await FileSystemEntity.type(root, followLinks: false) !=
+                          FileSystemEntityType.notFound) {
+                    if (mounted && token == epoch) {
+                      message =
+                          'Enter full paths to a folder that does not exist and the inventory file, plus its trusted 64-digit hexadecimal fingerprint.';
+                    }
+                    return;
+                  }
+                  if (!mounted || token != epoch) return;
+                  final result = await widget.transport(root, {
+                    'op': 'restore-drive',
+                    'path': kit,
+                    'header': pin,
+                  });
+                  if (!mounted || token != epoch) return;
+                  final snapshot = result['snapshot'];
+                  if (result['ok'] != true ||
+                      snapshot is! String ||
+                      !validKey(snapshot)) {
+                    throw const VaultError('restore-drive: invalid response');
+                  }
+                  repo.text = root;
+                  offlineRestore = true;
+                  driveDestination.clear();
+                  recoveryKit.clear();
+                  recoveryPin.clear();
+                  message =
+                      'Restored snapshot $snapshot. Unlock read-only and verify the snapshot independently.';
+                }),
+                child: const Text('Authorize browser and restore from Drive'),
+              ),
+            ],
           ),
         if (widget.runtimeConfig && !justCreated) Text(pickerHint),
         if (creating && canCreate && hardware) ...[
@@ -1244,6 +1392,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
         ),
       ],
+      if (widget.runtimeConfig &&
+          pending == null &&
+          !justCreated &&
+          (creating || !driveReady || mobileOAuth || widget.root != null))
+        driveNotice(
+          !driveReady
+              ? driveUnavailable
+              : creating
+              ? 'Select Open vault to restore a Drive backup. Connect after setup to upload.'
+              : 'Unlock to connect Drive. Manual sync requires an enrolled hardware vault. Restore a recovery kit on desktop.',
+        ),
       if (recoverySetup != null)
         TextButton(onPressed: lock, child: const Text('Cancel and lock')),
       if (!creating && pending == null && !justCreated) ...[
@@ -1260,63 +1419,51 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             child: const Text('Choose export destination'),
           ),
         ],
-        if (Platform.isWindows && widget.transport == nativeRequest)
-          pairing(owner: false),
-        if (driveReady && !mobileOAuth)
+        if ((driveReady || Platform.isWindows) &&
+            !mobileOAuth &&
+            hardwareReady &&
+            (passkeyAvailable || enrollmentAvailable == true) &&
+            !offlineRestore &&
+            widget.root == null)
           ExpansionTile(
-            initiallyExpanded: recoveryKit.text.isNotEmpty,
-            title: const Text('Restore from Google Drive recovery kit'),
+            title: Text(
+              driveReady
+                  ? 'Set up two-way sync on another device'
+                  : 'Register another owner copy',
+            ),
             children: [
               const Text(
-                'Choose an offline recovery kit and enter its fingerprint from an independent trusted source. The vault directory above must be an absolute path to a new, non-existing directory.',
+                'Select a full backup in Vault folder above. A Drive recovery snapshot cannot become a syncing owner copy.',
               ),
-              input(recoveryKit, 'Recovery inventory file'),
+              input(pairHeader, 'Owner header fingerprint'),
+              input(pairSnapshot, 'Owner snapshot ID'),
+              const Text(
+                'Owner setup: use a separate full backup, the current head ID and the primary security key. Keep the original backup offline. Verify a new backup before editing.',
+              ),
               OutlinedButton(
-                onPressed: () => run((token) async {
-                  final file = await pickFile(save: false);
-                  if (mounted && token == epoch && file != null) {
-                    recoveryKit.text = file;
-                  }
-                }),
-                child: const Text('Choose recovery inventory'),
-              ),
-              input(recoveryPin, 'Trusted inventory fingerprint'),
-              FilledButton(
-                onPressed: () => run((token) async {
-                  final root = repo.text.trim(),
-                      kit = recoveryKit.text.trim(),
-                      pin = recoveryPin.text.trim();
-                  if (!p.isAbsolute(root) ||
-                      !p.isAbsolute(kit) ||
+                onPressed: () => run((t) async {
+                  final pin = pairHeader.text.trim(),
+                      head = pairSnapshot.text.trim();
+                  if (!p.isAbsolute(repo.text) ||
                       !validKey(pin) ||
-                      await FileSystemEntity.type(root, followLinks: false) !=
-                          FileSystemEntityType.notFound) {
-                    throw const VaultError();
+                      !validKey(head)) {
+                    message =
+                        'Choose the full backup folder and enter both trusted 64-digit hexadecimal IDs.';
+                    return;
                   }
-                  if (!mounted || token != epoch) return;
-                  final result = await widget.transport(root, {
-                    'op': 'restore-drive',
-                    'path': kit,
-                    'header': pin,
-                  });
-                  if (!mounted || token != epoch) return;
-                  final snapshot = result['snapshot'];
-                  if (result['ok'] != true ||
-                      snapshot is! String ||
-                      !validKey(snapshot)) {
-                    throw const VaultError();
+                  await vault.enrollCopy(pin, head);
+                  if (mounted && t == epoch) {
+                    endReplica(
+                      'Owner copy verified. Unlock with your primary key and complete the backup check.',
+                    );
                   }
-                  repo.text = root;
-                  offlineRestore = true;
-                  recoveryKit.clear();
-                  recoveryPin.clear();
-                  message =
-                      'Restored snapshot $snapshot. Unlock read-only and verify the snapshot independently.';
                 }),
-                child: const Text('Authorize browser and restore from Drive'),
+                child: const Text('Register full backup as an owner copy'),
               ),
             ],
           ),
+        if (Platform.isWindows && widget.transport == nativeRequest)
+          pairing(owner: false),
       ],
     ];
   }
@@ -1344,6 +1491,80 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     child: const Text('Verify with backup key'),
   );
 
+  void closeEntry() {
+    restore = null;
+    if (adding == 'edit') adding = null;
+    editedNote.clear();
+    replacement.clear();
+    path.clear();
+  }
+
+  bool canChangeEntry(Version version, Entry target, int token) =>
+      mounted &&
+      token == epoch &&
+      selected?.snapshot == version.snapshot &&
+      restore == target &&
+      versions.where((v) => v.head).singleOrNull?.snapshot ==
+          version.snapshot &&
+      !needsDrill &&
+      !offlineRestore &&
+      !recoveryOnly;
+
+  Future<void> changeEntry(
+    Version version,
+    Entry target, {
+    String? source,
+    String? text,
+  }) async {
+    final token = epoch;
+    final deleting = source == null && text == null;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(deleting ? 'Delete this file?' : 'Replace contents?'),
+        scrollable: true,
+        content: Text(
+          deleting
+              ? 'Delete ${target.name} from the current version? Earlier versions remain available.'
+              : 'Replace ${target.name} with ${source ?? "the edited text"}? Earlier versions remain available.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(deleting ? 'Delete file' : 'Replace'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !canChangeEntry(version, target, token)) return;
+    await run((t) async {
+      if (deleting) {
+        await vault.deleteEntry(secret!, version, target);
+      } else {
+        await vault.replaceEntry(
+          secret!,
+          version,
+          target,
+          source: source,
+          text: text,
+        );
+      }
+      if (mounted && t == epoch) await refresh(t, null, true);
+    });
+  }
+
+  bool alreadyStored(String filename) {
+    if (!versions.any((v) => v.head && v.files.any((f) => f.name == filename))) {
+      return false;
+    }
+    message = 'This name already exists. Open its file actions to replace it.';
+    return true;
+  }
+
   List<Widget> browser() {
     final version = selected;
     final target = restore;
@@ -1351,11 +1572,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     final conflict = versions.where((v) => v.head).length > 1;
     final canManageKeys =
         writable &&
-        secret == 'primary' &&
+        hardwareRole == 'primary' &&
         target == null &&
         adding == null &&
         incoming == null &&
-        replicaTimer == null;
+        syncNow == null;
     final backup = <Widget>[
       if ((widget.hardware || hardwareAvailable == true || passkeyAvailable) &&
           !offlineRestore &&
@@ -1375,7 +1596,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         OutlinedButton(
           onPressed: () => run((t) async {
             await vault.backup(
-              secret!,
+              privilegedCredential,
               nfc && needsDrill ? drillPath : backupPath.text,
             );
             if (mounted && t == epoch) {
@@ -1406,6 +1627,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           'Verify a fresh backup with your second key before adding or editing files.',
         ),
         ...backup,
+        if (widget.runtimeConfig || driveReady)
+          driveNotice(
+            driveReady
+                ? 'Verify your offline backup first to enable Drive.'
+                : driveUnavailable,
+          ),
       ];
     }
     return [
@@ -1417,6 +1644,210 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       if (canManageKeys && needsBackupKey)
         const Text(
           'No backup key. If you lose your primary key without an offline recovery key, your files are permanently lost.',
+        ),
+      if (writable && !needsBackupKey && driveReady)
+        ExpansionTile(
+          leading: const Icon(Icons.cloud_outlined),
+          subtitle: Text(
+            replicaStatus ??
+                (replicaSupported
+                    ? 'Two-way sync, backup and verification'
+                    : 'Back up and verify encrypted files'),
+          ),
+          initiallyExpanded: inventoryPin != null || syncNow != null,
+          title: const Text('Google Drive'),
+          children: [
+            Text(
+              playServices
+                  ? 'Google Play services handles consent. If the vault locks during consent, unlock and connect again. Access clears on lock.'
+                  : mobileOAuth
+                  ? 'Connect in your browser. Upload keeps local data. Drive authorization lasts only until the vault locks. Manage Google permissions separately.'
+                  : 'Connect in your browser. Upload keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
+            ),
+            OutlinedButton(
+              onPressed: () => run((t) async {
+                if (mobileOAuth) {
+                  final url = await vault.beginDrive(privilegedCredential);
+                  if (!mounted || t != epoch) return;
+                  authorizingDrive = true;
+                  String? callbackUrl;
+                  try {
+                    callbackUrl = await oauth.invokeMethod<String>(
+                      'authorize',
+                      url,
+                    );
+                  } finally {
+                    if (t == epoch) authorizingDrive = false;
+                  }
+                  if (!mounted ||
+                      t != epoch ||
+                      callbackUrl == null ||
+                      callbackUrl.isEmpty) {
+                    return;
+                  }
+                  await vault.finishDrive(privilegedCredential, callbackUrl);
+                } else {
+                  await vault.connectDrive(privilegedCredential);
+                }
+                if (mounted && t == epoch) {
+                  message = 'Google Drive connected. No upload started.';
+                }
+              }),
+              child: const Text('Connect Google Drive'),
+            ),
+            if (syncBlocked)
+              const Text(
+                'Finish file actions, transfers or review and select the current version before syncing.',
+              ),
+            if (syncNow != null) ...[
+              FilledButton(
+                onPressed: syncBlocked
+                    ? null
+                    : () => run((t) => syncNow!(t, manual: true)),
+                child: const Text('Sync now'),
+              ),
+              OutlinedButton(
+                onPressed: () => endReplica('Sync stopped. Vault locked.'),
+                child: const Text('Stop sync and lock'),
+              ),
+            ] else if (!replicaSupported)
+              const Text(
+                'Two-way sync requires a registered owner copy unlocked with a hardware credential. Manual backup does not pull changes.',
+              )
+            else if (conflict)
+              const Text(
+                'Review both branches below and resolve the conflict before restarting sync.',
+              )
+            else ...[
+              if (mobileOAuth)
+                const Text(
+                  'Manual sync only. Connect the same Google account on an already enrolled copy of this vault. Adding another owner copy requires desktop setup.',
+                )
+              else
+                const Text(
+                  'First device: connect Drive and start sync. On another supported desktop, register a separate full backup as an owner copy, then connect the same Google account. A restored snapshot stays read-only.',
+                ),
+              if (!mobileOAuth && version != null && version.head) ...[
+                const Text(
+                  'Verify these IDs directly on the other device before enrollment. Header fingerprint:',
+                ),
+                SelectableText(syncHeader!),
+                const Text('Current snapshot ID:'),
+                SelectableText(version.snapshot),
+              ],
+              FilledButton(
+                onPressed: syncBlocked ? null : () => run(startReplica),
+                child: const Text('Start two-way sync while unlocked'),
+              ),
+              const Text(
+                'Sync now pushes and pulls encrypted versions, including deletions. Conflicts pause sync for review.',
+              ),
+              if (Platform.isWindows)
+                SwitchListTile(
+                  title: const Text(
+                    'Automatically upload current head after local edits',
+                  ),
+                  subtitle: const Text(
+                    'Upload only: bind your account with a manual upload first. Up to 64 objects per edit on AC power. Starting two-way sync turns this off.',
+                  ),
+                  value: autoUpload,
+                  onChanged: (value) => setState(() => autoUpload = value),
+                ),
+            ],
+            const Text(
+              'Manual backup and verification do not pull new versions. To restore a recovery kit, lock the vault and use desktop recovery.',
+            ),
+            if (version != null)
+              OutlinedButton(
+                onPressed: () => run((t) async {
+                  final report = await vault.checkDrive(
+                    privilegedCredential,
+                    version,
+                  );
+                  if (mounted && t == epoch) {
+                    message = report;
+                  }
+                }),
+                child: const Text('Download and verify remote objects'),
+              ),
+            if (!conflict && version != null)
+              FilledButton(
+                onPressed: () => run((t) async {
+                  final left = await vault.syncDrive(
+                    privilegedCredential,
+                    version,
+                  );
+                  if (mounted && t == epoch) {
+                    message = left == 0
+                        ? 'Upload queue empty. Remote restore has not been verified.'
+                        : '$left objects pending. Continue upload to resume.';
+                  }
+                }),
+                child: const Text('Upload or resume'),
+              ),
+            if (Platform.isWindows && version != null) ...[
+              const Text(
+                'Upload and verify the remote objects first. Save the recovery kit offline and keep its fingerprint independently.',
+              ),
+              OutlinedButton(
+                onPressed: () => run((t) async {
+                  final file = await pickFile(save: true);
+                  if (!mounted ||
+                      t != epoch ||
+                      selected?.snapshot != version.snapshot ||
+                      file == null) {
+                    return;
+                  }
+                  final pin = await vault.saveInventory(
+                    privilegedCredential,
+                    version,
+                    file,
+                  );
+                  if (!mounted ||
+                      t != epoch ||
+                      selected?.snapshot != version.snapshot) {
+                    return;
+                  }
+                  inventoryPin = pin;
+                  message =
+                      'Recovery inventory saved. Keep its fingerprint separately.';
+                }),
+                child: const Text(
+                  'Save offline recovery inventory to a new file',
+                ),
+              ),
+              if (inventoryPin != null) ...[
+                const Text('Recovery inventory fingerprint (keep separately)'),
+                SelectableText(inventoryPin!),
+                TextButton(
+                  onPressed: () => setState(() => inventoryPin = null),
+                  child: const Text('I saved the fingerprint'),
+                ),
+              ],
+            ],
+            TextButton(
+              onPressed: () => run((t) async {
+                await vault.disconnectDrive(privilegedCredential);
+                if (mounted && t == epoch && syncNow != null) {
+                  endReplica("Drive disconnected. Vault locked.");
+                  return;
+                }
+                if (mounted && t == epoch) {
+                  autoUpload = false;
+                  message = 'Drive disconnected locally.';
+                }
+              }),
+              child: const Text('Disconnect locally'),
+            ),
+          ],
+        )
+      else if (widget.runtimeConfig || driveReady)
+        driveNotice(
+          !driveReady
+              ? driveUnavailable
+              : !writable
+              ? 'Unlock the original vault with your primary credential to upload.'
+              : 'Add a backup key in Vault settings and verify a backup to enable Drive.',
         ),
       ExpansionTile(
         title: const Text('Vault settings'),
@@ -1474,36 +1905,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               arm();
             }),
           ),
-          if (writable && !needsBackupKey && driveReady) ...[
-            if (Platform.isWindows &&
-                ownerPin != null &&
-                !conflict &&
-                replicaTimer == null)
-              OutlinedButton(
-                onPressed: () => run(startReplica),
-                child: const Text('Start two-way sync while unlocked'),
-              ),
-            if (replicaTimer != null) ...[
-              Text(replicaStatus ?? 'Checking Drive…'),
-              OutlinedButton(
-                onPressed: () => endReplica('Sync stopped. Vault locked.'),
-                child: const Text('Stop sync and lock'),
-              ),
-            ],
-            if (Platform.isWindows)
-              SwitchListTile(
-                title: const Text(
-                  'Automatically upload current head after local edits',
-                ),
-                subtitle: const Text(
-                  'Upload manually first to bind your Google account. While unlocked on AC power, upload up to 64 objects per edit. Resume pending uploads manually.',
-                ),
-                value: autoUpload,
-                onChanged: replicaTimer != null
-                    ? null
-                    : (value) => setState(() => autoUpload = value),
-              ),
-          ],
           OutlinedButton(
             onPressed: () => run((token) async {
               final report = await vault.scrub(secret!);
@@ -1531,7 +1932,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   ),
                 OutlinedButton(
                   onPressed: () => run((t) async {
-                    final r = await vault.review(secret!);
+                    final r = await vault.review(privilegedCredential);
                     if (mounted && t == epoch) review = r;
                   }),
                   child: const Text('Review local protection'),
@@ -1551,9 +1952,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         onPressed: () => setState(() {
                           selected = v;
                           inventoryPin = null;
-                          restore = null;
+                          closeEntry();
                           confirmBranch = null;
-                          path.clear();
                         }),
                         child: Text(
                           'View version ${v.generation} • ${v.snapshot.substring(0, 8)}',
@@ -1564,7 +1964,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     OutlinedButton(
                       onPressed: () => run((t) async {
                         final count = await vault.stageRepair(
-                          secret!,
+                          privilegedCredential,
                           stage.text,
                         );
                         if (mounted && t == epoch) {
@@ -1623,7 +2023,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     );
                     if (confirmed != true || !mounted || token != epoch) return;
                     await vault.rotate(
-                      secret!,
+                      privilegedCredential,
                       version,
                       destination,
                       ownerPin!,
@@ -1640,7 +2040,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 ),
               ],
             ),
-          if (writable && !needsBackupKey && ownerPin != null)
+          if (Platform.isWindows && writable && !needsBackupKey && ownerPin != null)
             pairing(owner: true),
         ],
       ),
@@ -1673,6 +2073,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         if (incoming case final document?)
           FilledButton(
             onPressed: () => run((t) async {
+              if (alreadyStored(document.name)) return;
               await vault.importDocument(
                 secret!,
                 document.name,
@@ -1711,6 +2112,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           if (Platform.isWindows) browse(save: false),
           FilledButton(
             onPressed: () => run((token) async {
+              if (alreadyStored(p.basename(path.text))) return;
               await vault.transfer(secret!, path.text);
               if (mounted && token == epoch) await refresh(token, null, true);
             }),
@@ -1722,6 +2124,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           input(note, 'Note', lines: 3),
           OutlinedButton(
             onPressed: () => run((token) async {
+              if (alreadyStored(name.text)) return;
               await vault.capture(secret!, name.text, note.text);
               if (mounted && token == epoch) {
                 name.clear();
@@ -1755,12 +2158,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           onChanged: (v) => setState(() {
             selected = v;
             inventoryPin = null;
-            restore = null;
-            path.clear();
+            closeEntry();
           }),
         ),
         if (writable &&
-            ownerPin != null &&
             !conflict &&
             !version.head &&
             versions.where((v) => v.head).length == 1)
@@ -1796,8 +2197,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       head.snapshot ||
                   needsDrill ||
                   offlineRestore ||
-                  recoveryOnly ||
-                  ownerPin == null) {
+                  recoveryOnly) {
                 return;
               }
               await run((t) async {
@@ -1823,8 +2223,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               title: Text(f.name),
               subtitle: Text('${f.size} bytes'),
               leading: const Icon(Icons.insert_drive_file_outlined),
-              trailing: const Icon(Icons.chevron_right),
+              trailing: const Text('File actions'),
               onTap: () => setState(() {
+                adding = null;
                 destination.text = f.name;
                 restore = f;
                 path.clear();
@@ -1835,10 +2236,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         Text(
           'Restore preview: ${target.name} • ${target.size} bytes • version ${version.generation}',
         ),
-        const Text(
-          'Export writes an unencrypted copy. Choose a new file outside your vault.',
-        ),
-        if (writable && !conflict && version.head)
+        if (writable && !conflict && version.head) ...[
           ExpansionTile(
             title: const Text('Move or rename in vault'),
             children: [
@@ -1857,50 +2255,58 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               ),
             ],
           ),
-        if (writable && ownerPin != null && !conflict && version.head)
-          OutlinedButton(
-            onPressed: () async {
-              final token = epoch;
-              final confirmed = await showDialog<bool>(
-                context: context,
-                builder: (context) => AlertDialog(
-                  title: const Text('Delete this file?'),
-                  content: Text(
-                    'Delete ${target.name} from the current version? Earlier versions remain available.',
-                  ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(context, false),
-                      child: const Text('Cancel'),
-                    ),
-                    TextButton(
-                      onPressed: () => Navigator.pop(context, true),
-                      child: const Text('Delete file'),
-                    ),
-                  ],
+          ExpansionTile(
+            title: const Text('Replace contents'),
+            children: [
+              input(replacement, 'Replacement file path'),
+              if (Platform.isWindows)
+                OutlinedButton(
+                  onPressed: () => run((token) async {
+                    final file = await pickFile(save: false);
+                    if (file != null && canChangeEntry(version, target, token)) {
+                      replacement.text = file;
+                    }
+                  }),
+                  child: const Text('Choose replacement file'),
                 ),
-              );
-              if (confirmed != true ||
-                  !mounted ||
-                  token != epoch ||
-                  selected?.snapshot != version.snapshot ||
-                  restore != target ||
-                  versions.where((v) => v.head).length != 1 ||
-                  versions.singleWhere((v) => v.head).snapshot !=
-                      version.snapshot ||
-                  needsDrill ||
-                  offlineRestore ||
-                  recoveryOnly ||
-                  ownerPin == null) {
-                return;
-              }
-              await run((t) async {
-                await vault.deleteEntry(secret!, version, target);
-                if (mounted && t == epoch) await refresh(t, null, true);
-              });
-            },
+              FilledButton(
+                onPressed: () =>
+                    changeEntry(version, target, source: replacement.text),
+                child: const Text('Replace with file'),
+              ),
+            ],
+          ),
+          if (target.size <= 4 * 1024 * 1024)
+            if (adding != 'edit')
+              OutlinedButton(
+                onPressed: () => run((token) async {
+                  final text = await vault.readNote(secret!, version, target);
+                  if (!canChangeEntry(version, target, token)) return;
+                  if (text == null) {
+                    message = 'This file is not a UTF-8 text note.';
+                    return;
+                  }
+                  editedNote.text = text;
+                  adding = 'edit';
+                }),
+                child: const Text('Edit as text'),
+              )
+            else ...[
+              input(editedNote, 'Edit note', lines: 5),
+              FilledButton(
+                onPressed: () =>
+                    changeEntry(version, target, text: editedNote.text),
+                child: const Text('Save note'),
+              ),
+            ],
+          OutlinedButton(
+            onPressed: () => changeEntry(version, target),
             child: const Text('Delete from current version'),
           ),
+        ],
+        const Text(
+          'Export writes an unencrypted copy. Choose a new file outside your vault.',
+        ),
         if (Platform.isAndroid && destinationReady)
           FilledButton(
             onPressed: target.size > 4 * 1024 * 1024
@@ -1937,8 +2343,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               name: target.name,
             );
             if (mounted && token == epoch) {
-              restore = null;
-              path.clear();
+              closeEntry();
               message = 'Export complete.';
             }
           }),
@@ -1947,8 +2352,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         TextButton(
           onPressed: () => setState(() {
             if (destinationReady) clearDocuments();
-            restore = null;
-            path.clear();
+            closeEntry();
           }),
           child: const Text('Cancel'),
         ),
@@ -2006,7 +2410,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         ? null
                         : () => run((token) async {
                             final count = await vault.protect(
-                              secret!,
+                              privilegedCredential,
                               version,
                               parity,
                             );
@@ -2025,119 +2429,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         onPressed: () => run(refresh),
         child: const Text('Refresh history'),
       ),
-      if (writable && !needsBackupKey && driveReady)
-        ExpansionTile(
-          initiallyExpanded: inventoryPin != null,
-          title: const Text('Google Drive'),
-          children: [
-            Text(
-              playServices
-                  ? 'Google Play services handles consent. If the vault locks during consent, unlock and connect again. Access clears on lock.'
-                  : mobileOAuth
-                  ? 'Connect in your browser. Upload keeps local data. Drive authorization lasts only until the vault locks. Manage Google permissions separately.'
-                  : 'Connect in your browser. Upload keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
-            ),
-            OutlinedButton(
-              onPressed: () => run((t) async {
-                if (mobileOAuth) {
-                  final url = await vault.beginDrive(secret!);
-                  if (!mounted || t != epoch) return;
-                  authorizingDrive = true;
-                  String? callbackUrl;
-                  try {
-                    callbackUrl = await oauth.invokeMethod<String>(
-                      'authorize',
-                      url,
-                    );
-                  } finally {
-                    if (t == epoch) authorizingDrive = false;
-                  }
-                  if (!mounted ||
-                      t != epoch ||
-                      callbackUrl == null ||
-                      callbackUrl.isEmpty) {
-                    return;
-                  }
-                  await vault.finishDrive(secret!, callbackUrl);
-                } else {
-                  await vault.connectDrive(secret!);
-                }
-                if (mounted && t == epoch) {
-                  message = 'Google Drive connected. No upload started.';
-                }
-              }),
-              child: const Text('Connect Google Drive'),
-            ),
-            if (version != null)
-              OutlinedButton(
-                onPressed: () => run((t) async {
-                  final report = await vault.checkDrive(secret!, version);
-                  if (mounted && t == epoch) {
-                    message = report;
-                  }
-                }),
-                child: const Text('Download and verify remote objects'),
-              ),
-            if (!conflict && version != null)
-              FilledButton(
-                onPressed: () => run((t) async {
-                  final left = await vault.syncDrive(secret!, version);
-                  if (mounted && t == epoch) {
-                    message = left == 0
-                        ? 'Upload queue empty. Remote restore has not been verified.'
-                        : '$left objects pending. Continue upload to resume.';
-                  }
-                }),
-                child: const Text('Upload or resume'),
-              ),
-            if (Platform.isWindows && version != null) ...[
-              const Text(
-                'Upload and verify the remote objects first. Save the recovery kit offline and keep its fingerprint independently.',
-              ),
-              OutlinedButton(
-                onPressed: () => run((t) async {
-                  final file = await pickFile(save: true);
-                  if (!mounted ||
-                      t != epoch ||
-                      selected?.snapshot != version.snapshot ||
-                      file == null) {
-                    return;
-                  }
-                  final pin = await vault.saveInventory(secret!, version, file);
-                  if (!mounted ||
-                      t != epoch ||
-                      selected?.snapshot != version.snapshot) {
-                    return;
-                  }
-                  inventoryPin = pin;
-                  message =
-                      'Recovery inventory saved. Keep its fingerprint separately.';
-                }),
-                child: const Text(
-                  'Save offline recovery inventory to a new file',
-                ),
-              ),
-              if (inventoryPin != null) ...[
-                const Text('Recovery inventory fingerprint (keep separately)'),
-                SelectableText(inventoryPin!),
-              ],
-            ],
-            TextButton(
-              onPressed: () => run((t) async {
-                await vault.disconnectDrive(secret!);
-                if (mounted && t == epoch && replicaTimer != null) {
-                  endReplica("Drive disconnected. Vault locked.");
-                  return;
-                }
-                if (mounted && t == epoch) {
-                  autoUpload = false;
-                  message = 'Drive disconnected locally.';
-                }
-              }),
-              child: const Text('Disconnect locally'),
-            ),
-          ],
-        ),
       if (backup.isNotEmpty)
         ExpansionTile(title: const Text('Offline backup'), children: backup),
       if (writable && versions.isNotEmpty && scrubDue)

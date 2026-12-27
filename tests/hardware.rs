@@ -739,3 +739,153 @@ fn recovery_confirmation_rejects_changed_header() -> io::Result<()> {
     );
     Ok(())
 }
+
+static ROUTINE_SESSION_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[test]
+fn routine_hardware_session_reuses_only_routine_keys() -> io::Result<()> {
+    let _guard = ROUTINE_SESSION_TEST.lock().unwrap();
+    use serde_json::json;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let mut f = Fixture::default();
+    Repository::create_hardware(&root, RP, &mut f, false)?;
+    let offline = tmp.path().join("offline");
+    Repository::open_hardware(&root, RP, &mut f, false)?.backup(&offline)?;
+    Repository::drill(&root, &offline, RP, &mut f)?;
+    let before = f.challenges.len();
+    for role in ["primary", "backup"] {
+        let response = hardware_client(
+            &root,
+            &serde_json::to_vec(&json!({"op":"unlock","hardware":role}))?,
+            RP,
+            &mut f,
+        )?;
+        let handle = response["session"].as_str().unwrap();
+        assert_eq!(handle.len(), 64);
+        let count = f.challenges.len();
+        let request = |op| serde_json::to_vec(&json!({"op":op,"session":handle})).unwrap();
+        client(
+            &root,
+            &serde_json::to_vec(
+                &json!({"op":"capture","session":handle,"name":"note","data":"aGVsbG8="}),
+            )?,
+        )?;
+        let listed = client(&root, &request("list"))?;
+        let snapshot = &listed["versions"][0]["snapshot"];
+        let document = client(
+            &root,
+            &serde_json::to_vec(
+                &json!({"op":"document","session":handle,"snapshot":snapshot,"name":"note"}),
+            )?,
+        )?;
+        assert_eq!(document["data"], "aGVsbG8=");
+        assert_eq!(listed["recoveryOnly"], response["recoveryOnly"]);
+        for op in [
+            "start-replica",
+            "approve",
+            "rotate",
+            "add-backup-key",
+            "prepare-recovery-key",
+            "inventory",
+            "backup",
+        ] {
+            assert!(client(&root, &request(op)).is_err(), "{op}");
+        }
+        assert!(client(&tmp.path().join("other"), &request("list")).is_err());
+        assert_eq!(f.challenges.len(), count);
+        vault_core::client::lock_session();
+        assert!(client(&root, &request("list")).is_err());
+    }
+    assert_eq!(f.challenges.len(), before + 2);
+    let response = hardware_client(
+        &root,
+        br#"{"op":"unlock","hardware":"primary"}"#,
+        RP,
+        &mut f,
+    )?;
+    let request = serde_json::to_vec(&json!({"op":"list","session":response["session"]}))?;
+    std::fs::write(root.join("header-v1"), b"replacement")?;
+    assert!(client(&root, &request).is_err());
+    Ok(())
+}
+
+#[test]
+fn routine_session_rechecks_retained_trust_checkpoint() -> io::Result<()> {
+    let _guard = ROUTINE_SESSION_TEST.lock().unwrap();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let base = tmp.path().join("trusted");
+    let mut f = Fixture::default();
+    Repository::create_hardware(&root, RP, &mut f, false)?;
+    Repository::initialize_checkpoint(&root, &base)?;
+    let response = vault_core::client::dispatch(
+        &root,
+        br#"{"op":"unlock","hardware":"primary"}"#,
+        Some((RP, &mut f)),
+        Some(&base),
+    )?;
+    let request =
+        serde_json::to_vec(&serde_json::json!({"op":"list","session":response["session"]}))?;
+    client(&root, &request)?;
+    let pin = std::fs::read_dir(&base)?.next().unwrap()?.path();
+    std::fs::remove_file(pin)?;
+    assert!(client(&root, &request).is_err());
+    Ok(())
+}
+
+#[test]
+fn routine_session_preserves_opt_in_after_save_maintenance() -> io::Result<()> {
+    use serde_json::json;
+    use vault_core::client::{dispatch, dispatch_host_with_power};
+    let _guard = ROUTINE_SESSION_TEST.lock().unwrap();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let base = tmp.path().join("trusted");
+    let mut f = Fixture::default();
+    Repository::create_hardware(&root, RP, &mut f, false)?;
+    let owner = Repository::open_hardware(&root, RP, &mut f, false)?;
+    let offline = tmp.path().join("offline");
+    owner.backup(&offline)?;
+    Repository::drill(&root, &offline, RP, &mut f)?;
+    Repository::initialize_checkpoint(&root, &base)?;
+    owner.checked(&base)?.import("note", b"saved")?;
+    let unlocked = dispatch(
+        &root,
+        br#"{"op":"unlock","hardware":"primary"}"#,
+        Some((RP, &mut f)),
+        Some(&base),
+    )?;
+    let header = blake3::hash(&std::fs::read(root.join("header-v2"))?)
+        .to_hex()
+        .to_string();
+    let count = f.challenges.len();
+    let run = |header: &str, ac, upload| {
+        dispatch_host_with_power(
+            &root,
+            &serde_json::to_vec(&json!({
+                "op":"list", "session":unlocked["session"], "header":header,
+                "auto_scrub":true, "auto_upload":upload
+            }))?,
+            None,
+            Some(&base),
+            None,
+            || Ok(()),
+            ac,
+        )
+    };
+    assert_eq!(run("wrong-header", true, false)?["maintenance"], "blocked");
+    assert_eq!(run(&header, false, false)?["maintenance"], "battery");
+    assert_eq!(run(&header, true, false)?["maintenance"], "scrubbed");
+    assert_eq!(run(&header, true, false)?["maintenance"], "current");
+    // Automatic maintenance cannot acquire a new Drive account/credential.
+    assert_eq!(run(&header, true, true)?["maintenance"], "failed");
+    assert_eq!(f.challenges.len(), count);
+    let pin = base.join(
+        blake3::hash(root.canonicalize()?.as_os_str().as_encoded_bytes())
+            .to_hex()
+            .as_str(),
+    );
+    std::fs::remove_file(pin)?;
+    assert!(run(&header, true, false).is_err());
+    Ok(())
+}
