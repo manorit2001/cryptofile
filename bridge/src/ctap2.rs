@@ -351,6 +351,7 @@ mod tests {
                     direct: Some(&mut direct),
                     webauthn: None,
                     custody: None,
+                    drive_custody: None,
                 },
                 &dir,
                 || Ok(()),
