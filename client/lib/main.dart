@@ -463,8 +463,26 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     timer = Timer(Duration(minutes: shortLock ? 1 : 5), lock);
   }
 
+  bool get passkeys =>
+      passkeyAvailable && (usePasskeys || enrollmentAvailable != true);
+
+  String credentialError(bool picker) {
+    const warning = 'A credential may already have been registered.';
+    if (!picker) {
+      return 'Could not finish vault creation. Check that your security key supports FIDO2 and hmac-secret and has a PIN. $warning';
+    }
+    const hint =
+        'Could not finish vault creation. Check that your provider supports passkey PRF. $warning';
+    if (defaultTargetPlatform == TargetPlatform.windows &&
+        enrollmentAvailable == true) {
+      return '$hint To use a USB security key directly, turn off “Use the passkey picker”.';
+    }
+    return hint;
+  }
+
   Future<void> run(Future<void> Function(int) task) async {
     if (busy || choosingDocument) return;
+    final creationPicker = creating ? passkeys : null;
     final token = epoch;
     setState(() {
       busy = true;
@@ -477,7 +495,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         message = e is VaultError && e.detail.startsWith('restore-drive:')
             ? 'Drive recovery failed. Check the Google client, account, inventory fingerprint and a new destination directory.'
             : e is VaultError && e.detail.contains('Unsupported')
-            ? passkeyAvailable
+            ? creationPicker != null
+                  ? credentialError(creationPicker)
+                  : passkeyAvailable
                   ? 'Credential unavailable. Check that your provider supports passkey PRF.'
                   : 'Security key unavailable. Check that your key supports FIDO2 and hmac-secret, and that you have set a PIN.'
             : creating
@@ -880,8 +900,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         (passkeyAvailable ||
             !hardware ||
             (hardwareReady && (enrollmentAvailable ?? !widget.runtimeConfig)));
-    final passkeys =
-        passkeyAvailable && (usePasskeys || enrollmentAvailable != true);
+
     if (awaitingDrill) {
       return [
         heading('Verify your backup'),

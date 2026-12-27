@@ -166,30 +166,61 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('system passkeys are preferred when direct keys also work', (
+  testWidgets('Windows creation errors follow the selected credential mode', (
     tester,
   ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final attempts = <Object?>[];
     await tester.pumpWidget(
       VaultApp(
+        root: p.absolute('private', 'vault'),
         runtimeConfig: true,
-        transport: (_, _) async => {
-          'ok': true,
-          'hardware_available': true,
-          'enrollment_available': true,
-          'passkey_available': true,
-          'drive_available': false,
-          'google_configured': false,
+        transport: (_, request) async {
+          if (request['op'] == 'init') {
+            attempts.add(request['hardware']);
+            throw const VaultError('Unsupported');
+          }
+          return {
+            'ok': true,
+            'hardware_available': true,
+            'enrollment_available': true,
+            'passkey_available': true,
+            'drive_available': false,
+            'google_configured': false,
+          };
         },
       ),
     );
     await tester.pumpAndSettle();
     await tester.tap(find.text('New vault'));
     await tester.pumpAndSettle();
-    expect(find.text('Create with one passkey'), findsOneWidget);
+    Future<void> create(String label) async {
+      final button = find.text(label);
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('may already have been registered'),
+        findsOneWidget,
+      );
+    }
+
+    await create('Create with one passkey');
+    expect(
+      find.textContaining('turn off “Use the passkey picker”'),
+      findsOneWidget,
+    );
+    expect(attempts, ['passkey-only']);
     final toggle = find.text('Use the passkey picker');
     await tester.ensureVisible(toggle);
     await tester.tap(toggle);
     await tester.pumpAndSettle();
+    await create('Create with one security key');
+    expect(attempts, ['passkey-only', 'hardware-only']);
+    expect(find.textContaining('hmac-secret'), findsOneWidget);
+    expect(find.textContaining('passkey PRF'), findsNothing);
     expect(find.text('Create with one security key'), findsOneWidget);
   });
 

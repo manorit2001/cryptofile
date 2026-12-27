@@ -39,6 +39,25 @@ mode. Configured builds default to passkeys. Direct security keys remain a separ
 - OS availability alone does not guarantee PRF support. An unsupported provider,
   origin mismatch, cancellation or failed assertion stops the operation.
 
+## Troubleshooting Windows registration
+
+Choosing a USB key in the Windows picker still creates a discoverable passkey.
+Turning off **Use the passkey picker** before creating a vault selects direct
+USB mode. Both use Windows Security. Switching modes cannot convert a credential
+or change how an existing vault is unlocked.
+
+Windows may save a credential before Cryptofile verifies the PRF output. If
+creation fails, keep any credential that might protect a working vault. A new
+registration cannot repair a credential created without `hmac-secret`.
+
+For diagnostics, correlate the attempt time with **Event Viewer → Applications
+and Services Logs → Microsoft → Windows → WebAuthN → Operational**. On Windows
+builds that emit these fields, compare `MakeCredential` completion with the
+`prf.enabled` and `hmacCreateSecret` flags in `registrationResponseJSON`. A
+completed registration alone does not establish that the provider returned a
+usable secret. Share only the flags, event IDs and error codes. Raw event logs
+can include credential identifiers, user handles and request data.
+
 ## Publishing associations for cryptofile-app.github.io
 
 The publisher must control `cryptofile-app.github.io` and use that exact RP ID
