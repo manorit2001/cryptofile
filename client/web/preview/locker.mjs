@@ -1,3 +1,4 @@
+import { recordDiagnostic, browserDiagnostics, clearBrowserDiagnostics } from './diagnostics.mjs';
 import { random, encode, decode, limit, createLocker, encryptFiles, openLocker, headerOf } from './crypto.mjs';
 
 const $ = id => document.getElementById(id);
@@ -43,14 +44,17 @@ function busy(value) {
 function guard(token) {
   if (active !== token || document.hidden) throw Error();
 }
-async function run(task, failure) {
+async function run(task, failure, event) {
   if (active) return;
   const token = active = {};
   busy(true);
   idle();
   try { await task(token); }
   catch (error) {
-    if (active === token) message(error.name === 'NotAllowedError' ? 'Verification cancelled or denied. Try again.' : failure, true);
+    if (active === token) {
+      recordDiagnostic(event);
+      message(error.name === 'NotAllowedError' ? 'Verification cancelled or denied. Try again.' : failure, true);
+    }
   } finally {
     if (active === token) {
       active = undefined;
@@ -64,12 +68,12 @@ function database() {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open('localhost-file-locker', 1);
     request.onupgradeneeded = () => request.result.createObjectStore('locker');
-    request.onerror = () => reject(request.error);
+    request.onerror = () => { recordDiagnostic('indexeddb_failed'); reject(request.error); };
     request.onsuccess = () => {
       db = request.result;
       const get = db.transaction('locker').objectStore('locker').get(1);
       get.onsuccess = () => resolve(get.result);
-      get.onerror = () => reject(get.error);
+      get.onerror = () => { recordDiagnostic('indexeddb_failed'); reject(get.error); };
     };
   });
 }
@@ -84,7 +88,7 @@ function save(next, token) {
       if (active !== token || get.result?.payload.iv !== record?.payload.iv) tx.abort();
       else store.put(next, 1);
     };
-    tx.onabort = () => reject(tx.error || new Error());
+    tx.onabort = () => { recordDiagnostic('indexeddb_failed'); reject(tx.error || new Error()); };
     tx.oncomplete = () => {
       record = next;
       if (active !== token) lock();
@@ -135,7 +139,7 @@ $('confirm').onsubmit = event => {
     if (!result.id || !result.clientExtensionResults?.prf?.enabled) throw Error();
     setup.id = result.id;
     show('enroll', 'Step 2 of 2 · Passkey created');
-  }, passError);
+  }, passError, 'passkey_register_failed');
 };
 $('finish').onclick = () => run(async token => {
   const prf = await verify(setup);
@@ -147,7 +151,7 @@ $('finish').onclick = () => run(async token => {
   setup = undefined;
   session = { key, header, files: [] };
   render('Locker created. Export a backup after adding files.');
-}, passError + ' ' + saveError);
+}, passError + ' ' + saveError, 'passkey_register_failed');
 $('unlock').onclick = () => run(async token => {
   const prf = await verify(record);
   guard(token);
@@ -155,7 +159,7 @@ $('unlock').onclick = () => run(async token => {
   guard(token);
   session = opened;
   render('Unlocked with passkey.');
-}, passError);
+}, passError, 'passkey_unlock_failed');
 $('backup').onchange = () => {
   const [file] = $('backup').files;
   $('backup').value = '';
@@ -167,7 +171,7 @@ $('backup').onchange = () => {
     incoming = { ...headerOf(data), payload: { iv: data.payload.iv, data: data.payload.data } };
     $('restore').textContent = 'Decrypt and restore';
     show('recover', 'Enter the recovery key for this backup.');
-  }, 'Choose a valid File Locker backup under 32 MiB.');
+  }, 'Choose a valid File Locker backup under 32 MiB.', 'backup_restore_failed');
 };
 $('recovery').onsubmit = event => {
   event.preventDefault();
@@ -181,7 +185,7 @@ $('recovery').onsubmit = event => {
     incoming = undefined;
     session = opened;
     render('Recovered. Passkey unlock still requires the original passkey.');
-  }, 'Check your recovery key and backup integrity. Restoration also needs free local storage.');
+  }, 'Check your recovery key and backup integrity. Restoration also needs free local storage.', 'recovery_failed');
 };
 function download(blob, name) {
   const link = document.createElement('a');
@@ -214,20 +218,23 @@ $('drive-connect').onclick = () => run(async token => {
   const { url } = await drivePost('start');
   guard(token);
   location.assign(url);
-}, 'Could not start Google Drive sign-in.');
+}, 'Could not start Google Drive sign-in.', 'drive_authorization_failed');
 $('drive-disconnect').onclick = () => run(async () => {
   await drivePost('disconnect');
   await driveStatus();
   message('Google Drive disconnected. Existing backups remain in Drive.');
-}, 'Could not disconnect Google Drive.');
+}, 'Could not disconnect Google Drive.', 'drive_disconnect_failed');
 $('drive-upload').onclick = () => run(async token => {
   const backup = JSON.stringify(record);
   guard(token);
   await drivePost('upload', backup);
   guard(token);
   message('Encrypted backup uploaded to Google Drive.');
-}, 'Google Drive upload failed or the connection expired.');
-$('export').onclick = () => download(new Blob([JSON.stringify(record)], { type: 'application/octet-stream' }), 'files.locker');
+}, 'Google Drive upload failed or the connection expired.', 'drive_upload_failed');
+$('export').onclick = () => {
+  try { download(new Blob([JSON.stringify(record)], { type: 'application/octet-stream' }), 'files.locker'); }
+  catch { recordDiagnostic('backup_export_failed'); message('Could not export backup.', true); }
+};
 const total = files => files.reduce((sum, file) => sum + file.size, 0);
 async function update(files, token) {
   await save(await encryptFiles(session.key, session.header, files), token);
@@ -241,6 +248,7 @@ $('files').onchange = () => {
   const files = session.files.slice();
   if (files.length + added.length > 100 || total(files) + total(added) > limit ||
       added.some(file => file.name.length > 255)) {
+    recordDiagnostic('file_operation_failed');
     message('Limit: 100 files, 16 MiB combined, 255 characters per name.', true);
     return;
   }
@@ -251,7 +259,7 @@ $('files').onchange = () => {
       files.push({ name: file.name, size: file.size, data: encode(bytes) });
     }
     await update(files, token);
-  }, saveError);
+  }, saveError, 'file_operation_failed');
 };
 function render(text) {
   show('open', text);
@@ -269,9 +277,12 @@ function render(text) {
       button.textContent = label;
       button.setAttribute('aria-label', label + ' ' + file.name);
       button.onclick = () => {
-        if (label === 'Download') download(new Blob([decode(file.data)], { type: 'application/octet-stream' }), file.name);
+        if (label === 'Download') {
+          try { download(new Blob([decode(file.data)], { type: 'application/octet-stream' }), file.name); }
+          catch { recordDiagnostic('file_operation_failed'); message('Could not download file.', true); }
+        }
         else if (confirm(`Delete “${file.name}” from this locker?`)) {
-          run(token => update(files.filter(item => item !== file), token), saveError);
+          run(token => update(files.filter(item => item !== file), token), saveError, 'file_operation_failed');
         }
       };
       row.append(button);
@@ -305,4 +316,28 @@ async function start() {
   for (const event of ['pointerdown', 'keydown', 'input', 'scroll']) document.addEventListener(event, idle);
   if (!await adapter.available()) message('Passkey PRF unavailable. You can still recover an existing locker.', true);
 }
-start().catch(() => message('Cannot open local storage. Check browser permissions and reload.', true));
+start().catch(() => { recordDiagnostic('indexeddb_failed'); message('Cannot open local storage. Check browser permissions and reload.', true); });
+
+async function showDiagnostics() {
+  let server = [];
+  try {
+    const response = await fetch('/diagnostics', { cache: 'no-store' });
+    if (response.ok) server = (await response.json()).events;
+  } catch {}
+  $('diagnostics-output').value = [...browserDiagnostics(), ...(Array.isArray(server) ? server.filter(event => ['authorization_failed', 'upload_failed', 'disconnect_failed'].includes(event)) : [])].join('\n') || 'No diagnostic events.';
+}
+$('diagnostics-view').onclick = showDiagnostics;
+$('diagnostics-copy').onclick = async () => {
+  await showDiagnostics();
+  try { await navigator.clipboard.writeText($('diagnostics-output').value); $('diagnostics-status').textContent = 'Diagnostics copied.'; }
+  catch { $('diagnostics-status').textContent = 'Copy unavailable. Select and copy the text instead.'; }
+};
+$('diagnostics-clear').onclick = async () => {
+  clearBrowserDiagnostics();
+  try {
+    const response = await fetch('/diagnostics/clear', { method: 'POST', headers: { 'X-Cryptofile': '1' } });
+    if (!response.ok) throw Error();
+    $('diagnostics-status').textContent = 'Diagnostics cleared.';
+  } catch { $('diagnostics-status').textContent = 'Browser diagnostics cleared; server diagnostics unavailable.'; }
+  await showDiagnostics();
+};

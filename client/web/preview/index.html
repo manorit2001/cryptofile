@@ -56,6 +56,16 @@
       <p>Downloads are unencrypted. Original files remain on your device.</p>
     </section>
     <button class="secondary" id="cancel" hidden>Cancel</button>
+    <details>
+      <summary>Local diagnostics</summary>
+      <p>Only fixed failure categories are kept in memory on this device. They disappear when the page or server closes; nothing is sent to telemetry.</p>
+      <button id="diagnostics-view">View diagnostics</button>
+      <button id="diagnostics-copy">Copy diagnostics</button>
+      <button id="diagnostics-clear">Clear diagnostics</button>
+      <label for="diagnostics-output">Diagnostic events</label>
+      <textarea id="diagnostics-output" readonly rows="6"></textarea>
+      <p id="diagnostics-status" role="status"></p>
+    </details>
     <noscript>JavaScript is required.</noscript>
   </main>
   <footer>Local browser storage · 16 MiB total · Locks when hidden or idle for 5 minutes. Separate from native vaults. <span id="offline"></span></footer>

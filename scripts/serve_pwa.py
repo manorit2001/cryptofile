@@ -1,4 +1,5 @@
 """Serve the local Cryptofile PWA on a stable, loopback-only origin."""
+from collections import deque
 import base64
 import hashlib
 import json
@@ -27,6 +28,13 @@ REDIRECT = ORIGIN + "/oauth/callback"
 SCOPE = "https://www.googleapis.com/auth/drive.file"
 SESSIONS = {}
 LOCK = threading.RLock()
+DIAGNOSTICS = deque(maxlen=100)
+DIAGNOSTIC_EVENTS = frozenset({"authorization_failed", "upload_failed", "disconnect_failed"})
+
+def diagnostic(event):
+    if event in DIAGNOSTIC_EVENTS:
+        with LOCK:
+            DIAGNOSTICS.append(event)
 
 
 def credentials():
@@ -95,14 +103,20 @@ class App(BaseHTTPRequestHandler):
         with LOCK:
             session = self.session()
             if session is None:
+                if urlsplit(self.path).path == "/drive/disconnect":
+                    diagnostic("disconnect_failed")
                 return self.send_error(403)
             path = urlsplit(self.path).path
+            if path == "/diagnostics/clear":
+                DIAGNOSTICS.clear()
+                return self.json_response(200, {"cleared": True})
             if path == "/drive/disconnect":
                 session.clear()
                 return self.json_response(200, {"connected": False})
             if path == "/drive/start":
                 config = credentials()
                 if not config:
+                    diagnostic("authorization_failed")
                     return self.json_response(503, {"error": "Drive is not configured"})
                 verifier = secrets.token_urlsafe(64)
                 state = secrets.token_urlsafe(32)
@@ -118,6 +132,7 @@ class App(BaseHTTPRequestHandler):
             if path == "/drive/upload":
                 if session.get("expires", 0) <= time.time():
                     session.clear()
+                    diagnostic("upload_failed")
                     return self.json_response(401, {"error": "Drive session expired"})
                 try:
                     data = json.loads(body)
@@ -134,6 +149,7 @@ class App(BaseHTTPRequestHandler):
                         raise ValueError()
                     return self.json_response(200, {"uploaded": True})
                 except (ValueError, KeyError, HTTPError, URLError, OSError):
+                    diagnostic("upload_failed")
                     return self.json_response(502, {"error": "Upload failed"})
             return self.send_error(404)
 
@@ -142,6 +158,13 @@ class App(BaseHTTPRequestHandler):
         if not self.authorized_host():
             return self.send_error(403)
         path = urlsplit(self.path).path
+        if path == "/diagnostics":
+            if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                return self.send_error(403)
+            with LOCK:
+                if self.session() is None:
+                    return self.send_error(403)
+                return self.json_response(200, {"events": list(DIAGNOSTICS)})
         if path == "/drive/status":
             if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
                 return self.send_error(403)
@@ -162,6 +185,7 @@ class App(BaseHTTPRequestHandler):
                          and len(params.get("state", [])) == 1 and params["state"][0].isascii()
                          and secrets.compare_digest(params["state"][0], session["state"]))
                 if not valid:
+                    diagnostic("authorization_failed")
                     return self.send_error(400)
                 verifier = session.get("verifier")
                 session.clear()
@@ -184,7 +208,9 @@ class App(BaseHTTPRequestHandler):
                         timer.daemon = True
                         timer.start()
                     except (ValueError, KeyError, TypeError, AttributeError, HTTPError, URLError, OSError):
-                        pass
+                        diagnostic("authorization_failed")
+                else:
+                    diagnostic("authorization_failed")
                 self.send_response(303)
                 self.send_header("Location", "/preview/")
                 self.send_header("Cache-Control", "no-store")

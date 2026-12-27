@@ -67,3 +67,7 @@ untrusted storage could silently restore old data.
 See [the assessment](docs/audit.md) for local measurements and unresolved
 risks. The [phase checklist](PLAN.md) tracks the remaining release gates.
 No production deployment, automatic cleanup or real-data migration is supported.
+
+## Troubleshooting
+
+See [Local diagnostics](docs/diagnostics.md) for collecting a redacted report and interpreting Windows registration failures.

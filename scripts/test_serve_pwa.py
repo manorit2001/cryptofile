@@ -77,6 +77,33 @@ class DriveTest(unittest.TestCase):
             self.request("GET", "/oauth/callback?state=" + state + "&code=x")
         self.assertEqual(self.post("/drive/upload", b'{}')[0], 401)
 
+    def test_diagnostics_are_bounded_allowlisted_and_local(self):
+        with app.LOCK:
+            app.DIAGNOSTICS.clear()
+        app.diagnostic("token https://example.com private")
+        for _ in range(110):
+            app.diagnostic("upload_failed")
+        self.assertEqual(self.request("GET", "/diagnostics")[0], 403)
+        self.request("GET", "/drive/status")
+        status, data, _ = self.request("GET", "/diagnostics")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["events"], ["upload_failed"] * 100)
+        self.assertNotIn(b"token", data)
+        self.assertEqual(self.request("GET", "/diagnostics", **{"Sec-Fetch-Site": "cross-site"})[0], 403)
+        self.assertEqual(self.post("/diagnostics/clear")[0], 200)
+        self.assertEqual(json.loads(self.request("GET", "/diagnostics")[1])["events"], [])
+
+    def test_oauth_failure_never_records_exception(self):
+        self.request("GET", "/drive/status")
+        _, data, _ = self.post("/drive/start")
+        state = parse_qs(urlsplit(json.loads(data)["url"]).query)["state"][0]
+        with patch.object(app, "google_request", side_effect=OSError("secret token https://private")):
+            self.request("GET", "/oauth/callback?state=" + state + "&code=private")
+        _, data, _ = self.request("GET", "/diagnostics")
+        self.assertIn("authorization_failed", json.loads(data)["events"])
+        self.assertNotIn(b"secret", data)
+        self.assertNotIn(b"private", data)
+
     def test_reject_cross_origin_and_host(self):
         self.request("GET", "/drive/status")
         self.assertEqual(self.request("POST", "/drive/start", Origin="http://evil.example", **{"X-Cryptofile": "1"})[0], 403)
