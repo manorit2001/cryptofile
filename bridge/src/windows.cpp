@@ -51,15 +51,10 @@ static DWORD failure(HRESULT hr) {
   return ERROR_INVALID_DATA;
 }
 
-extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
-                                BYTE* id, DWORD id_len, BYTE* salt, BYTE* user,
-                                BOOL backup, BOOL passkey, BOOL raw_salt, Response* out) {
-  WebAuthn api;
-  if (!api.supported()) return ERROR_NOT_SUPPORTED;
-  HWND owner = GetForegroundWindow();
-  DWORD pid = 0;
-  if (!owner || !GetWindowThreadProcessId(owner, &pid) || pid != GetCurrentProcessId())
-    return ERROR_CANCELLED;
+static DWORD webauthn(const WebAuthn& api, HWND owner, const wchar_t* rp,
+                      BYTE* json, DWORD json_len, BYTE* id, DWORD id_len,
+                      BYTE* salt, BYTE* user, BOOL backup, BOOL passkey,
+                      BOOL raw_salt, Response* out) {
   WEBAUTHN_CLIENT_DATA client{1, json_len, json, WEBAUTHN_HASH_ALGORITHM_SHA_256};
   WEBAUTHN_CREDENTIAL_EX credential{1, id_len, id, WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY,
                                     passkey ? 0UL : WEBAUTHN_CTAP_TRANSPORT_USB};
@@ -84,6 +79,11 @@ extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
     opt.dwTimeoutMilliseconds = 60000;
     opt.dwAuthenticatorAttachment = attachment;
     opt.dwUserVerificationRequirement = required;
+    // Request CTAP hmac-secret explicitly as well as enabling the PRF API.
+    BOOL hmac_secret = TRUE;
+    WEBAUTHN_EXTENSION extension{WEBAUTHN_EXTENSIONS_IDENTIFIER_HMAC_SECRET,
+                                 sizeof(hmac_secret), &hmac_secret};
+    opt.Extensions = WEBAUTHN_EXTENSIONS{1, &extension};
     opt.bEnablePrf = TRUE;
     opt.bRequireResidentKey = passkey;
     if (id_len) opt.pExcludeCredentialList = &list;
@@ -128,4 +128,17 @@ extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
   }
   if (a) api.free_assertion(a);
   return FAILED(hr) ? failure(hr) : status;
+}
+
+extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
+                                BYTE* id, DWORD id_len, BYTE* salt, BYTE* user,
+                                BOOL backup, BOOL passkey, BOOL raw_salt, Response* out) {
+  WebAuthn api;
+  if (!api.supported()) return ERROR_NOT_SUPPORTED;
+  HWND owner = GetForegroundWindow();
+  DWORD pid = 0;
+  if (!owner || !GetWindowThreadProcessId(owner, &pid) || pid != GetCurrentProcessId())
+    return ERROR_CANCELLED;
+  return webauthn(api, owner, rp, json, json_len, id, id_len, salt, user,
+                  backup, passkey, raw_salt, out);
 }
