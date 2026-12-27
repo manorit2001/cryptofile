@@ -101,27 +101,37 @@ Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Rel
   Unlock opens a hardware-backed session for routine vault operations; privileged
   actions such as key changes and Drive setup may require fresh hardware
   authorization. If selected, the independent recovery key must be saved offline
-  immediately. Its confirmation checks the slot, then returns to primary unlock. Copies may remain in clipboard
-  history. Hardware-only vaults have no software recovery slot.
+  immediately. Its confirmation checks the slot, then returns to primary unlock.
+  Copies may remain in clipboard history. Hardware-only vaults have no software recovery slot.
 - New vaults default to one security key or passkey. Leave **Set up two keys now**
   off, create the vault, then unlock to import and edit files immediately.
-  **Losing that credential without an offline recovery key permanently locks
-  you out of your files.** Keep a separate copy of the encrypted vault too.
-  Drive sync and peer enrollment stay unavailable until verification.
+  **Losing that credential without an enrolled backup key or offline recovery
+  key permanently locks you out of your files.** Keep a separate copy of the encrypted vault too.
+  Drive operations and full owner-copy enrollment are available without a backup
+  drill. Drive cannot unlock the vault if the primary credential is lost; add a
+  backup key or offline recovery key as a fallback. Peer pairing and key rotation
+  remain gated until a backup key is enrolled and its backup drill completed.
 - To finish later, unlock the original vault with the primary credential and
-  open **Vault settings** under **My files** → **Add backup key**. Verify the primary again, then register a different
-  key or a passkey from a separate provider. This preserves file history and
-  any offline recovery key. Existing copies still require the original
-  credential or offline recovery key. Make a fresh copy for verification.
-- If the primary owner has no recovery key, choose **Vault settings** →
-  **Add offline recovery key** and verify the primary credential. Save the key
-  offline, re-enter it, then verify the primary credential again to activate it.
+  open **Vault settings** → **Add backup key**. Verify the primary again, then
+  register a different key or a passkey from a separate provider. This preserves file history and
+  any offline recovery key. Sync existing copies first, then stop sync before
+  adding a key: the header changes. Make a fresh backup and complete its drill;
+  re-enroll other syncing copies from the new header. Existing copies retain
+  their old credentials and header.
+- If the primary owner has no recovery key, sync existing copies and stop sync
+  before choosing **Vault settings** → **Add offline recovery key** and verifying
+  the primary credential. Save the key offline, re-enter it, then verify the
+  primary credential again to activate it.
   Cancelling, locking or minimizing before confirmation discards the proposed
-  key. Unlock again with the primary credential. Make a fresh backup; older copies lack this key.
+  key. Unlock again with the primary credential. The header changes: make a fresh
+  backup and re-enroll other syncing copies. Older copies lack this key.
+  If a second hardware key is enrolled, complete a fresh backup drill for the
+  changed header.
 - **Vault settings** also offers a one-minute idle lock. This choice resets on
   lock. Opening settings does not request credentials. Stop sync and unlock
   again before adding keys.
-- With two keys, verify an offline backup before importing or editing. The app locks before the key swap.
+- With two keys, verify an offline backup for the current header before importing
+  or editing. The app locks before the key swap.
   Verify the copy with the backup key, then unlock the original again. If
   interrupted, use **Verify an existing backup**. Use separate physical media;
   the check establishes distinct directories and cannot prove physical separation.
@@ -134,7 +144,7 @@ Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Rel
   travel in memory as base64 to Rust. Import leaves the original intact.
 - Select a generation to inspect its file names and sizes. Verification checks
   that snapshot locally. Refresh clears the verification indicator. Upload and
-  remote verification status are unknown. Device approval is unavailable.
+  remote verification status are unknown unless separately checked.
 - Select a file for a metadata preview and explicitly export to a new absolute
   path outside the vault. **Export creates plaintext.** The client checks the
   resolved parent directory before export. Use trusted local directories;
@@ -144,8 +154,7 @@ Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Rel
   session and two-way sync. A running CLI command may finish after lock,
   including export. Lock discards late results. The native bridge clears its
   recovery session; in-flight work can still finish. Windows HID removal locks
-  active hardware
-  sessions and cancels pending unlock results. Unrelated HID removals can also
+  active hardware sessions and cancels pending unlock results. Unrelated HID removals can also
   lock the app. Setup deliberately permits the requested token changes.
 
 ## Boundaries
@@ -202,9 +211,22 @@ backup drill, reconnect Drive and approve only the intended peers in the new
 copy. A failed operation can leave a partial directory; retry with a new
 destination.
 
+## Recent vaults
+
+On desktop, **Recent vaults** remembers the last six folders you unlocked.
+Select a folder to fill in its path, then unlock as usual. Failed attempts and
+read-only restores stay off this list. Use the × beside one entry to forget it,
+**Clear history** to empty the list, or turn off **Remember vault folders** to
+clear it and stop saving paths. These controls leave vault files untouched.
+
+Paths are visible while locked and stored as plain text in
+`recent_vaults/history.json` under the user's application support directory.
+The list contains no credentials or file contents. If a save fails the app warns
+that previously saved paths may remain. Mobile uses one app-private vault root.
+
 ## Drive and browser boundaries
 
-Open **Google Drive** under **My files** to connect an account, start two-way sync,
+Open **Google Drive** to connect an account, start two-way sync,
 and check or resume it manually. See [sync](sync.md) for eligibility, full-copy
 enrollment, scheduling and recovery. Sync includes all history, including deleted
 content; it is not a substitute for an independently verified offline backup.

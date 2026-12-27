@@ -25,12 +25,15 @@ inventory independently and reconcile remote objects before relying on them.
 
 ## Native two-way sync (experimental)
 
-On a second supported desktop, register a separate full backup as an owner copy
-using the primary hardware key and the current header fingerprint and sole head ID
-obtained directly from the owner. Registration refuses existing checkpoints. Keep the original backup
-separate and complete the backup drill before editing the new copy.
+On a second supported desktop, use the official backup workflow to create a
+separate full backup, then register it as an owner copy using the primary hardware
+key and the current header fingerprint and sole head ID obtained directly from
+the owner. Registration refuses existing checkpoints. Keep the original backup
+separate. A one-key hardware vault can enroll and sync without a backup drill;
+once a second hardware key is enrolled, complete a fresh drill for the current
+header before using the copy.
 
-In **My files**, open **Google Drive**, connect the same Google account on each
+Open **Google Drive**, connect the same Google account on each
 enrolled copy and explicitly start two-way sync. The first check runs immediately; use
 **Sync now** to push and pull manually, including on battery. This shares **all
 history**, including deleted content. A hardware authorization opens the session.
@@ -38,8 +41,15 @@ On desktop, automatic checks are attempted after saves and every two minutes whi
 unlocked, when AC power is confirmed. Only Windows currently reports AC power;
 unknown power skips automatic checks. Mobile uses manual checks and requires an
 already enrolled owner copy; registering another owner copy requires desktop
-setup. Eligibility also requires a hardware-unlocked owner, completed backup
-verification, and no blocking edit or review.
+setup. Eligibility also requires a hardware-unlocked owner, any required
+current-header backup drill, and no blocking edit or review. Confirm the selected
+account and exchange the header fingerprint and head ID independently through a
+trusted channel. Drive access does not replace the primary credential: losing it
+without a backup key or offline recovery key permanently prevents unlock.
+
+Before adding either fallback key, sync existing copies and stop sync. Adding a key
+changes the header: make a fresh backup, complete a fresh drill if a second hardware
+key is enrolled, and re-enroll other syncing copies from the new header.
 
 Checks skip busy periods and do not extend the inactivity timer. Lock or stop
 ends the session; an in-flight request may finish. Conflicts or bulk-change
@@ -63,7 +73,8 @@ one 4 MiB plaintext chunk. Large histories require repeated reads and verificati
 Make the first upload manually to bind the Drive account. Session switches allow
 one foreground upload batch and/or a weekly integrity scan on the normal refresh
 following a local edit. Both require AC power at request start, a hardware owner,
-a matching header, a completed backup drill and one current head. Unknown power
+a matching header, any required current-header backup drill and one current head.
+Unknown power
 status skips the work. The upload cannot bind a new account. A failure does not
 undo the local edit. Finish pending transfers manually before editing again;
 queued work for another version blocks publication. Locking ends the opt-in.

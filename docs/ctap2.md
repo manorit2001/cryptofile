@@ -23,11 +23,12 @@ passes the original 32-byte salt unchanged. For legacy WebAuthn slots the flag
 is clear, so Windows applies the PRF transform. Neither path falls back to a
 platform or synced passkey, or to an app-managed PIN prompt.
 
-Android and iOS use NFC; mobile USB is unsupported. Linux does not provide Drive custody.
+Android and iOS use NFC for direct keys; mobile USB is unsupported.
 
-By default insert only the backup key, then replace it with the primary
-when prompted. With [deferred setup](client.md#workflow), register the primary
-first and use it again to authorize adding a backup later. Both require a PIN,
+By default, register the primary key and use it again to authorize
+[adding a backup later](client.md#workflow). If you choose two keys at
+creation, insert only the backup key, then replace it with the primary
+when prompted. Both require a PIN,
 ES256 and the HMAC extension. Registration excludes the first credential on
 the second key. The repository reopens each
 slot before publishing. Save optional offline recovery separately.
@@ -40,15 +41,15 @@ approved hardware run. No configuration value or signature replaces the secret.
 
 ## NFC on Android and iPhone
 
-Use two PIN-enabled, NFC-capable CTAP2 keys with `hmac-secret`. Enable NFC
-before starting the app. For default setup, enter the backup PIN in the native prompt and keep
+Use a PIN-enabled, NFC-capable CTAP2 key with `hmac-secret`. Enable NFC
+before starting the app. For two-key setup, enter the backup PIN and keep
 the backup key in the field through registration and repeat assertions. Move
 it away before presenting the primary key. The new vault uses exactly the
 same RP and slot format as the direct desktop adapter. Native code exchanges
 ISO 7816 APDUs; the shared libfido2 adapter performs the PIN protocol and
 verifies assertions. The app never falls back to a platform passkey.
 
-On mobile, the initial drill verifies the backup key against a separate copy
+On mobile, the two-key drill verifies the backup key against a separate copy
 in app-private storage. It does **not** protect against losing the phone or
 uninstalling the app. Keep a separate off-device backup. The recovery secret,
 if requested, must be stored independently too.

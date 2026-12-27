@@ -1,6 +1,6 @@
 # Cryptofile implementation and handoff plan
 
-Baseline 2026-12-26 · private repository manorit2001/cryptofile · master
+Updated 2026-12-27 · manorit2001/cryptofile · master
 
 ## Start here
 
@@ -17,9 +17,9 @@ stable format. Keep keys, personal data and real vaults outside Git.
 | 0 | Encrypted immutable chunks and corruption tests | Real storage faults and power loss |
 | 1 | File manifests, streaming path transfers, virtual folders, signed encrypted snapshots, immutable history, offline CLI and backup | Large histories, extended metadata, power-loss testing and rollback-resistant checkpoint storage |
 | 2 | Wrapped recovery keys, Windows USB WebAuthn PRF adapter and software fixtures, Windows DPAPI device pairing, signed grants, paired offline restore and key rotation primitives | Physical PRF validation, mobile credential storage, device management UI, revocation and recovery drills on hardware |
-| 3 | Persistent upload/download queue, Windows desktop OAuth, manual upload, remote object checks, local branch selection and pinned history checks | Authenticated remote discovery, background scheduling and live cross-client recovery |
+| 3 | Persistent transfer queue, encrypted Drive announcements, two-way sync while unlocked, conflict review and pinned recovery | Live cross-client authorization, physical recovery and background scheduling |
 | 4 | Ciphertext parity and staged repair, verified backup, retention review and signed scrub timestamps, publication pause | Independent media loss drills, scheduling, review workflow, capacity and power measurements |
-| 5 | Flutter browser, backup-key confirmation, history, restore, verification, note capture, idle lock, Rust FFI and CLI | Native picker and hardware validation, iOS providers, Apple builds, media capture and physical device tests |
+| 5 | Flutter workspace, recent desktop folders, optional backup and recovery enrollment, versioned file edits, idle lock, Rust FFI and CLI | Native picker and hardware validation, iOS providers, Apple builds, media capture and physical device tests |
 
 See [README.md](README.md), [Windows workflow audit](docs/windows-workflow-audit.md)
 and [offline dependency review](docs/dependency-review.md). The earlier preview's
@@ -104,8 +104,12 @@ authentication failure and report missing objects without overwriting files.
   and grants independent access on enrolled devices. PRF outputs and plaintext
   can enter client memory. Minimise lifetime, clear buffers and redact logs.
 - Support independently wrapped keys for a backup YubiKey and offline
-  high-entropy recovery secret. Require a successful recovery drill before
-  real imports. Back up headers and slots separately from the device.
+  high-entropy recovery secret. A primary credential alone allows local edits
+  and Drive sync. Without another credential or an offline recovery key, loss
+  of the primary means permanent loss of access, including to Drive copies.
+  Once a backup key is enrolled, verify a fresh copy before editing or syncing.
+  Keep the recovery drill as a release gate before using real data. Back up
+  headers and slots separately from the device.
   Revoke lost devices, rotate keys for future writes and assess re-encryption
   for existing data. Revocation cannot retract previously copied secrets.
 - Default to locking after five minutes idle, screen lock and backgrounding.
