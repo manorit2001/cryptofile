@@ -104,6 +104,7 @@ void main() {
     expect(calls, isEmpty);
     await tap('New vault');
     expect(find.text('Unlock with primary key'), findsNothing);
+    await tap('Set up two keys now');
     expect(find.text('1. Register your backup key'), findsOneWidget);
     await tap('Open vault');
     await tester.enterText(find.byType(TextField).first, repo);
@@ -152,12 +153,16 @@ void main() {
     await tester.tap(find.text('New vault'));
     await tester.pumpAndSettle();
     expect(find.textContaining('NFC keys'), findsNothing);
-    final create = find.text('Create with two passkeys');
+    final create = find.text('Create with one passkey');
     await tester.ensureVisible(create);
     await tester.pumpAndSettle();
     await tester.tap(create);
     await tester.pumpAndSettle();
-    expect(calls.last, {'op': 'init', 'hardware': 'passkey-only'});
+    expect(calls.last, {
+      'op': 'init',
+      'hardware': 'passkey-only',
+      'defer_backup': true,
+    });
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -180,12 +185,12 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('New vault'));
     await tester.pumpAndSettle();
-    expect(find.text('Create with two passkeys'), findsOneWidget);
+    expect(find.text('Create with one passkey'), findsOneWidget);
     final toggle = find.text('Use the passkey picker');
     await tester.ensureVisible(toggle);
     await tester.tap(toggle);
     await tester.pumpAndSettle();
-    expect(find.text('Create with two security keys'), findsOneWidget);
+    expect(find.text('Create with one security key'), findsOneWidget);
   });
 
   testWidgets('shared capabilities control hardware without settings', (
@@ -341,7 +346,7 @@ void main() {
 
     await tap('New vault');
     await tester.enterText(find.byType(TextField).first, repo);
-    await tap('Set up backup key later');
+    expect(find.text('Set up two keys now'), findsOneWidget);
     await tap('Create with one security key');
     expect(calls.last, {
       'op': 'init',
@@ -362,11 +367,74 @@ void main() {
     await tester.enterText(find.widgetWithText(TextField, 'Note'), 'test');
     await tap('Encrypt note');
     expect(calls.any((c) => c['op'] == 'capture'), isTrue);
+    await tap('Vault settings');
     await tap('Add backup key');
     expect(calls.last, {'op': 'add-backup-key', 'hardware': 'primary'});
     await tap('Unlock with primary key');
     expect(find.text('Create offline backup'), findsOneWidget);
     expect(find.text('Add backup key'), findsNothing);
+  });
+  testWidgets('only primary owners can explicitly add and confirm recovery', (
+    tester,
+  ) async {
+    final calls = <Map<String, Object>>[];
+    var eligible = true;
+    await tester.pumpWidget(
+      VaultApp(
+        root: repo,
+        hardware: true,
+        transport: (_, req) async {
+          calls.add(req);
+          if (req['op'] == 'add-recovery-key') {
+            return {'secret': key, 'header': snapshot, 'proof': 'proof'};
+          }
+          if (req['op'] == 'confirm-recovery-key') {
+            eligible = false;
+            return {'ok': true};
+          }
+          return {'versions': [], 'can_add_recovery': eligible};
+        },
+      ),
+    );
+    Future<void> tap(String text) async {
+      await tester.ensureVisible(find.text(text));
+      await tester.tap(find.text(text));
+      await tester.pumpAndSettle();
+    }
+
+    await tap('Use backup key');
+    await tap('Vault settings');
+    expect(find.text('Add offline recovery key'), findsNothing);
+    await tap('Lock');
+    await tap('Unlock with primary key');
+    await tap('Vault settings');
+    await tap('Lock after 1 minute instead of 5');
+    expect(calls.length, 2);
+    await tap('Add offline recovery key');
+    expect(calls.last, {'op': 'add-recovery-key', 'hardware': 'primary'});
+    expect(find.text(key), findsOneWidget);
+    await tester.enterText(find.byType(TextField).last, snapshot);
+    await tap('Confirm recovery key');
+    expect(find.text('Recovery key does not match.'), findsOneWidget);
+    await tap('Cancel and lock');
+    expect(find.text(key), findsNothing);
+    expect(calls.length, 3);
+    await tap('Unlock with primary key');
+    await tap('Vault settings');
+    await tap('Add offline recovery key');
+    await tester.enterText(find.byType(TextField).last, key);
+    await tap('Confirm recovery key');
+    expect(calls.last, {
+      'op': 'confirm-recovery-key',
+      'hardware': 'primary',
+      'secret': key,
+      'header': snapshot,
+      'proof': 'proof',
+    });
+    expect(find.text(key), findsNothing);
+    await tap('Unlock with primary key');
+    await tap('Vault settings');
+    expect(find.text('Add offline recovery key'), findsNothing);
   });
   testWidgets('drill blocks ingestion and uses only the backup credential', (
     tester,
@@ -427,6 +495,7 @@ void main() {
 
       await tester.enterText(find.byType(TextField).first, repo);
       await press('New vault');
+      await press('Set up two keys now');
       await press('Create with two security keys');
       expect(calls.single, {'op': 'init', 'hardware': 'hardware-only'});
       await press('Unlock with primary key');

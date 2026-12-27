@@ -78,16 +78,25 @@ Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Rel
   independent recovery key must be saved offline immediately. Its confirmation
   checks the slot, then returns to primary unlock. Copies may remain in clipboard
   history. Hardware-only vaults have no software recovery slot.
-- **Set up backup key later** is optional for new security-key and passkey
-  vaults. It allows local imports and edits immediately with one credential.
+- New vaults default to one security key or passkey. Leave **Set up two keys now**
+  off, create the vault, then unlock to import and edit files immediately.
   **Losing that credential without an offline recovery key permanently locks
   you out of your files.** Keep a separate copy of the encrypted vault too.
   Drive sync and peer enrollment stay unavailable until verification.
 - To finish later, unlock the original vault with the primary credential and
-  choose **Add backup key**. Verify the primary again, then register a different
+  open **Vault settings** under **My files** → **Add backup key**. Verify the primary again, then register a different
   key or a passkey from a separate provider. This preserves file history and
   any offline recovery key. Existing copies still require the original
   credential or offline recovery key. Make a fresh copy for verification.
+- If the primary owner has no recovery key, choose **Vault settings** →
+  **Add offline recovery key** and verify the primary credential. Save the key
+  offline, re-enter it, then verify the primary credential again to activate it.
+  Cancelling, locking or minimizing before confirmation discards the proposed
+  key. Unlock again with the primary credential. Make a fresh backup; older copies lack this key.
+- **Vault settings** also offers a one-minute idle lock and, on eligible Windows
+  vaults, two-way Drive sync and automatic uploads. These choices reset on lock.
+  Opening settings does not request credentials. Stop sync and unlock again
+  before adding keys.
 - With two keys, verify an offline backup before importing or editing. The app locks before the key swap.
   Verify the copy with the backup key, then unlock the original again. If
   interrupted, use **Verify an existing backup**. Use separate physical media;

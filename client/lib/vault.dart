@@ -9,6 +9,8 @@ bool get supported =>
     (Platform.isWindows || Platform.isLinux) && p.isAbsolute(executable);
 bool validKey(String s) => RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(s);
 
+typedef RecoverySetup = ({String secret, String header, String proof});
+
 typedef Entry = ({String name, int size});
 typedef Version = ({
   String snapshot,
@@ -119,7 +121,10 @@ class Vault {
         'secret': secret,
       ...fields,
     });
-    if (op != 'list' && op != 'unlock' && result['ok'] != true) {
+    if (op != 'list' &&
+        op != 'unlock' &&
+        op != 'add-recovery-key' &&
+        result['ok'] != true) {
       throw const VaultError();
     }
     return result;
@@ -129,7 +134,31 @@ class Vault {
     await _request('add-backup-key', 'primary', {});
   }
 
-  bool needsBackupKey = false;
+  Future<RecoverySetup> addRecoveryKey() async {
+    final result = await _request('add-recovery-key', 'primary', {});
+    final value = result['secret'],
+        header = result['header'],
+        proof = result['proof'];
+    if (value is! String ||
+        !validKey(value) ||
+        header is! String ||
+        !validKey(header) ||
+        proof is! String ||
+        proof.isEmpty) {
+      throw const VaultError();
+    }
+    return (secret: value, header: header, proof: proof);
+  }
+
+  Future<void> confirmRecoveryKey(String key, RecoverySetup setup) async {
+    await _request('confirm-recovery-key', 'primary', {
+      'secret': key,
+      'header': setup.header,
+      'proof': setup.proof,
+    });
+  }
+
+  bool needsBackupKey = false, canAddRecovery = false;
   bool needsDrill = false, recoveryOnly = false, driveConfigured = false;
   Future<void> backup(String secret, String path) async {
     await _request('backup', secret, {'path': path});
@@ -165,6 +194,7 @@ class Vault {
     scrubDue = result['scrubDue'] == true;
     header = result['header'] as String?;
     driveConfigured = result['driveConfigured'] == true;
+    canAddRecovery = result['can_add_recovery'] == true;
     needsBackupKey = result['needsBackupKey'] == true;
     needsDrill = result['needsDrill'] == true;
     recoveryOnly = result['recoveryOnly'] == true;

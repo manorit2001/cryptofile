@@ -123,6 +123,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   static const oauth = MethodChannel('cryptofile/oauth');
   Map<String, dynamic>? review;
   String? confirmBranch;
+  RecoverySetup? recoverySetup;
   String? pending, secret, ownerPin, pairingOutput, confirmation;
   bool scrubDue = false, autoScrub = false, autoUpload = false;
   String? maintenanceMessage;
@@ -184,7 +185,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
   }
 
-  bool deferBackup = false, needsBackupKey = false;
+  bool deferBackup = true, needsBackupKey = false, canAddRecovery = false;
   bool needsDrill = false, offlineRestore = false, recoveryOnly = false;
   final backupPath = TextEditingController();
   String message = '';
@@ -388,8 +389,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     replicaTimer = null;
     replicaStatus = null;
     timer?.cancel();
+    recoverySetup = null;
     pending = secret = verified = null;
-    deferBackup = needsBackupKey = false;
+    deferBackup = true;
+    canAddRecovery = needsBackupKey = false;
     awaitingDrill = recoveryOnly = needsDrill = false;
     verifiedBytes = null;
     parity = 0;
@@ -515,6 +518,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       return;
     }
     final session = vault;
+    final setup = recoverySetup;
+    if (setup != null) {
+      recoverySetup = null;
+      pending = null;
+      hardwarePending = false;
+      key.clear();
+      await session.confirmRecoveryKey(candidate, setup);
+      if (mounted && token == epoch) {
+        message =
+            'Recovery key added. Unlock with your primary key and make a fresh backup.';
+      }
+      return;
+    }
     final maintenance =
         Platform.isWindows &&
         afterWrite &&
@@ -590,6 +606,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     scrubDue = session.scrubDue;
     driveConfigured = session.driveConfigured;
     needsBackupKey = session.needsBackupKey;
+    canAddRecovery = session.canAddRecovery;
     needsDrill = session.needsDrill;
     recoveryOnly = session.recoveryOnly;
     secret = session.handle ?? candidate;
@@ -893,8 +910,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             selected: {creating},
             onSelectionChanged: (choice) => setState(() {
               creating = choice.single;
-              recovering = offlineRestore = offlineRecovery = deferBackup =
-                  false;
+              recovering = offlineRestore = offlineRecovery = false;
+              deferBackup = true;
               key.clear();
               message = '';
             }),
@@ -935,12 +952,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text('Set up backup key later'),
+            title: const Text('Set up two keys now'),
             subtitle: const Text(
-              'Use files with one key. If you lose it without an offline recovery key, your files are permanently lost.',
+              'Start with one key and add a backup later in Vault settings. If you lose it without an offline recovery key, your files are permanently lost.',
             ),
-            value: deferBackup,
-            onChanged: (v) => setState(() => deferBackup = v),
+            value: !deferBackup,
+            onChanged: (v) => setState(() => deferBackup = !v),
           ),
           if (deferBackup) ...[
             Text(
@@ -1090,6 +1107,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ],
       ] else ...[
         heading('Save your recovery key'),
+        if (recoverySetup != null)
+          const Text(
+            'This key is inactive until you confirm it with your primary credential. Cancel before confirmation to discard it.',
+          ),
         const Text(
           'Save this recovery key offline, then enter it below to confirm. Locking or minimizing hides the key here. Copies may remain in clipboard history.',
         ),
@@ -1114,6 +1135,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
         ),
       ],
+      if (recoverySetup != null)
+        TextButton(onPressed: lock, child: const Text('Cancel and lock')),
       if (!creating && pending == null && !justCreated) ...[
         if (Platform.isAndroid) ...[
           const Text(
@@ -1217,6 +1240,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     final target = restore;
     final writable = !needsDrill && !offlineRestore && !recoveryOnly;
     final conflict = versions.where((v) => v.head).length > 1;
+    final canManageKeys =
+        writable &&
+        secret == 'primary' &&
+        target == null &&
+        adding == null &&
+        incoming == null &&
+        replicaTimer == null;
     final backup = <Widget>[
       if ((widget.hardware || hardwareAvailable == true || passkeyAvailable) &&
           !offlineRestore &&
@@ -1275,34 +1305,236 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         widget.root == null ? repo.text : 'On this device',
         style: Theme.of(context).textTheme.bodySmall,
       ),
-      if (needsBackupKey &&
-          writable &&
-          target == null &&
-          adding == null &&
-          incoming == null) ...[
+      if (canManageKeys && needsBackupKey)
         const Text(
           'No backup key. If you lose your primary key without an offline recovery key, your files are permanently lost.',
         ),
-        const Text(
-          'To add a backup key, verify your primary key again, then register a different key. For passkeys, use a separate provider. You’ll need to verify a new backup before editing again.',
-        ),
-        OutlinedButton(
-          onPressed: () {
-            // Lock before the key swap so device removal cannot cancel enrollment.
-            final root = repo.text;
-            lock();
-            repo.text = root;
-            run((t) async {
-              await vault.addBackupKey();
-              if (mounted && t == epoch) {
-                message =
-                    'Backup key registered. Unlock with the primary key to make and verify a backup.';
+      ExpansionTile(
+        title: const Text('Vault settings'),
+        leading: const Icon(Icons.settings),
+        subtitle: const Text('Keys, lock, sync and maintenance'),
+        initiallyExpanded: review != null || pairingOpen,
+        children: [
+          if (canManageKeys && needsBackupKey) ...[
+            const Text(
+              'To add a backup key, verify your primary key again, then register a different key. For passkeys, use a separate provider. You’ll need to verify a new backup before editing again.',
+            ),
+            OutlinedButton(
+              onPressed: () {
+                // Lock before the key swap so device removal cannot cancel enrollment.
+                final root = repo.text;
+                lock();
+                repo.text = root;
+                run((t) async {
+                  await vault.addBackupKey();
+                  if (mounted && t == epoch) {
+                    message =
+                        'Backup key registered. Unlock with the primary key to make and verify a backup.';
+                  }
+                });
+              },
+              child: const Text('Add backup key'),
+            ),
+          ],
+          if (canManageKeys && canAddRecovery) ...[
+            const Text(
+              'Verify your primary key to generate a recovery key. Anyone with it can open your vault. Save it offline and make a fresh backup.',
+            ),
+            OutlinedButton(
+              onPressed: () {
+                final root = repo.text;
+                lock();
+                repo.text = root;
+                run((t) async {
+                  final result = await vault.addRecoveryKey();
+                  if (!mounted || t != epoch) return;
+                  recoverySetup = result;
+                  pending = result.secret;
+                  hardwarePending = true;
+                  arm();
+                });
+              },
+              child: const Text('Add offline recovery key'),
+            ),
+          ],
+          SwitchListTile(
+            title: const Text('Lock after 1 minute instead of 5'),
+            value: shortLock,
+            onChanged: (value) => setState(() {
+              shortLock = value;
+              arm();
+            }),
+          ),
+          if (writable && !needsBackupKey && driveReady) ...[
+            if (Platform.isWindows &&
+                ownerPin != null &&
+                !conflict &&
+                replicaTimer == null)
+              OutlinedButton(
+                onPressed: () => run(startReplica),
+                child: const Text('Start two-way sync while unlocked'),
+              ),
+            if (replicaTimer != null) ...[
+              Text(replicaStatus ?? 'Checking Drive…'),
+              OutlinedButton(
+                onPressed: () => endReplica('Sync stopped. Vault locked.'),
+                child: const Text('Stop sync and lock'),
+              ),
+            ],
+            if (Platform.isWindows)
+              SwitchListTile(
+                title: const Text(
+                  'Automatically upload current head after local edits',
+                ),
+                subtitle: const Text(
+                  'Upload manually first to bind your Google account. While unlocked on AC power, upload up to 64 objects per edit. Resume pending uploads manually.',
+                ),
+                value: autoUpload,
+                onChanged: replicaTimer != null
+                    ? null
+                    : (value) => setState(() => autoUpload = value),
+              ),
+          ],
+          OutlinedButton(
+            onPressed: () => run((token) async {
+              final report = await vault.scrub(secret!);
+              if (mounted && token == epoch) {
+                review = null;
+                scrubDue = false;
+                message = report;
               }
-            });
-          },
-          child: const Text('Add backup key'),
-        ),
-      ],
+            }),
+            child: const Text('Check all local snapshots and parity'),
+          ),
+          if (writable)
+            ExpansionTile(
+              initiallyExpanded: review != null,
+              title: const Text('Maintenance and retention'),
+              children: [
+                if (Platform.isWindows && !needsBackupKey)
+                  SwitchListTile(
+                    title: const Text('Automatic weekly integrity check'),
+                    subtitle: const Text(
+                      'Only while unlocked and on AC power, after local edits.',
+                    ),
+                    value: autoScrub,
+                    onChanged: (value) => setState(() => autoScrub = value),
+                  ),
+                OutlinedButton(
+                  onPressed: () => run((t) async {
+                    final r = await vault.review(secret!);
+                    if (mounted && t == epoch) review = r;
+                  }),
+                  child: const Text('Review local protection'),
+                ),
+                if (review case final r?) ...[
+                  Text(
+                    r['due'] == true
+                        ? 'Weekly integrity check due.'
+                        : 'Integrity check recorded within the past week.',
+                  ),
+                  Text(
+                    "${(r['layouts'] as List).length} parity layouts. Suggested versions to keep (nothing is deleted):",
+                  ),
+                  for (final v in versions)
+                    if (v.head || (r['targets'] as List).contains(v.snapshot))
+                      TextButton(
+                        onPressed: () => setState(() {
+                          selected = v;
+                          inventoryPin = null;
+                          restore = null;
+                          confirmBranch = null;
+                          path.clear();
+                        }),
+                        child: Text(
+                          'View version ${v.generation} • ${v.snapshot.substring(0, 8)}',
+                        ),
+                      ),
+                  if ((r['layouts'] as List).isNotEmpty) ...[
+                    input(stage, 'New repair directory outside vault'),
+                    OutlinedButton(
+                      onPressed: () => run((t) async {
+                        final count = await vault.stageRepair(
+                          secret!,
+                          stage.text,
+                        );
+                        if (mounted && t == epoch) {
+                          message =
+                              'Reconstructed $count encrypted layouts. Original files unchanged.';
+                        }
+                      }),
+                      child: const Text('Stage encrypted repairs'),
+                    ),
+                  ],
+                ],
+              ],
+            ),
+          if (Platform.isWindows &&
+              writable &&
+              !needsBackupKey &&
+              ownerPin != null &&
+              !conflict &&
+              versions.where((v) => v.head).length == 1 &&
+              version != null &&
+              version.head)
+            ExpansionTile(
+              title: const Text('Revoke all peer grants'),
+              children: [
+                input(
+                  rotationPath,
+                  'New absolute vault directory (must not exist)',
+                ),
+                OutlinedButton(
+                  onPressed: () => run((token) async {
+                    final destination = rotationPath.text.trim();
+                    if (!p.isAbsolute(destination)) {
+                      message =
+                          'Enter an absolute path for the new vault directory.';
+                      return;
+                    }
+                    final confirmed = await showDialog<bool>(
+                      context: context,
+                      builder: (context) => AlertDialog(
+                        scrollable: true,
+                        title: const Text('Create a new vault copy?'),
+                        content: const Text(
+                          'The old directory and its history remain readable by existing peers. Stop using the old directory for writes. The new copy contains only current files, using the same hardware keys and optional recovery. You must complete a fresh backup drill, reconnect Drive, and reapprove devices.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(context, false),
+                            child: const Text('Cancel'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(context, true),
+                            child: const Text('I understand, create copy'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirmed != true || !mounted || token != epoch) return;
+                    await vault.rotate(
+                      secret!,
+                      version,
+                      destination,
+                      ownerPin!,
+                    );
+                    if (!mounted || token != epoch) return;
+                    lock();
+                    setState(() {
+                      repo.text = destination;
+                      message =
+                          'New vault copy created. Unlock it and complete a fresh backup drill.';
+                    });
+                  }),
+                  child: const Text('Revoke grants by creating a new copy'),
+                ),
+              ],
+            ),
+          if (writable && !needsBackupKey && ownerPin != null)
+            pairing(owner: true),
+        ],
+      ),
       if (maintenanceMessage != null) Text(maintenanceMessage!),
       if (recoveryOnly)
         const Text(
@@ -1696,34 +1928,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   ? 'Connect in your browser. Upload keeps local data. Drive authorization lasts only until the vault locks. Manage Google permissions separately.'
                   : 'Connect in your browser. Upload keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
             ),
-            if (Platform.isWindows &&
-                ownerPin != null &&
-                !conflict &&
-                replicaTimer == null)
-              OutlinedButton(
-                onPressed: () => run(startReplica),
-                child: const Text('Start two-way sync while unlocked'),
-              ),
-            if (replicaTimer != null) ...[
-              Text(replicaStatus ?? 'Checking Drive…'),
-              OutlinedButton(
-                onPressed: () => endReplica('Sync stopped. Vault locked.'),
-                child: const Text('Stop sync and lock'),
-              ),
-            ],
-            if (Platform.isWindows)
-              SwitchListTile(
-                title: const Text(
-                  'Automatically upload current head after local edits',
-                ),
-                subtitle: const Text(
-                  'Upload manually first to bind your Google account. While unlocked on AC power, upload up to 64 objects per edit. Resume pending uploads manually.',
-                ),
-                value: autoUpload,
-                onChanged: replicaTimer != null
-                    ? null
-                    : (value) => setState(() => autoUpload = value),
-              ),
             OutlinedButton(
               onPressed: () => run((t) async {
                 if (mobileOAuth) {
@@ -1831,158 +2035,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         const Text(
           'Weekly integrity check due. Open Vault settings to run it.',
         ),
-      ExpansionTile(
-        title: const Text('Vault settings'),
-        initiallyExpanded: review != null || pairingOpen,
-        children: [
-          SwitchListTile(
-            title: const Text('Lock after 1 minute instead of 5'),
-            value: shortLock,
-            onChanged: (value) => setState(() {
-              shortLock = value;
-              arm();
-            }),
-          ),
-          OutlinedButton(
-            onPressed: () => run((token) async {
-              final report = await vault.scrub(secret!);
-              if (mounted && token == epoch) {
-                review = null;
-                scrubDue = false;
-                message = report;
-              }
-            }),
-            child: const Text('Check all local snapshots and parity'),
-          ),
-          if (writable)
-            ExpansionTile(
-              initiallyExpanded: review != null,
-              title: const Text('Maintenance and retention'),
-              children: [
-                if (Platform.isWindows && !needsBackupKey)
-                  SwitchListTile(
-                    title: const Text('Automatic weekly integrity check'),
-                    subtitle: const Text(
-                      'Only while unlocked and on AC power, after local edits.',
-                    ),
-                    value: autoScrub,
-                    onChanged: (value) => setState(() => autoScrub = value),
-                  ),
-                OutlinedButton(
-                  onPressed: () => run((t) async {
-                    final r = await vault.review(secret!);
-                    if (mounted && t == epoch) review = r;
-                  }),
-                  child: const Text('Review local protection'),
-                ),
-                if (review case final r?) ...[
-                  Text(
-                    r['due'] == true
-                        ? 'Weekly integrity check due.'
-                        : 'Integrity check recorded within the past week.',
-                  ),
-                  Text(
-                    "${(r['layouts'] as List).length} parity layouts. Suggested versions to keep (nothing is deleted):",
-                  ),
-                  for (final v in versions)
-                    if (v.head || (r['targets'] as List).contains(v.snapshot))
-                      TextButton(
-                        onPressed: () => setState(() {
-                          selected = v;
-                          inventoryPin = null;
-                          restore = null;
-                          confirmBranch = null;
-                          path.clear();
-                        }),
-                        child: Text(
-                          'View version ${v.generation} • ${v.snapshot.substring(0, 8)}',
-                        ),
-                      ),
-                  if ((r['layouts'] as List).isNotEmpty) ...[
-                    input(stage, 'New repair directory outside vault'),
-                    OutlinedButton(
-                      onPressed: () => run((t) async {
-                        final count = await vault.stageRepair(
-                          secret!,
-                          stage.text,
-                        );
-                        if (mounted && t == epoch) {
-                          message =
-                              'Reconstructed $count encrypted layouts. Original files unchanged.';
-                        }
-                      }),
-                      child: const Text('Stage encrypted repairs'),
-                    ),
-                  ],
-                ],
-              ],
-            ),
-          if (Platform.isWindows &&
-              writable &&
-              !needsBackupKey &&
-              ownerPin != null &&
-              !conflict &&
-              versions.where((v) => v.head).length == 1 &&
-              version != null &&
-              version.head)
-            ExpansionTile(
-              title: const Text('Revoke all peer grants'),
-              children: [
-                input(
-                  rotationPath,
-                  'New absolute vault directory (must not exist)',
-                ),
-                OutlinedButton(
-                  onPressed: () => run((token) async {
-                    final destination = rotationPath.text.trim();
-                    if (!p.isAbsolute(destination)) {
-                      message =
-                          'Enter an absolute path for the new vault directory.';
-                      return;
-                    }
-                    final confirmed = await showDialog<bool>(
-                      context: context,
-                      builder: (context) => AlertDialog(
-                        scrollable: true,
-                        title: const Text('Create a new vault copy?'),
-                        content: const Text(
-                          'The old directory and its history remain readable by existing peers. Stop using the old directory for writes. The new copy contains only current files, using the same hardware keys and optional recovery. You must complete a fresh backup drill, reconnect Drive, and reapprove devices.',
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(context, false),
-                            child: const Text('Cancel'),
-                          ),
-                          FilledButton(
-                            onPressed: () => Navigator.pop(context, true),
-                            child: const Text('I understand, create copy'),
-                          ),
-                        ],
-                      ),
-                    );
-                    if (confirmed != true || !mounted || token != epoch) return;
-                    await vault.rotate(
-                      secret!,
-                      version,
-                      destination,
-                      ownerPin!,
-                    );
-                    if (!mounted || token != epoch) return;
-                    lock();
-                    setState(() {
-                      repo.text = destination;
-                      message =
-                          'New vault copy created. Unlock it and complete a fresh backup drill.';
-                    });
-                  }),
-                  child: const Text('Revoke grants by creating a new copy'),
-                ),
-              ],
-            ),
-          if (writable && !needsBackupKey && ownerPin != null)
-            pairing(owner: true),
-        ],
-      ),
     ];
   }
 
