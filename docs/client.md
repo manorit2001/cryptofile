@@ -49,7 +49,7 @@ flutter run --release -d linux --dart-define="VAULT_LIBRARY=$lib"
 The Windows job in `.github/workflows/check.yml` builds the Rust workspace,
 builds Flutter and stages `vault_bridge.dll` and `vault.exe` alongside
 `cryptofile.exe`. It tests an extracted archive, including startup, resize and
-both transports. Private pushes to `preview/windows-desktop`
+both transports. Pushes to `preview/windows-desktop`
 produce an unsigned archive. Keep the extracted folder together. The app
 requires the Microsoft Visual C++ x64 runtime.
 

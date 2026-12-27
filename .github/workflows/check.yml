@@ -101,7 +101,7 @@ jobs:
           & ..\.github\scripts\check-windows.ps1 -Directory $dir
           flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true "--dart-define=VAULT_CLI=$dir\vault.exe" "--dart-define=VAULT_LIBRARY=$dir\vault_bridge.dll"
       - uses: actions/upload-artifact@v6
-        if: github.event_name == 'push' && github.ref == 'refs/heads/preview/windows-desktop' && github.event.repository.private == true
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview/windows-desktop'
         with:
           name: cryptofile-windows-x64
           # upload-artifact creates the download ZIP itself.

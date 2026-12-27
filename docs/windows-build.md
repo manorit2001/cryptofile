@@ -4,7 +4,7 @@ This produces the same portable layout as the Windows CI build, not a signed or 
 
 On Windows x64, prepare the repository, Rust toolchain and cached dependencies, Flutter 3.50.4 and its Windows desktop artifacts, Visual Studio C++ tools and Windows SDK, and the Flutter package configuration in `client/.dart_tool` beforehand. Preparation is separate from this script; Cargo runs with `--offline`, Flutter resolves packages with `--offline --enforce-lockfile`, and the build runs with `--no-pub`. Flutter can still attempt to fetch missing SDK artifacts: disconnect the machine from the network if an offline build is required, and prepare its cache beforehand.
 
-No credentials are required to build. Successful pushes to the private
+No credentials are required to build. Successful pushes to the
 `preview/windows-desktop` branch produce a seven-day Actions artifact.
 The publisher supplies `CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID` as an Actions
 repository variable or local build environment variable. See [OAuth](oauth.md).
