@@ -57,6 +57,7 @@ jobs:
     needs: [verify, flutter]
     runs-on: windows-2022
     env:
+      CRYPTOFILE_PASSKEY_RP: ${{ vars.CRYPTOFILE_PASSKEY_RP }}
       CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID }}
     steps:
       - uses: actions/checkout@v6
@@ -78,11 +79,11 @@ jobs:
       - name: Run the Windows desktop app against the release DLL
         working-directory: client
         timeout-minutes: 12
-        run: flutter test --no-pub -d windows integration_test/native_test.dart "--dart-define=VAULT_LIBRARY=$env:GITHUB_WORKSPACE\target\release\vault_bridge.dll"
+        run: flutter test --no-pub -d windows integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example "--dart-define=VAULT_LIBRARY=$env:GITHUB_WORKSPACE\target\release\vault_bridge.dll"
       - name: Build portable Windows preview
         working-directory: client
         run: |
-          flutter build windows --release --no-pub
+          flutter build windows --release --no-pub "--dart-define=CRYPTOFILE_PASSKEY_RP=$env:CRYPTOFILE_PASSKEY_RP"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($file in 'vault_bridge.dll','vault.exe') {
             Copy-Item "..\target\release\$file" build\windows\x64\runner\Release

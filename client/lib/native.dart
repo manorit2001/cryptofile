@@ -58,7 +58,8 @@ typedef _Notify = Void Function(Uint64, Pointer<Utf8>);
 typedef _Prompt = (String, String, int);
 
 Future<String?> _origin() async {
-  if (_rp.isEmpty || Platform.isWindows) return null;
+  if (_rp.isEmpty) return null;
+  if (Platform.isWindows) return 'https://$_rp';
   if (Platform.isLinux) {
     if (!kDebugMode || _rp != 'localhost' || !await _browser.available()) {
       return null;

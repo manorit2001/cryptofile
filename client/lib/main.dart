@@ -105,7 +105,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       stage = TextEditingController(),
       rotationPath = TextEditingController(),
       note = TextEditingController();
-  bool passkeyAvailable = false, usePasskeys = false;
+  bool passkeyAvailable = false, usePasskeys = true;
   bool? hardwareAvailable,
       enrollmentAvailable,
       driveAvailable,
@@ -420,7 +420,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
     repo.text = widget.root ?? '';
     adding = null;
-    creating = recovering = justCreated = usePasskeys = false;
+    creating = recovering = justCreated = false;
+    usePasskeys = true;
     shortLock = offlineRecovery = hardwarePending = offlineRestore = false;
     message = busy
         ? 'Locked. The outstanding operation may still finish.'
@@ -481,7 +482,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             : awaitingDrill
             ? 'Could not verify the backup. Check the backup folder and use the backup security key.'
             : secret == null && unlockingHardware
-            ? 'Could not unlock. Check the vault folder, connect the matching security key and follow the PIN prompt.'
+            ? passkeyAvailable
+                  ? 'Could not unlock. Check the vault folder and choose the matching credential in the prompt.'
+                  : 'Could not unlock. Check the vault folder, connect the matching security key and follow the PIN prompt.'
             : 'Operation failed. Check the key, vault, and file paths. Refresh before retrying.';
       }
     } finally {
@@ -828,6 +831,30 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     run(action);
   }
 
+  String get pickerHint {
+    if (Platform.isLinux) {
+      return passkeyAvailable
+          ? 'This Linux debug build opens the browser for passkeys.'
+          : 'This Linux build has no system passkey picker. Browser passkeys are available in debug builds only.';
+    }
+    if (passkeyAvailable) {
+      if (Platform.isIOS || Platform.isMacOS) {
+        return 'Choose a platform passkey in the Apple prompt. Your provider must support PRF. External keys use a separate flow where available.';
+      }
+      return 'Choose a provider in the system prompt. Available options depend on your device. Vaults require passkey PRF support.';
+    }
+    if (const String.fromEnvironment('CRYPTOFILE_PASSKEY_RP').isEmpty) {
+      return 'The system passkey picker is unavailable because this build has no passkey domain.';
+    }
+    if (Platform.isWindows) {
+      return 'Passkeys require Windows WebAuthn API 6 or later.';
+    }
+    if (Platform.isAndroid) {
+      return 'Passkeys require Android 14 or later and a configured app signing identity.';
+    }
+    return 'Passkeys require iOS 18 or macOS 15 or later and a signed app with an associated domain.';
+  }
+
   List<Widget> onboarding() {
     final hardware =
         widget.hardware || hardwareAvailable == true || passkeyAvailable;
@@ -894,11 +921,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           const Text(
             'Stored privately on this device. Uninstalling the app deletes local files.',
           ),
+        if (widget.runtimeConfig && !justCreated) Text(pickerHint),
         if (creating && canCreate && hardware) ...[
           if (passkeyAvailable && enrollmentAvailable == true)
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('Use passkeys instead of security keys'),
+              title: const Text('Use the passkey picker'),
+              subtitle: const Text(
+                'Turn off to require a direct security key.',
+              ),
               value: usePasskeys,
               onChanged: (v) => setState(() => usePasskeys = v),
             ),
@@ -1008,7 +1039,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               const Text(
                 'Your vault determines which credential to use. Follow the system or browser prompt.',
               ),
-            if (Platform.isWindows)
+            if (Platform.isWindows && !passkeyAvailable)
               const Text(
                 'Use your USB security key. Enter its PIN only in Windows Security.',
               ),
@@ -1193,8 +1224,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         if (needsDrill)
           Text(
             nfc
-                ? 'Before importing, verify the backup key on a local copy. Uninstalling deletes both copies. Keep a separate off-device backup.'
-                : 'Choose a new folder on a separate drive. Keep your primary key connected until the copy is complete.',
+                ? 'Before editing, verify the backup key on a local copy. Uninstalling deletes both copies. Keep a separate off-device backup.'
+                : 'Choose a new folder on a separate drive. Use your primary credential when prompted.',
           ),
         if (!nfc || !needsDrill)
           folder(

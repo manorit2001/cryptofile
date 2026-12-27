@@ -17,8 +17,8 @@ The Linux PIN prompt requires an attached terminal and `/usr/bin/systemd-ask-pas
 
 Windows uses Windows Security for both registration and assertions. Only enter
 the key PIN in the system prompt. Cryptofile gives key-switch instructions but
-never requests the PIN. The native API requires user verification and an external
-USB key. For raw slots, `WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG`
+never requests the PIN. Direct mode requires user verification and an external USB key.
+[Passkey mode](passkeys.md) lets Windows select a provider. For raw slots, `WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG`
 passes the original 32-byte salt unchanged. For legacy WebAuthn slots the flag
 is clear, so Windows applies the PRF transform. Neither path falls back to a
 platform or synced passkey, or to an app-managed PIN prompt.

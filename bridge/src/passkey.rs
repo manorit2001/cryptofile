@@ -68,7 +68,7 @@ fn cose(v: &Cbor) -> io::Result<Vec<u8>> {
     }
     Ok(out)
 }
-fn auth_data<'a>(bytes: &'a [u8], rp: &str, create: bool) -> io::Result<&'a [u8]> {
+pub(super) fn auth_data<'a>(bytes: &'a [u8], rp: &str, create: bool) -> io::Result<&'a [u8]> {
     if bytes.len() < 37 || bytes.len() > 8192 || bytes[..32] != *hash(rp.as_bytes()).as_ref() {
         return Err(reject());
     }
@@ -78,7 +78,13 @@ fn auth_data<'a>(bytes: &'a [u8], rp: &str, create: bool) -> io::Result<&'a [u8]
     }
     Ok(bytes)
 }
-fn extensions(data: &[u8], offset: usize) -> io::Result<()> {
+pub(super) fn registration_key(data: &[u8], offset: usize) -> io::Result<Vec<u8>> {
+    let mut cursor = Cursor::new(data.get(offset..).ok_or_else(reject)?);
+    let public = cose(&cbor(&mut cursor)?)?;
+    extensions(data, offset + cursor.position() as usize)?;
+    Ok(public)
+}
+pub(super) fn extensions(data: &[u8], offset: usize) -> io::Result<()> {
     if data[32] & 0x80 == 0 {
         if offset != data.len() {
             return Err(reject());
@@ -224,10 +230,7 @@ impl Authenticator for Passkey<'_> {
         {
             return Err(reject());
         }
-        let offset = 55 + id.len();
-        let mut cursor = Cursor::new(&data[offset..]);
-        let public = cose(&cbor(&mut cursor)?)?;
-        extensions(data, offset + cursor.position() as usize)?;
+        let public = registration_key(data, 55 + id.len())?;
         Ok((id, public))
     }
     fn select(&mut self, public: &[u8]) -> io::Result<()> {

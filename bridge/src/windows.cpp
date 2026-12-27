@@ -53,7 +53,7 @@ static DWORD failure(HRESULT hr) {
 
 extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
                                 BYTE* id, DWORD id_len, BYTE* salt, BYTE* user,
-                                BOOL reconnect, BOOL raw_salt, Response* out) {
+                                BOOL backup, BOOL passkey, BOOL raw_salt, Response* out) {
   WebAuthn api;
   if (!api.supported()) return ERROR_NOT_SUPPORTED;
   HWND owner = GetForegroundWindow();
@@ -62,33 +62,36 @@ extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
     return ERROR_CANCELLED;
   WEBAUTHN_CLIENT_DATA client{1, json_len, json, WEBAUTHN_HASH_ALGORITHM_SHA_256};
   WEBAUTHN_CREDENTIAL_EX credential{1, id_len, id, WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY,
-                                    WEBAUTHN_CTAP_TRANSPORT_USB};
+                                    passkey ? 0UL : WEBAUTHN_CTAP_TRANSPORT_USB};
   auto entry = &credential;
   WEBAUTHN_CREDENTIAL_LIST list{1, &entry};
-  const DWORD external = WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM;
+  const DWORD attachment = passkey ? WEBAUTHN_AUTHENTICATOR_ATTACHMENT_ANY
+                                   : WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM;
   const DWORD required = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED;
   DWORD status = ERROR_INVALID_DATA;
   if (user) {
-    if (id_len &&
+    if (!passkey && id_len &&
         MessageBoxW(owner, L"Switch to a different USB security key for registration.",
                     L"Cryptofile security key", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
       return ERROR_CANCELLED;
     WEBAUTHN_RP_ENTITY_INFORMATION site{1, rp, L"Cryptofile", nullptr};
-    WEBAUTHN_USER_ENTITY_INFORMATION person{1, 32, user, L"Cryptofile", nullptr, L"Vault administrator"};
+    const wchar_t* name = backup ? L"Cryptofile backup" : L"Cryptofile primary";
+    WEBAUTHN_USER_ENTITY_INFORMATION person{1, 32, user, name, nullptr, name};
     WEBAUTHN_COSE_CREDENTIAL_PARAMETER es256{1, WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY, -7};
     WEBAUTHN_COSE_CREDENTIAL_PARAMETERS params{1, &es256};
     WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS opt{};
     opt.dwVersion = WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_6;
     opt.dwTimeoutMilliseconds = 60000;
-    opt.dwAuthenticatorAttachment = external;
+    opt.dwAuthenticatorAttachment = attachment;
     opt.dwUserVerificationRequirement = required;
     opt.bEnablePrf = TRUE;
+    opt.bRequireResidentKey = passkey;
     if (id_len) opt.pExcludeCredentialList = &list;
     PWEBAUTHN_CREDENTIAL_ATTESTATION a = nullptr;
     HRESULT hr = api.create(owner, &site, &person, &params, &client, &opt, &a);
     if (SUCCEEDED(hr) && a) {
       if (a->dwVersion < WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_5 ||
-          !a->bPrfEnabled || a->dwUsedTransport != WEBAUTHN_CTAP_TRANSPORT_USB)
+          !a->bPrfEnabled || (!passkey && a->dwUsedTransport != WEBAUTHN_CTAP_TRANSPORT_USB))
         status = ERROR_NOT_SUPPORTED;
       else if (copy_response(out,a->cbAuthenticatorData,a->pbAuthenticatorData,a->cbCredentialId,a->pbCredentialId))
         status = ERROR_SUCCESS;
@@ -96,18 +99,15 @@ extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
     if (a) api.free_attestation(a);
     return FAILED(hr) ? failure(hr) : status;
   }
-  if (reconnect && MessageBoxW(owner, L"Unplug and reconnect the same USB key, then click OK to verify it again.",
-                               L"Cryptofile security key", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
-    return ERROR_CANCELLED;
   WEBAUTHN_HMAC_SECRET_SALT first{32, salt, 0, nullptr};
   WEBAUTHN_HMAC_SECRET_SALT_VALUES values{&first, 0, nullptr};
   WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS opt{};
   opt.dwVersion = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_6;
   opt.dwTimeoutMilliseconds = 60000;
-  opt.dwAuthenticatorAttachment = external;
+  opt.dwAuthenticatorAttachment = attachment;
   opt.dwUserVerificationRequirement = required;
   opt.pAllowCredentialList = &list;
-  // Only legacy WebAuthn vaults use the SDK's PRF salt transform.
+  // Passkeys and legacy WebAuthn slots use the SDK's PRF salt transform.
   if (raw_salt) opt.dwFlags = WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG;
   opt.pHmacSecretSaltValues = &values;
   PWEBAUTHN_ASSERTION a = nullptr;
@@ -116,7 +116,7 @@ extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
     auto result = a->dwVersion >= WEBAUTHN_ASSERTION_VERSION_3 ? a->pHmacSecret : nullptr;
     if (!result || !result->pbFirst || result->cbFirst != 32 ||
         a->dwVersion < WEBAUTHN_ASSERTION_VERSION_4 ||
-        a->dwUsedTransport != WEBAUTHN_CTAP_TRANSPORT_USB) status = ERROR_NOT_SUPPORTED;
+        (!passkey && a->dwUsedTransport != WEBAUTHN_CTAP_TRANSPORT_USB)) status = ERROR_NOT_SUPPORTED;
     else if (a->pbSignature && a->cbSignature && a->cbSignature <= sizeof(out->sig) &&
              copy_response(out,a->cbAuthenticatorData,a->pbAuthenticatorData,a->Credential.cbId,a->Credential.pbId)) {
       memcpy(out->sig,a->pbSignature,a->cbSignature);

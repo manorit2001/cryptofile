@@ -161,6 +161,33 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('system passkeys are preferred when direct keys also work', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      VaultApp(
+        runtimeConfig: true,
+        transport: (_, _) async => {
+          'ok': true,
+          'hardware_available': true,
+          'enrollment_available': true,
+          'passkey_available': true,
+          'drive_available': false,
+          'google_configured': false,
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('New vault'));
+    await tester.pumpAndSettle();
+    expect(find.text('Create with two passkeys'), findsOneWidget);
+    final toggle = find.text('Use the passkey picker');
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.text('Create with two security keys'), findsOneWidget);
+  });
+
   testWidgets('shared capabilities control hardware without settings', (
     tester,
   ) async {
@@ -185,6 +212,9 @@ void main() {
     expect(calls, [
       {'op': 'get-config'},
     ]);
+    if (Platform.isLinux) {
+      expect(find.textContaining('no system passkey picker'), findsOneWidget);
+    }
     expect(find.text('Runtime settings'), findsNothing);
     expect(find.text('Unlock with primary key'), findsOneWidget);
     expect(find.text('Restore from Google Drive recovery kit'), findsOneWidget);

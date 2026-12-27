@@ -36,7 +36,11 @@ void main() {
       expect(await channel.invokeMethod<bool>('available'), isTrue);
     } else if (Platform.isWindows) {
       expectWindowsWebAuthn(config);
-      expect(config['passkey_available'], isNot(true));
+      expect(
+        config['passkey_available'] == true,
+        const String.fromEnvironment('CRYPTOFILE_PASSKEY_RP').isNotEmpty &&
+            config['enrollment_available'] == true,
+      );
     }
   });
 

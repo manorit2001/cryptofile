@@ -12,10 +12,16 @@ successive assertions before its slot is saved. Use independent providers where 
 the same account share a failure mode. Save the optional offline recovery key.
 An interrupted enrollment can leave credentials in the provider. The app
 cannot delete them. Older raw CTAP2 and WebAuthn slots retain their original
-mode. Windows continues to use Windows Security for external keys.
+mode. Configured builds default to passkeys. Direct security keys remain a separate option where supported.
 
 ## Publisher setup
 
+- Windows WebAuthn API 6+: build with `--dart-define=CRYPTOFILE_PASSKEY_RP=<domain>`
+  or use the [packaging settings](windows-build.md). Windows Security selects
+  providers without a USB or external-only filter for passkey vaults. Windows
+  decides whether to offer Hello, a phone or a security key. Providers must
+  support discoverable ES256 credentials, user verification and PRF. Existing
+  direct and legacy USB vaults still require their original keys.
 - Android 14+: publish `/.well-known/assetlinks.json` with
   `delegate_permission/common.get_login_creds`, the application ID and the
   signing certificate's SHA-256 fingerprint. Build with

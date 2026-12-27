@@ -8,6 +8,9 @@ No credentials are required to build. Successful pushes to the private
 `preview/windows-desktop` branch produce a seven-day Actions artifact.
 The publisher supplies `CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID` as an Actions
 repository variable or local build environment variable. See [OAuth](oauth.md).
+For the [native passkey picker](passkeys.md), set `CRYPTOFILE_PASSKEY_RP`
+to the publisher domain in the local packaging environment or Actions repository
+variables. Leave it unset for USB-only enrollment.
 The UI has no RP or Google credentials form. Existing WebAuthn credentials
 retain their original protected RP for unlock. Both packages use the system Windows WebAuthn API (version 6 or later).
 Windows Security handles PIN entry for external USB keys. No separate FIDO SDK,

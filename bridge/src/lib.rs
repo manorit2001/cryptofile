@@ -78,12 +78,12 @@ fn client(
         custody: None,
     };
     #[cfg(windows)]
-    let mut usb = prf::Usb::default();
+    let mut usb = prf::WindowsAuth::default();
     #[cfg(windows)]
-    let mut raw = prf::Usb::ctap2();
+    let mut raw = prf::WindowsAuth::ctap2();
     #[cfg(windows)]
     {
-        if prf::Usb::available() {
+        if prf::WindowsAuth::available() {
             host.webauthn = Some(&mut usb);
             host.direct = Some(&mut raw);
         }
@@ -118,6 +118,17 @@ fn client(
     #[cfg(all(feature = "ctap2", any(target_os = "android", target_os = "ios")))]
     if nfc::available() {
         host.direct = Some(&mut direct);
+    }
+    #[cfg(windows)]
+    if let Some(ref provider) = provider {
+        let mut picker = prf::WindowsAuth::passkey();
+        let passkeys = host.direct.is_some().then_some((
+            provider.rp.as_str(),
+            &mut picker as &mut dyn vault_core::repository::Authenticator,
+        ));
+        return vault_core::client::dispatch_with_passkeys(
+            root, input, host, &base, check, ac, passkeys,
+        );
     }
     if let Some(provider) = provider {
         let mut exchange = |method: &str, options: &str| {

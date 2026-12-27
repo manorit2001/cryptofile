@@ -28,7 +28,7 @@ try {
   try {
     & flutter pub get --offline --enforce-lockfile
     if ($LASTEXITCODE -ne 0) { throw 'Offline Flutter dependency check failed' }
-    & flutter build windows --release --no-pub
+    & flutter build windows --release --no-pub "--dart-define=CRYPTOFILE_PASSKEY_RP=$env:CRYPTOFILE_PASSKEY_RP"
     if ($LASTEXITCODE -ne 0) { throw 'Flutter build failed' }
   } finally { Pop-Location }
   foreach ($file in 'vault.exe', 'vault_bridge.dll') {

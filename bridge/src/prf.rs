@@ -50,26 +50,27 @@ impl Response {
             prf: [0; 32],
         }
     }
-    fn checked(&self, rp: &str, create: bool) -> io::Result<(&[u8], &[u8])> {
+    fn checked(&self, rp: &str, create: bool, mode: PrfMode) -> io::Result<(&[u8], &[u8])> {
         let data = self.auth.get(..self.auth_len as usize).ok_or_else(reject)?;
         let id = self.id.get(..self.id_len as usize).ok_or_else(reject)?;
-        // UP + UV, device-bound (no BE/BS), AT only during creation.
-        if id.is_empty()
-            || data.len() < 37
-            || data[..32] != *hash(rp.as_bytes()).as_ref()
-            || data[32] & 0x5d != if create { 0x45 } else { 5 }
-        {
+        super::passkey::auth_data(data, rp, create)?;
+        // Only passkey vaults allow backup-eligible credentials.
+        if id.is_empty() || (mode != PrfMode::Passkey && data[32] & 0x18 != 0) {
             return Err(reject());
         }
         Ok((data, id))
     }
-    fn registration(&self, rp: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        let (data, id) = self.checked(rp, true)?;
+    fn registration(&self, rp: &str, mode: PrfMode) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let (data, id) = self.checked(rp, true, mode)?;
         if data.len() < 55 + id.len()
             || u16::from_be_bytes([data[53], data[54]]) as usize != id.len()
             || &data[55..55 + id.len()] != id
         {
             return Err(reject());
+        }
+        if mode == PrfMode::Passkey {
+            let public = super::passkey::registration_key(data, 55 + id.len())?;
+            return Ok((id.to_vec(), public));
         }
         // Accept only canonical CTAP2 COSE EC2, ES256, P-256, two 32-byte coordinates.
         let cose = &data[55 + id.len()..];
@@ -91,10 +92,14 @@ impl Response {
         id: &[u8],
         public: &[u8],
         challenge: &[u8; 32],
+        mode: PrfMode,
     ) -> io::Result<Secret> {
-        let (auth, actual) = self.checked(rp, false)?;
+        let (auth, actual) = self.checked(rp, false, mode)?;
         if id != actual || (auth.len() > 37) != (auth[32] & 128 != 0) {
             return Err(reject());
+        }
+        if mode == PrfMode::Passkey {
+            super::passkey::extensions(auth, 37)?;
         }
         let json = client_data(rp, challenge, false)?;
         let signed = [auth, hash(&json).as_ref()].concat();
@@ -121,18 +126,24 @@ mod windows {
             id_len: u32,
             salt: *mut u8,
             user: *mut u8,
-            reconnect: i32,
+            backup: i32,
+            passkey: i32,
             raw_salt: i32,
             out: *mut Response,
         ) -> u32;
     }
     #[derive(Default)]
-    pub struct Usb {
+    pub struct WindowsAuth {
         mode: PrfMode,
         public: Vec<u8>,
-        enrollment: Enrollment,
     }
-    impl Usb {
+    impl WindowsAuth {
+        pub fn passkey() -> Self {
+            Self {
+                mode: PrfMode::Passkey,
+                ..Self::default()
+            }
+        }
         pub fn ctap2() -> Self {
             Self {
                 mode: PrfMode::Ctap2HmacSecret,
@@ -146,7 +157,7 @@ mod windows {
         }
         fn raw_salt(&self, rp: &str) -> io::Result<bool> {
             match self.mode {
-                PrfMode::WebAuthn => Ok(false),
+                PrfMode::WebAuthn | PrfMode::Passkey => Ok(false),
                 PrfMode::Ctap2HmacSecret if rp == CTAP2_RP_ID => Ok(true),
                 _ => Err(reject()),
             }
@@ -154,45 +165,19 @@ mod windows {
     }
     #[test]
     fn salt_transform_depends_on_vault_mode_even_for_identical_rps() {
-        let direct = Usb::ctap2();
+        let direct = WindowsAuth::ctap2();
         assert!(direct.raw_salt(CTAP2_RP_ID).unwrap());
         assert!(direct.raw_salt("other.example").is_err());
-        assert!(!Usb::default().raw_salt(CTAP2_RP_ID).unwrap());
-    }
-    #[derive(Default, PartialEq)]
-    enum Enrollment {
-        #[default]
-        Idle,
-        FirstAssertion,
-        Reconnect,
-    }
-    impl Enrollment {
-        fn verified(&mut self) {
-            *self = match self {
-                Self::FirstAssertion => Self::Reconnect,
-                _ => Self::Idle,
-            };
-        }
-    }
-    #[test]
-    fn reconnect_only_on_second_enrollment_assertion() {
-        let mut state = Enrollment::default();
-        state.verified();
-        assert!(state == Enrollment::Idle);
-        for _ in 0..2 {
-            state = Enrollment::FirstAssertion;
-            state.verified();
-            assert!(state == Enrollment::Reconnect);
-            state.verified();
-            assert!(state == Enrollment::Idle);
-        }
+        assert!(!WindowsAuth::passkey().raw_salt("vault.example").unwrap());
+        assert!(!WindowsAuth::default().raw_salt(CTAP2_RP_ID).unwrap());
     }
     fn call(
         rp: &str,
         id: &[u8],
         challenge: &[u8; 32],
         salt: Option<&[u8; 32]>,
-        reconnect: bool,
+        backup: bool,
+        passkey: bool,
         raw_salt: bool,
     ) -> io::Result<Response> {
         let mut json = client_data(rp, challenge, salt.is_none())?;
@@ -217,7 +202,8 @@ mod windows {
                 id.len() as u32,
                 value.as_mut_ptr(),
                 account,
-                reconnect.into(),
+                backup.into(),
+                passkey.into(),
                 raw_salt.into(),
                 &mut out,
             )
@@ -228,14 +214,28 @@ mod windows {
             _ => Err(reject()),
         }
     }
-    impl Authenticator for Usb {
+    impl Authenticator for WindowsAuth {
         fn register(&mut self, rp: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+            self.register_for(rp, exclude, exclude.is_empty())
+        }
+        fn register_for(
+            &mut self,
+            rp: &str,
+            exclude: &[u8],
+            backup: bool,
+        ) -> io::Result<(Vec<u8>, Vec<u8>)> {
             let mut nonce = [0; 32];
             SystemRandom::new().fill(&mut nonce).map_err(|_| reject())?;
-            let registration =
-                call(rp, exclude, &nonce, None, false, self.raw_salt(rp)?)?.registration(rp)?;
-            self.enrollment = Enrollment::FirstAssertion;
-            Ok(registration)
+            call(
+                rp,
+                exclude,
+                &nonce,
+                None,
+                backup,
+                self.mode == PrfMode::Passkey,
+                self.raw_salt(rp)?,
+            )?
+            .registration(rp, self.mode)
         }
         fn select(&mut self, public: &[u8]) -> io::Result<()> {
             if public.len() != 65 || public[0] != 4 {
@@ -245,7 +245,7 @@ mod windows {
             Ok(())
         }
     }
-    impl VerifiedPrf for Usb {
+    impl VerifiedPrf for WindowsAuth {
         fn mode(&self) -> PrfMode {
             self.mode
         }
@@ -256,16 +256,21 @@ mod windows {
             salt: &[u8; 32],
             challenge: &[u8; 32],
         ) -> io::Result<Secret> {
-            let reconnect = self.enrollment == Enrollment::Reconnect;
-            let response = call(rp, id, challenge, Some(salt), reconnect, self.raw_salt(rp)?)?;
-            let result = response.assertion(rp, id, &self.public, challenge)?;
-            self.enrollment.verified();
-            Ok(result)
+            let response = call(
+                rp,
+                id,
+                challenge,
+                Some(salt),
+                false,
+                self.mode == PrfMode::Passkey,
+                self.raw_salt(rp)?,
+            )?;
+            response.assertion(rp, id, &self.public, challenge, self.mode)
         }
     }
 }
 #[cfg(windows)]
-pub use windows::Usb;
+pub use windows::WindowsAuth;
 
 #[cfg(test)]
 mod tests {
@@ -298,18 +303,38 @@ mod tests {
         r.sig[..sig.as_ref().len()].copy_from_slice(sig.as_ref());
         let public = key.public_key().as_ref();
 
-        assert!(r.assertion(rp, &[7], public, &nonce).is_ok());
-        assert!(r.assertion(rp, &[8], public, &nonce).is_err());
-        assert!(r.assertion(rp, &[7], public, &[8; 32]).is_err());
-        assert!(r.assertion("other.example", &[7], public, &nonce).is_err());
+        assert!(r
+            .assertion(rp, &[7], public, &nonce, PrfMode::Ctap2HmacSecret)
+            .is_ok());
+        assert!(r
+            .assertion(rp, &[8], public, &nonce, PrfMode::Ctap2HmacSecret)
+            .is_err());
+        assert!(r
+            .assertion(rp, &[7], public, &[8; 32], PrfMode::Ctap2HmacSecret)
+            .is_err());
+        assert!(r
+            .assertion(
+                "other.example",
+                &[7],
+                public,
+                &nonce,
+                PrfMode::Ctap2HmacSecret
+            )
+            .is_err());
         r.auth[37 + extension.len() - 1] ^= 1;
-        assert!(r.assertion(rp, &[7], public, &nonce).is_err());
+        assert!(r
+            .assertion(rp, &[7], public, &nonce, PrfMode::Ctap2HmacSecret)
+            .is_err());
         r.auth[37 + extension.len() - 1] ^= 1;
         r.auth[32] &= !0x80;
-        assert!(r.assertion(rp, &[7], public, &nonce).is_err());
+        assert!(r
+            .assertion(rp, &[7], public, &nonce, PrfMode::Ctap2HmacSecret)
+            .is_err());
         r.auth[32] |= 0x80;
         r.auth_len = 37;
-        assert!(r.assertion(rp, &[7], public, &nonce).is_err());
+        assert!(r
+            .assertion(rp, &[7], public, &nonce, PrfMode::Ctap2HmacSecret)
+            .is_err());
     }
     #[test]
     fn signed_assertion_binds_context() {
@@ -338,18 +363,22 @@ mod tests {
         );
         r.auth_len = 133;
         assert!(r
-            .registration(rp)
+            .registration(rp, PrfMode::WebAuthn)
             .is_ok_and(|(id, p)| id == [7] && p == public));
+        r.auth[32] = 0x5d;
+        assert!(r.registration(rp, PrfMode::Passkey).is_ok());
+        assert!(r.registration(rp, PrfMode::WebAuthn).is_err());
+        r.auth[32] = 0x45;
         r.auth[32] |= 128;
-        assert!(r.registration(rp).is_err());
+        assert!(r.registration(rp, PrfMode::WebAuthn).is_err());
         r.auth[133] = 0xa0;
         r.auth_len += 1;
-        assert!(r.registration(rp).is_ok());
+        assert!(r.registration(rp, PrfMode::WebAuthn).is_ok());
         r.auth[55] ^= 1;
-        assert!(r.registration(rp).is_err());
+        assert!(r.registration(rp, PrfMode::WebAuthn).is_err());
         r.auth[55] ^= 1;
         r.auth[60] = 0;
-        assert!(r.registration(rp).is_err());
+        assert!(r.registration(rp, PrfMode::WebAuthn).is_err());
         r.auth_len = 37;
         r.auth[32] = 5;
         let sign = |r: &mut Response, json: &[u8]| {
@@ -361,21 +390,45 @@ mod tests {
         };
         let json = client_data(rp, &nonce, false).unwrap();
         sign(&mut r, &json);
-        assert!(r.assertion(rp, &[7], public, &nonce).is_ok());
-        assert!(r.assertion(rp, &[8], public, &nonce).is_err());
-        assert!(r.assertion(rp, &[7], public, &[8; 32]).is_err());
-        assert!(r.assertion("other.example", &[7], public, &nonce).is_err());
+        assert!(r
+            .assertion(rp, &[7], public, &nonce, PrfMode::WebAuthn)
+            .is_ok());
+        assert!(r
+            .assertion(rp, &[8], public, &nonce, PrfMode::WebAuthn)
+            .is_err());
+        assert!(r
+            .assertion(rp, &[7], public, &[8; 32], PrfMode::WebAuthn)
+            .is_err());
+        assert!(r
+            .assertion("other.example", &[7], public, &nonce, PrfMode::WebAuthn)
+            .is_err());
         r.sig[0] ^= 1;
-        assert!(r.assertion(rp, &[7], public, &nonce).is_err());
+        assert!(r
+            .assertion(rp, &[7], public, &nonce, PrfMode::WebAuthn)
+            .is_err());
         sign(
             &mut r,
             &client_data("other.example", &nonce, false).unwrap(),
         );
-        assert!(r.assertion(rp, &[7], public, &nonce).is_err());
+        assert!(r
+            .assertion(rp, &[7], public, &nonce, PrfMode::WebAuthn)
+            .is_err());
+        for flags in [13, 29] {
+            r.auth[32] = flags;
+            sign(&mut r, &json);
+            assert!(r
+                .assertion(rp, &[7], public, &nonce, PrfMode::Passkey)
+                .is_ok());
+            assert!(r
+                .assertion(rp, &[7], public, &nonce, PrfMode::Ctap2HmacSecret)
+                .is_err());
+        }
         for flags in [1, 4, 13, 21, 69, 133] {
             r.auth[32] = flags;
             sign(&mut r, &json);
-            assert!(r.assertion(rp, &[7], public, &nonce).is_err());
+            assert!(r
+                .assertion(rp, &[7], public, &nonce, PrfMode::WebAuthn)
+                .is_err());
         }
         for bad in ["", "test", "a.example/path", "a.example:443", "127.0.0.1"] {
             assert!(client_data(bad, &nonce, false).is_err())

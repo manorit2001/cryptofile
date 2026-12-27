@@ -49,15 +49,13 @@ flutter run --release -d linux --dart-define="VAULT_LIBRARY=$lib"
 The Windows job in `.github/workflows/check.yml` builds the Rust workspace,
 builds Flutter and stages `vault_bridge.dll` and `vault.exe` alongside
 `cryptofile.exe`. It tests an extracted archive, including startup, resize and
-both transports. Artifact upload requires a manual dispatch, a configured
-`CRYPTOFILE_RP_ID` and `CRYPTOFILE_PREVIEW_SHA` equal to the reviewed commit.
-Keep the entire extracted folder together. The preview is unsigned and needs
-the Microsoft Visual C++ x64 runtime. The old `79fbbd0` build has no PRF support.
+both transports. Private pushes to `preview/windows-desktop`
+produce an unsigned archive. Keep the extracted folder together. The app
+requires the Microsoft Visual C++ x64 runtime.
 
-Set `CRYPTOFILE_RP_ID` **before compiling Rust** only to the approved app-owned
-DNS name. The adapter constructs the exact HTTPS origin from it. No identity
-has been selected. Without one Windows still exposes explicit recovery and
-legacy access. An RP setting alone cannot establish device support.
+Set `CRYPTOFILE_PASSKEY_RP` to an approved publisher domain for the
+[Windows passkey picker](passkeys.md). Keep it stable across builds. Without
+it, new Windows vaults use external USB keys. See [packaging](windows-build.md).
 
 To reproduce from source in PowerShell with the Windows Flutter toolchain:
 
@@ -67,14 +65,15 @@ $bin = (Resolve-Path target/release).Path
 cd client
 flutter pub get --enforce-lockfile
 flutter test --dart-define=REQUIRE_TRANSPORTS=true "--dart-define=VAULT_CLI=$bin\vault.exe" "--dart-define=VAULT_LIBRARY=$bin\vault_bridge.dll"
-flutter build windows --release
+flutter build windows --release "--dart-define=CRYPTOFILE_PASSKEY_RP=$env:CRYPTOFILE_PASSKEY_RP"
 Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Release
 ```
 
 ## Workflow
 
-- Windows creates a new directory with two USB credentials. Register and
-  reconnect the backup first, then the primary. Keep the same RP across builds.
+- When available, the system passkey picker is selected by default. Windows
+  Security controls which providers appear. For two credentials, register
+  and verify the backup first, then the primary.
   Each authenticated hardware request requires an assertion. If selected, the
   independent recovery key must be saved offline immediately. Its confirmation
   checks the slot, then returns to primary unlock. Copies may remain in clipboard

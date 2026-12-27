@@ -34,7 +34,7 @@ pub(super) fn valid(rp: &str, origin: &str) -> bool {
             .strip_prefix("android:apk-key-hash:")
             .is_some_and(|hash| URL_SAFE_NO_PAD.decode(hash).is_ok_and(|v| v.len() == 32));
     }
-    cfg!(any(target_os = "ios", target_os = "macos")) && origin == format!("https://{rp}")
+    cfg!(any(windows, target_os = "ios", target_os = "macos")) && origin == format!("https://{rp}")
 }
 pub(super) fn cancel() {
     if let Ok(mut slot) = PENDING.lock() {
