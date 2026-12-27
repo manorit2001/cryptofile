@@ -493,6 +493,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   bool get passkeys =>
       passkeyAvailable && (usePasskeys || enrollmentAvailable != true);
 
+  String get windowsSetupHint {
+    final steps = deferBackup
+        ? 'Register your key once, then choose the same key twice. The third prompt checks that the key can reopen the vault.'
+        : 'Register the backup key, then choose it twice. Repeat these three steps with the primary key.';
+    return offlineRecovery
+        ? '$steps Choose the primary key once more to add offline recovery.'
+        : steps;
+  }
+
   String credentialError(bool picker) {
     const warning = 'A credential may already have been registered.';
     if (!picker) {
@@ -522,6 +531,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       if (mounted && token == epoch) {
         message = e is VaultError && e.detail.startsWith('restore-drive:')
             ? 'Drive recovery failed. Check the Google client, account, inventory fingerprint and a new destination directory.'
+            : e is VaultError &&
+                  creationPicker != null &&
+                  defaultTargetPlatform == TargetPlatform.windows &&
+                  e.detail.startsWith('init: Interrupted')
+            ? 'Windows verification was cancelled. Setup stopped before saving the vault. A credential may already be registered.'
             : e is VaultError && e.detail.contains('Unsupported')
             ? creationPicker != null
                   ? credentialError(creationPicker)
@@ -1055,8 +1069,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             value: offlineRecovery,
             onChanged: (v) => setState(() => offlineRecovery = v),
           ),
+          if (defaultTargetPlatform == TargetPlatform.windows)
+            Text(windowsSetupHint),
           FilledButton(
             onPressed: () => withLocation((token) async {
+              if (defaultTargetPlatform == TargetPlatform.windows) {
+                setState(() => message = windowsSetupHint);
+              }
               final result = await vault.createHardware(
                 recovery: offlineRecovery,
                 passkey: passkeys,

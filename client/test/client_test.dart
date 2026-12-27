@@ -172,6 +172,7 @@ void main() {
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final attempts = <Object?>[];
+    final cancelled = Completer<Map<String, dynamic>>();
     await tester.pumpWidget(
       VaultApp(
         root: p.absolute('private', 'vault'),
@@ -179,6 +180,7 @@ void main() {
         transport: (_, request) async {
           if (request['op'] == 'init') {
             attempts.add(request['hardware']);
+            if (attempts.length == 3) return cancelled.future;
             throw const VaultError('Unsupported');
           }
           return {
@@ -207,6 +209,8 @@ void main() {
       );
     }
 
+    final steps = find.textContaining('choose the same key twice');
+    expect(steps, findsOneWidget);
     await create('Create with one passkey');
     expect(
       find.textContaining('turn off “Use the passkey picker”'),
@@ -222,7 +226,21 @@ void main() {
     expect(find.textContaining('system passkey picker is off'), findsOneWidget);
     expect(find.textContaining('hmac-secret'), findsOneWidget);
     expect(find.textContaining('passkey PRF'), findsNothing);
-    expect(find.text('Create with one security key'), findsOneWidget);
+    final button = find.text('Create with one security key');
+    await tester.ensureVisible(button);
+    await tester.pumpAndSettle();
+    await tester.tap(button);
+    await tester.pump();
+    expect(steps, findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    cancelled.completeError(const VaultError('init: Interrupted (0)'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Windows verification was cancelled'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('new folder name'), findsNothing);
+    expect(attempts, ['passkey-only', 'hardware-only', 'hardware-only']);
   });
 
   testWidgets('shared capabilities control hardware without settings', (
