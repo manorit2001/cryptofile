@@ -127,6 +127,7 @@ struct Request<'a> {
     header: Option<&'a str>,
     heads: Option<Vec<&'a str>>,
     data: Option<&'a str>,
+    proof: Option<&'a str>,
 }
 struct Session {
     handle: Zeroizing<[u8; 32]>,
@@ -358,10 +359,18 @@ fn dispatch_configured(
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    if [req.hardware, req.secret, req.session]
-        .iter()
-        .flatten()
-        .count()
+    if [
+        req.hardware,
+        if req.op == "confirm-recovery-key" {
+            None
+        } else {
+            req.secret
+        },
+        req.session,
+    ]
+    .iter()
+    .flatten()
+    .count()
         > 1
         || (req.op == "unlock" && req.secret.is_none())
     {
@@ -488,6 +497,30 @@ fn dispatch_configured(
             .take()
             .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))
     };
+    if matches!(req.op, "add-recovery-key" | "confirm-recovery-key") {
+        if req.hardware != Some("primary") || req.session.is_some() {
+            return Err(invalid());
+        }
+        let base = trusted.ok_or_else(invalid)?;
+        let (rp, adapter) = platform()?;
+        if req.op == "add-recovery-key" {
+            if req.secret.is_some() || req.header.is_some() || req.proof.is_some() {
+                return Err(invalid());
+            }
+            let (secret, header, proof) =
+                Repository::prepare_recovery(root, base, rp, adapter, check)?;
+            return Ok(
+                json!({"secret":hex(ObjectId(*secret)),"header":hex(header),"proof":STANDARD.encode(proof)}),
+            );
+        }
+        let secret = key(req.secret.ok_or_else(invalid)?)?;
+        let header = parse_id(req.header.ok_or_else(invalid)?)?;
+        let proof = STANDARD
+            .decode(req.proof.ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        Repository::confirm_recovery(root, base, rp, adapter, &secret, (header, &proof), check)?;
+        return Ok(json!({"ok":true}));
+    }
     if req.op == "add-backup-key" {
         if req.hardware != Some("primary") {
             return Err(invalid());
@@ -721,6 +754,12 @@ fn dispatch_configured(
             let needs_drill =
                 !req.offline_restore && !repo.recovery_only() && repo.needs_drill()?;
             let mut response = json!({"versions":history,"needsDrill":needs_drill,"recoveryOnly":repo.recovery_only()});
+            response["can_add_recovery"] = json!(
+                req.hardware == Some("primary")
+                    && trusted.is_some()
+                    && !req.offline_restore
+                    && repo.can_add_recovery()?
+            );
             if needs_drill && repo.needs_backup_key()? {
                 response["needsBackupKey"] = json!(true);
                 response["needsDrill"] = json!(false);

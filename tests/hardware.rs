@@ -529,6 +529,13 @@ fn passkey_dispatch_is_explicit_and_mode_bound() -> io::Result<()> {
         send(br#"{"op":"list","hardware":"backup"}"#)?["needsDrill"],
         true
     );
+    let prepared = send(br#"{"op":"add-recovery-key","hardware":"primary"}"#)?;
+    let confirmation = serde_json::to_vec(&serde_json::json!({
+        "op":"confirm-recovery-key", "hardware":"primary", "secret":prepared["secret"],
+        "header":prepared["header"], "proof":prepared["proof"]
+    }))?;
+    send(&confirmation)?;
+    assert_eq!(send(list)?["can_add_recovery"], false);
     assert!(direct.challenges.is_empty());
     let old = tmp.path().join("direct");
     let oldpins = tmp.path().join("oldpins");
@@ -619,5 +626,115 @@ fn deferred_backup_preserves_files_recovery_and_checkpoint() -> io::Result<()> {
     run(&mut f, capture)?;
     std::fs::write(header, before)?;
     assert!(run(&mut f, list).is_err());
+    Ok(())
+}
+
+#[test]
+fn later_recovery_requires_confirmation_and_preserves_vault() -> io::Result<()> {
+    use vault_core::client::dispatch;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let base = tmp.path().join("trusted");
+    let mut f = Fixture {
+        direct: true,
+        ..Default::default()
+    };
+    let run =
+        |f: &mut Fixture, input: &[u8]| dispatch(&root, input, Some((CTAP2_RP_ID, f)), Some(&base));
+    run(
+        &mut f,
+        br#"{"op":"init","hardware":"hardware-only","defer_backup":true}"#,
+    )?;
+    run(
+        &mut f,
+        br#"{"op":"capture","name":"x","data":"YQ==","hardware":"primary"}"#,
+    )?;
+    let list = br#"{"op":"list","hardware":"primary"}"#;
+    let state = run(&mut f, list)?;
+    assert_eq!(state["can_add_recovery"], true);
+    let versions = state["versions"].clone();
+    let original = std::fs::read(root.join("header-v2"))?;
+    let prepare = br#"{"op":"add-recovery-key","hardware":"primary"}"#;
+    let abandoned = run(&mut f, prepare)?;
+    assert_eq!(std::fs::read(root.join("header-v2"))?, original);
+    let next = run(&mut f, prepare)?;
+    assert_ne!(abandoned["secret"], next["secret"]);
+    let request = |secret: &serde_json::Value,
+                   header: &serde_json::Value,
+                   proof: &serde_json::Value| {
+        serde_json::to_vec(&serde_json::json!({"op":"confirm-recovery-key", "hardware":"primary", "secret":secret, "header":header, "proof":proof})).unwrap()
+    };
+    assert!(run(
+        &mut f,
+        &request(&abandoned["secret"], &next["header"], &next["proof"])
+    )
+    .is_err());
+    assert!(run(
+        &mut f,
+        &request(
+            &next["secret"],
+            &serde_json::json!("00".repeat(32)),
+            &next["proof"]
+        )
+    )
+    .is_err());
+    assert_eq!(std::fs::read(root.join("header-v2"))?, original);
+    let confirm = request(&next["secret"], &next["header"], &next["proof"]);
+    let pin = std::fs::read_dir(&base)?.next().unwrap()?.path();
+    let saved_pin = std::fs::read(&pin)?;
+    let mut pending: serde_json::Value = serde_json::from_slice(&saved_pin)?;
+    pending["pending"] = true.into();
+    std::fs::write(&pin, serde_json::to_vec(&pending)?)?;
+    assert!(run(&mut f, &confirm).is_err());
+    assert_eq!(std::fs::read(root.join("header-v2"))?, original);
+    std::fs::write(&pin, saved_pin)?;
+    assert!(run(&mut f, br#"{"op":"add-recovery-key","hardware":"backup"}"#).is_err());
+    assert!(run(
+        &mut f,
+        br#"{"op":"add-recovery-key","hardware":"primary","offline_restore":true}"#
+    )
+    .is_err());
+    run(&mut f, &confirm)?;
+    assert!(run(&mut f, &confirm).is_err());
+    assert!(run(&mut f, prepare).is_err());
+    let state = run(&mut f, list)?;
+    assert_eq!(state["can_add_recovery"], false);
+    assert_eq!(state["versions"], versions);
+    assert_eq!(state["needsBackupKey"], true);
+    let secret = vault_core::client::key(next["secret"].as_str().unwrap())?;
+    let id = vault_core::repository::parse_id(versions[0]["snapshot"].as_str().unwrap())?;
+    assert_eq!(Repository::open(&root, &secret)?.restore(id, "x")?, b"a");
+    Ok(())
+}
+
+#[test]
+fn recovery_confirmation_rejects_changed_header() -> io::Result<()> {
+    use vault_core::client::dispatch;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let base = tmp.path().join("trusted");
+    let mut f = Fixture {
+        direct: true,
+        ..Default::default()
+    };
+    let run =
+        |f: &mut Fixture, input: &[u8]| dispatch(&root, input, Some((CTAP2_RP_ID, f)), Some(&base));
+    run(
+        &mut f,
+        br#"{"op":"init","hardware":"hardware-only","defer_backup":true}"#,
+    )?;
+    let prepared = run(&mut f, br#"{"op":"add-recovery-key","hardware":"primary"}"#)?;
+    run(&mut f, br#"{"op":"add-backup-key","hardware":"primary"}"#)?;
+    let before = std::fs::read(root.join("header-v2"))?;
+    let confirm = serde_json::to_vec(&serde_json::json!({
+        "op":"confirm-recovery-key", "hardware":"primary", "secret":prepared["secret"],
+        "header":prepared["header"], "proof":prepared["proof"]
+    }))?;
+    assert!(run(&mut f, &confirm).is_err());
+    assert_eq!(std::fs::read(root.join("header-v2"))?, before);
+    assert_eq!(
+        run(&mut f, br#"{"op":"list","hardware":"primary"}"#)?["can_add_recovery"],
+        true
+    );
     Ok(())
 }

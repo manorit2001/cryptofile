@@ -111,6 +111,121 @@ impl Repository {
         };
         crate::publish_guarded(&pin, |f| f.write_all(&serde_json::to_vec(&value)?), check)
     }
+    pub(crate) fn can_add_recovery(&self) -> io::Result<bool> {
+        if !self.is_hardware() || self.recovery_only() || self.checkpoint.is_none() {
+            return Ok(false);
+        }
+        let h = HardwareHeader::decode(&self.header)?;
+        Ok(h.recovery.is_none())
+    }
+
+    pub(crate) fn prepare_recovery(
+        root: &Path,
+        base: &Path,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<(Secret, ObjectId, [u8; 64])> {
+        let secret = Zeroizing::new(random()?);
+        let (header, proof) =
+            Self::recovery_transition(root, base, rp, adapter, &secret, None, check)?;
+        Ok((secret, header, proof))
+    }
+
+    pub(crate) fn confirm_recovery(
+        root: &Path,
+        base: &Path,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        secret: &Secret,
+        confirmation: (ObjectId, &[u8]),
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        Self::recovery_transition(root, base, rp, adapter, secret, Some(confirmation), check)?;
+        Ok(())
+    }
+
+    fn recovery_transition(
+        root: &Path,
+        base: &Path,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        secret: &Secret,
+        confirmation: Option<(ObjectId, &[u8])>,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<(ObjectId, [u8; 64])> {
+        let path = path(root, base)?;
+        let store = Store::open(root)?;
+        let _lock = store.lock("write.lock")?;
+        let (kind, bytes) = read_header(root)?;
+        let mut pin = Self::read_pin(&path, &bytes)?;
+        if kind != HARDWARE
+            || pin.pending
+            || pin.replica.is_some()
+            || pin.enrollment.is_some()
+            || root.join("pinned-snapshot").try_exists()?
+        {
+            return Err(invalid());
+        }
+        let mut h = HardwareHeader::decode(&bytes)?;
+        if h.recovery.is_some() || adapter.mode() != h.primary.slot.prf_mode()? {
+            return Err(invalid());
+        }
+        let header = ObjectId(*blake3::hash(&bytes).as_bytes());
+        let message = [
+            b"cryptofile recovery enrollment v1\0".as_slice(),
+            &header.0,
+            blake3::hash(path.as_os_str().as_encoded_bytes()).as_bytes(),
+            blake3::hash(&secret[..]).as_bytes(),
+        ]
+        .concat();
+        if let Some((expected, proof)) = confirmation {
+            if expected != header {
+                return Err(invalid());
+            }
+            ed25519_dalek::VerifyingKey::from_bytes(&h.header.state.admin)
+                .map_err(|_| invalid())?
+                .verify_strict(
+                    &message,
+                    &Signature::from_slice(proof).map_err(|_| invalid())?,
+                )
+                .map_err(|_| invalid())?;
+        }
+        adapter.select(&h.primary.public)?;
+        let admin = h
+            .primary
+            .slot
+            .unlock_prf(h.header.state.admin, rp, adapter)?;
+        let mut repo = Self::unlocked(root, kind, bytes, &h.header, admin)?;
+        repo.require_writer()?;
+        repo.checkpoint = Some(path.clone());
+        let history = repo.history(&pin.heads)?;
+        validate_heads(&history, &pin.heads, pin.generation)?;
+        check()?;
+        let proof = repo.signing.sign(&message).to_bytes();
+        if confirmation.is_some() {
+            adapter.select(&h.primary.public)?;
+            let admin = h
+                .primary
+                .slot
+                .unlock_prf(h.header.state.admin, rp, adapter)?;
+            let slot = admin.add_recovery_with(secret)?;
+            slot.recover(h.header.state.admin, secret)?
+                .open(&h.header, h.header.state)?;
+            h.recovery = Some(slot);
+            let updated = h.encode(&repo.signing)?;
+            check()?;
+            let digest = ObjectId(*blake3::hash(&updated).as_bytes());
+            pin.enrollment = Some(digest);
+            pin.save(&path)?;
+            replace(&root.join(HARDWARE), &updated)?;
+            pin.header = digest;
+            pin.enrollment = None;
+            pin.save(&path)?;
+        }
+        Ok((header, proof))
+    }
+
     pub(crate) fn add_backup_key(
         root: &Path,
         base: &Path,

@@ -243,7 +243,12 @@ impl Admin {
     pub fn add_recovery(self) -> io::Result<(Slot, Secret)> {
         self.fresh()?;
         let secret = Zeroizing::new(random()?);
-        Ok((Slot::create(&self.master, None, &secret)?, secret))
+        let slot = self.add_recovery_with(&secret)?;
+        Ok((slot, secret))
+    }
+    pub(crate) fn add_recovery_with(self, secret: &Secret) -> io::Result<Slot> {
+        self.fresh()?;
+        Slot::create(&self.master, None, secret)
     }
     pub fn add_prf(
         self,
