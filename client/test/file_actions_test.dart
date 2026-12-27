@@ -81,6 +81,11 @@ void main() {
       final editor = find.widgetWithText(TextField, 'Edit note');
       expect(tester.widget<TextField>(editor).controller!.text, 'abc');
       await tester.enterText(editor, 'new');
+      await tap('Vault settings');
+      expect(find.textContaining('before switching pages'), findsOneWidget);
+      expect(tester.widget<TextField>(editor).controller!.text, 'new');
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
       await tap('Save note');
       await tap('Replace');
       final update = calls.lastWhere((c) => c['op'] == 'replace');

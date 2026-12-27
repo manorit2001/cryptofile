@@ -42,6 +42,107 @@ void main() {
   };
 
   testWidgets(
+    'recent folders fill the path without unlocking or reusing secrets',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1180, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const provider = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(provider, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(provider, null));
+      final calls = <String>[];
+      await tester.pumpWidget(
+        VaultApp(
+          hardware: true,
+          transport: (root, request) async {
+            calls.add(root);
+            if (root == p.absolute('denied')) throw const VaultError();
+            return versions;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> tap(String label) async {
+        await tester.ensureVisible(find.text(label));
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+      }
+
+      expect(find.text('History is off'), findsOneWidget);
+      await tap('Remember vault folders');
+      expect(find.text('No recent vaults'), findsOneWidget);
+      expect(
+        find.textContaining('Couldn’t save recent vaults'),
+        findsOneWidget,
+      );
+      expect(
+        tester.getTopLeft(find.text('Recent vaults')).dx,
+        greaterThan(tester.getTopRight(find.byType(TextField).first).dx),
+      );
+      await tap('New vault');
+      expect(find.text('Recent vaults'), findsNothing);
+      await tap('Open vault');
+      await tester.enterText(
+        find.byType(TextField).first,
+        p.absolute('denied'),
+      );
+      await tap('Unlock with primary key');
+      expect(calls.last, p.absolute('denied'));
+      expect(find.text('No recent vaults'), findsOneWidget);
+      await tester.enterText(
+        find.byType(TextField).first,
+        p.absolute('restore'),
+      );
+      await tap('Recovery options');
+      await tap('Read-only recovery from a separate backup');
+      await tap('Unlock with primary key');
+      expect(
+        find.text('Read-only recovery • freshness unknown'),
+        findsOneWidget,
+      );
+      await tap('Lock');
+      expect(find.text('No recent vaults'), findsOneWidget);
+      for (final path in [repo, p.absolute('other')]) {
+        await tester.enterText(find.byType(TextField).first, path);
+        await tap('Unlock with primary key');
+        await tap('Lock');
+      }
+      final before = calls.length;
+      expect(find.text('Lock'), findsNothing);
+      await tap('Recovery options');
+      expect(find.text('Lock'), findsOneWidget);
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Recovery key'),
+        key,
+      );
+      await tap('example vault');
+      expect(find.text('Lock'), findsNothing);
+      expect(
+        tester.widget<TextField>(find.byType(TextField).first).controller!.text,
+        repo,
+      );
+      expect(find.text('Recovery key'), findsNothing);
+      await tap('Recovery options');
+      expect(
+        tester
+            .widget<TextField>(find.widgetWithText(TextField, 'Recovery key'))
+            .controller!
+            .text,
+        isEmpty,
+      );
+      expect(calls.length, before);
+      await tester.tap(find.byTooltip('Forget $repo'));
+      await tester.pumpAndSettle();
+      expect(find.text('example vault'), findsNothing);
+      expect(find.text('other'), findsOneWidget);
+      await tap('Clear history');
+      expect(find.text('No recent vaults'), findsOneWidget);
+      await tap('Remember vault folders');
+      expect(find.text('History is off'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'folder picker distinguishes existing vault and new child folder',
     (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
@@ -104,6 +205,7 @@ void main() {
     expect(find.textContaining('full path'), findsOneWidget);
     expect(calls, isEmpty);
     await tap('New vault');
+    expect(find.textContaining('full path'), findsNothing);
     expect(find.text('Unlock with primary key'), findsNothing);
     await tap('Set up two keys now');
     expect(find.text('1. Register your backup key'), findsOneWidget);
@@ -500,7 +602,7 @@ void main() {
     await tester.enterText(find.byType(TextField).first, repo);
     await tap('Unlock with primary key');
     expect(find.text('Add file'), findsOneWidget);
-    expect(find.textContaining('permanently lost'), findsOneWidget);
+    expect(find.textContaining('permanent loss of access'), findsOneWidget);
     expect(find.text('Create offline backup'), findsNothing);
     await tap('New note');
     await tester.enterText(
@@ -870,6 +972,7 @@ void main() {
       expect(find.textContaining('Verified this session'), findsOneWidget);
       await tap('one.txt');
       expect(find.textContaining('Restore preview'), findsOneWidget);
+      await tap('Cancel');
       await tester.ensureVisible(find.text('Refresh history'));
       await tester.tap(find.text('Refresh history'));
       expect(lists, 2);

@@ -163,7 +163,7 @@ class Vault {
     });
   }
 
-  bool needsBackupKey = false, canAddRecovery = false;
+  bool hasRecoveryKey = false, needsBackupKey = false, canAddRecovery = false;
   bool needsDrill = false, recoveryOnly = false, driveConfigured = false;
   Future<void> backup(String secret, String path) async {
     await _request('backup', secret, {'path': path});
@@ -200,6 +200,7 @@ class Vault {
     header = result['header'] as String?;
     driveConfigured = result['driveConfigured'] == true;
     canAddRecovery = result['can_add_recovery'] == true;
+    hasRecoveryKey = result['hasRecoveryKey'] == true;
     needsBackupKey = result['needsBackupKey'] == true;
     needsDrill = result['needsDrill'] == true;
     recoveryOnly = result['recoveryOnly'] == true;

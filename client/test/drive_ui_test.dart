@@ -23,6 +23,53 @@ void main() {
   }
 
   testWidgets(
+    'primary can add recovery before the drill without enabling sync or edits',
+    (tester) async {
+      var confirmed = false;
+      final key = 'ac' * 32;
+      await tester.pumpWidget(
+        VaultApp(
+          root: p.absolute('vault'),
+          hardware: true,
+          transport: (_, req) async {
+            if (req['op'] == 'add-recovery-key') {
+              return {'secret': key, 'header': 'ab' * 32, 'proof': 'proof'};
+            }
+            if (req['op'] == 'confirm-recovery-key') {
+              confirmed = true;
+              return {'ok': true};
+            }
+            return {
+              'session': 'de' * 32,
+              'versions': [],
+              'driveConfigured': true,
+              'needsDrill': true,
+              'can_add_recovery': !confirmed,
+              'hasRecoveryKey': confirmed,
+            };
+          },
+        ),
+      );
+      await tap(tester, 'Use backup key');
+      expect(find.text('Add offline recovery key'), findsNothing);
+      await tap(tester, 'Lock');
+      await tap(tester, 'Unlock with primary key');
+      expect(find.text('Add file'), findsNothing);
+      expect(find.text('Google Drive'), findsNothing);
+      await tap(tester, 'Add offline recovery key');
+      await tester.enterText(find.byType(TextField).last, key);
+      await tap(tester, 'Confirm recovery key');
+      expect(find.textContaining('make a fresh backup'), findsOneWidget);
+      await tap(tester, 'Unlock with primary key');
+      expect(find.text('Offline recovery: Added'), findsOneWidget);
+      expect(find.text('Add offline recovery key'), findsNothing);
+      expect(find.text('Create offline backup'), findsOneWidget);
+      expect(find.text('Add file'), findsNothing);
+      expect(find.text('Google Drive'), findsNothing);
+    },
+  );
+
+  testWidgets(
     'Drive recovery requires a new destination and pins the returned snapshot for review',
     (tester) async {
       final requests = <Map<String, Object>>[];
@@ -85,6 +132,8 @@ void main() {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       final calls = <Map<String, Object>>[];
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
       var ticks = 0;
       await tester.pumpWidget(
         VaultApp(
@@ -98,6 +147,8 @@ void main() {
                 'versions': [],
                 'header': 'ab' * 32,
                 'driveConfigured': true,
+                'needsBackupKey': true,
+                'can_add_recovery': true,
               },
               'connect-drive' || 'disconnect-drive' => {'ok': true},
               'start-replica' => {'ok': true, 'replica': 'cd' * 32},
@@ -111,6 +162,11 @@ void main() {
         ),
       );
       await tap(tester, 'Unlock with primary key');
+      expect(find.textContaining('permanent loss'), findsOneWidget);
+      await tap(tester, 'Vault settings');
+      expect(find.text('Add backup key'), findsOneWidget);
+      expect(find.text('Add offline recovery key'), findsOneWidget);
+      expect(find.textContaining('re-enroll'), findsOneWidget);
       await tap(tester, 'Google Drive');
       await tap(tester, 'Connect Google Drive');
       expect(calls.last['op'], 'connect-drive');
@@ -127,8 +183,15 @@ void main() {
       expect(ticks, 1);
       expect(calls.last['manual'], true);
       final dynamic state = tester.state(find.byType(Home));
+      await tap(tester, 'Vault settings');
+      expect(find.textContaining('choose Stop sync and lock'), findsOneWidget);
+      expect(find.text('Add backup key'), findsNothing);
+      await tap(tester, 'Files');
       await tap(tester, 'New note');
       await tester.enterText(find.widgetWithText(TextField, 'Note'), 'draft');
+      await tap(tester, 'Google Drive');
+      expect(find.textContaining('before switching pages'), findsOneWidget);
+      expect(find.text('Stop sync and lock'), findsNothing);
       await tester.pump(const Duration(minutes: 2));
       expect(ticks, 1);
       expect(find.text('draft'), findsOneWidget);
@@ -137,6 +200,7 @@ void main() {
       await state.refresh(state.epoch, null, true);
       expect(ticks, 2);
       expect(calls.last.containsKey('manual'), isFalse);
+      await tap(tester, 'Google Drive');
       await tap(tester, 'Sync now');
       expect(calls[calls.length - 2], {
         'op': 'replica-tick',
@@ -161,6 +225,8 @@ void main() {
   testWidgets('mobile owner sync only runs on explicit request', (
     tester,
   ) async {
+    await tester.binding.setSurfaceSize(const Size(360, 740));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
     final calls = <Map<String, Object>>[];
     await tester.pumpWidget(
       VaultApp(
@@ -175,6 +241,8 @@ void main() {
               if (request['op'] == 'unlock') 'session': 'de' * 32,
               'versions': [],
               'header': 'ab' * 32,
+              'needsBackupKey': true,
+              'hasRecoveryKey': true,
             },
             'start-replica' => {'ok': true, 'replica': 'cd' * 32},
             'replica-tick' => {'ok': true, 'status': 'current'},
@@ -185,6 +253,9 @@ void main() {
     );
     await tester.pumpAndSettle();
     await tap(tester, 'Unlock with primary key');
+    expect(find.textContaining('permanent loss'), findsNothing);
+    await tap(tester, 'Vault settings');
+    expect(find.textContaining('Offline recovery: Added'), findsOneWidget);
     await tap(tester, 'Google Drive');
     expect(find.textContaining('Manual sync only.'), findsOneWidget);
     await tester.ensureVisible(find.text('Start two-way sync while unlocked'));
