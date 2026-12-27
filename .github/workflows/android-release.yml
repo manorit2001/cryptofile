@@ -35,7 +35,8 @@ jobs:
           [[ $sha256 =~ ^[0-9A-F]{64}$ && $sha1 =~ ^[0-9A-F]{40}$ ]]
           origin=$(printf '%s' "$sha256" | xxd -r -p | openssl base64 -A | tr '+/' '-_' | tr -d '=')
           flutter pub get --enforce-lockfile
-          flutter build apk --release --no-pub --target-platform=android-arm64 \
+          # Let Flutter regenerate the plugin registrant without dev-only plugins.
+          flutter build apk --release --target-platform=android-arm64 \
             --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io \
             "--dart-define=CRYPTOFILE_ANDROID_ORIGIN=android:apk-key-hash:$origin"
       - name: Verify unsigned APK and align
