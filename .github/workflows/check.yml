@@ -8,7 +8,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # Keep the Windows preview gate running during hosted macOS ARM capacity shortages.
+    runs-on: ${{ matrix.os == 'macos-latest' && github.ref == 'refs/heads/preview/windows-desktop' && 'macos-15-intel' || matrix.os }}
     env:
       CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID }}
       CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID }}
