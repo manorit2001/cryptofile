@@ -28,6 +28,7 @@ struct Response {
     auth_len: u32,
     id_len: u32,
     sig_len: u32,
+    require_hmac_extension: u32,
     auth: [u8; 4096],
     id: [u8; 1023],
     sig: [u8; 80],
@@ -44,6 +45,7 @@ impl Response {
             auth_len: 0,
             id_len: 0,
             sig_len: 0,
+            require_hmac_extension: 0,
             auth: [0; 4096],
             id: [0; 1023],
             sig: [0; 80],
@@ -68,9 +70,24 @@ impl Response {
         {
             return Err(reject());
         }
-        if mode == PrfMode::Passkey {
-            let public = super::passkey::registration_key(data, 55 + id.len())?;
-            return Ok((id.to_vec(), public));
+        let require_hmac = self.require_hmac_extension != 0;
+        if mode == PrfMode::Passkey || require_hmac {
+            let public = super::passkey::registration_key(data, 55 + id.len(), require_hmac);
+            if require_hmac {
+                vault_core::diagnostics::event(
+                    "webauthn.windows.registration",
+                    if public.is_ok() {
+                        "hmac_confirmed"
+                    } else {
+                        "hmac_unconfirmed"
+                    },
+                    None,
+                );
+            }
+            let public = public?;
+            if mode == PrfMode::Passkey {
+                return Ok((id.to_vec(), public));
+            }
         }
         // Accept only canonical CTAP2 COSE EC2, ES256, P-256, two 32-byte coordinates.
         let cose = &data[55 + id.len()..];
@@ -506,6 +523,26 @@ mod tests {
         r.auth[32] = 0x45;
         r.auth[32] |= 128;
         assert!(r.registration(rp, PrfMode::WebAuthn).is_err());
+        r.require_hmac_extension = 1;
+        for extension in [
+            &b"\xa1\x6bhmac-secret\xf5"[..],
+            b"\xa1\x6bhmac-secret\xf4",
+            b"\xa0",
+            b"\xa1\x6bhmac-secret\xf5\x00",
+            b"\xa2\x6bhmac-secret\xf5\x6bhmac-secret\xf5",
+            b"\xa1\x6bhmac-secret",
+        ] {
+            r.auth[133..133 + extension.len()].copy_from_slice(extension);
+            r.auth_len = 133 + extension.len() as u32;
+            for mode in [PrfMode::Passkey, PrfMode::Ctap2HmacSecret] {
+                assert_eq!(
+                    r.registration(rp, mode).is_ok(),
+                    extension == b"\xa1\x6bhmac-secret\xf5"
+                );
+            }
+        }
+        r.require_hmac_extension = 0;
+        r.auth_len = 133;
         r.auth[133] = 0xa0;
         r.auth_len += 1;
         assert!(r.registration(rp, PrfMode::WebAuthn).is_ok());

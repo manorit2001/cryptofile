@@ -80,26 +80,41 @@ pub(super) fn auth_data<'a>(bytes: &'a [u8], rp: &str, create: bool) -> io::Resu
     }
     Ok(bytes)
 }
-pub(super) fn registration_key(data: &[u8], offset: usize) -> io::Result<Vec<u8>> {
+pub(super) fn registration_key(
+    data: &[u8],
+    offset: usize,
+    require_hmac: bool,
+) -> io::Result<Vec<u8>> {
     let mut cursor = Cursor::new(data.get(offset..).ok_or_else(reject)?);
     let public = cose(&cbor(&mut cursor)?)?;
-    extensions(data, offset + cursor.position() as usize)?;
+    let offset = offset + cursor.position() as usize;
+    if require_hmac {
+        let extension = extension_map(data, offset)?.ok_or_else(reject)?;
+        if map_get(&extension, &Cbor::Text("hmac-secret".into()))? != &Cbor::Bool(true) {
+            return Err(reject());
+        }
+    } else {
+        extensions(data, offset)?;
+    }
     Ok(public)
 }
 pub(super) fn extensions(data: &[u8], offset: usize) -> io::Result<()> {
+    extension_map(data, offset).map(|_| ())
+}
+fn extension_map(data: &[u8], offset: usize) -> io::Result<Option<Cbor>> {
     if data[32] & 0x80 == 0 {
         if offset != data.len() {
             return Err(reject());
         }
     } else {
-        let mut cursor = Cursor::new(&data[offset..]);
-        if !matches!(cbor(&mut cursor)?, Cbor::Map(_))
-            || cursor.position() as usize != data.len() - offset
-        {
+        let mut cursor = Cursor::new(data.get(offset..).ok_or_else(reject)?);
+        let extension = cbor(&mut cursor)?;
+        if !matches!(extension, Cbor::Map(_)) || cursor.position() as usize != data.len() - offset {
             return Err(reject());
         }
+        return Ok(Some(extension));
     }
-    Ok(())
+    Ok(None)
 }
 fn client(
     response: &Value,
@@ -253,7 +268,7 @@ impl Authenticator for Passkey<'_> {
         {
             return Err(reject());
         }
-        let public = registration_key(data, 55 + id.len())?;
+        let public = registration_key(data, 55 + id.len(), false)?;
         Ok((id, public))
     }
     fn select(&mut self, public: &[u8]) -> io::Result<()> {

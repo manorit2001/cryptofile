@@ -20,6 +20,9 @@ For Windows security keys, look for `webauthn.windows.registration`:
   status. Check response version, `prf_enabled`, and transport before the final
   validation outcome. A successful registration followed by `missing_prf` means
   a credential may exist even though vault creation stopped.
+* USB registration may show `prf_enabled=0` even when authenticator data contains
+  extension results. `hmac_confirmed` means the key reported `hmac-secret: true`;
+  `hmac_unconfirmed` stops setup. Confirmation alone cannot unlock a vault.
 * `webauthn.windows.assertion` describes the subsequent secret evaluation. A
   missing result differs from an invalid signature or rejected USB transport.
 

@@ -19,7 +19,7 @@ static void diagnostic(WebAuthnStage stage, WebAuthnEvent outcome, long long cod
 
 // Keep SDK structure layouts in the SDK. Never pass an OS allocation to Dart.
 struct Response {
-  DWORD auth_len, id_len, sig_len;
+  DWORD auth_len, id_len, sig_len, require_hmac_extension;
   BYTE auth[4096], id[1023], sig[80], prf[32];
 };
 
@@ -137,13 +137,19 @@ static DWORD webauthn(const WebAuthn& api, HWND owner, const wchar_t* rp,
       if (a->dwVersion < WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_5) {
         diagnostic(stage, WebAuthnEvent::UnsupportedResponseVersion);
         status = ERROR_NOT_SUPPORTED;
-      } else if (!a->bPrfEnabled) {
+      } else if (!a->bPrfEnabled &&
+                 (a->dwUsedTransport != WEBAUTHN_CTAP_TRANSPORT_USB ||
+                  !a->pbAuthenticatorData || a->cbAuthenticatorData < 37 ||
+                  !(a->pbAuthenticatorData[32] & 0x80))) {
         diagnostic(stage, WebAuthnEvent::MissingPrf);
         status = ERROR_NOT_SUPPORTED;
       } else if (!passkey && a->dwUsedTransport != WEBAUTHN_CTAP_TRANSPORT_USB) {
         diagnostic(stage, WebAuthnEvent::RejectedTransport);
         status = ERROR_NOT_SUPPORTED;
       } else if (copy_response(out,a->cbAuthenticatorData,a->pbAuthenticatorData,a->cbCredentialId,a->pbCredentialId)) {
+        // Windows can omit the PRF flag on USB. Rust must verify hmac-secret:true
+        // in authenticator data before requesting the actual PRF assertion.
+        out->require_hmac_extension = !a->bPrfEnabled;
         diagnostic(stage, WebAuthnEvent::Success);
         status = ERROR_SUCCESS;
       } else diagnostic(stage, WebAuthnEvent::InvalidResponse);

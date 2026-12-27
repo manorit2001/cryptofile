@@ -31,6 +31,8 @@ failure
 ffi
 finish
 flutter
+hmac_confirmed
+hmac_unconfirmed
 hresult
 import
 init

@@ -201,6 +201,11 @@ int main() {
     CHECK(registration() == ERROR_NOT_SUPPORTED); // No non-PRF fallback.
     logged(WebAuthnStage::Registration, WebAuthnEvent::MissingPrf);
     logged(WebAuthnStage::Registration, WebAuthnEvent::PrfEnabled, FALSE);
+    reset(); attestation.bPrfEnabled = FALSE; auth[32] = 0xc5;
+    CHECK(registration() == ERROR_SUCCESS && out.require_hmac_extension == 1);
+    reset(); attestation.bPrfEnabled = FALSE; auth[32] = 0xc5;
+    attestation.dwUsedTransport = WEBAUTHN_CTAP_TRANSPORT_INTERNAL;
+    CHECK(registration() == ERROR_NOT_SUPPORTED);
     reset(); attestation.dwVersion = WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_4;
     CHECK(registration() == ERROR_NOT_SUPPORTED);
     logged(WebAuthnStage::Registration, WebAuthnEvent::UnsupportedResponseVersion);
