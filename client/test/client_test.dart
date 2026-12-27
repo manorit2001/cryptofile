@@ -219,6 +219,7 @@ void main() {
     await tester.pumpAndSettle();
     await create('Create with one security key');
     expect(attempts, ['passkey-only', 'hardware-only']);
+    expect(find.textContaining('system passkey picker is off'), findsOneWidget);
     expect(find.textContaining('hmac-secret'), findsOneWidget);
     expect(find.textContaining('passkey PRF'), findsNothing);
     expect(find.text('Create with one security key'), findsOneWidget);

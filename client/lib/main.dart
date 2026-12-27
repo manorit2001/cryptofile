@@ -898,6 +898,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   String get pickerHint {
+    if (creating && passkeyAvailable && !passkeys) {
+      return 'Use your security key directly. The system passkey picker is off.';
+    }
     if (Platform.isLinux) {
       return passkeyAvailable
           ? 'This Linux debug build opens the browser for passkeys.'
