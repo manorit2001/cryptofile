@@ -13,6 +13,8 @@ use vault_core::{
 };
 use zeroize::Zeroizing;
 
+use vault_core::diagnostics::event;
+
 fn reject() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
@@ -153,11 +155,23 @@ impl<'a> Passkey<'a> {
         }
     }
     fn request(&mut self, method: &str, options: Value) -> io::Result<Value> {
-        let raw = (self.exchange)(method, &options.to_string())?;
+        let stage = if method == "create" {
+            "passkey.create"
+        } else {
+            "passkey.get"
+        };
+        event(stage, "requested", None);
+        let raw = (self.exchange)(method, &options.to_string()).inspect_err(|e| {
+            event(stage, "provider_failed", e.raw_os_error().map(i64::from));
+        })?;
         if raw.len() > 65536 {
+            event(stage, "oversized_reply", None);
             return Err(reject());
         }
-        serde_json::from_str(&raw).map_err(|_| reject())
+        serde_json::from_str(&raw).map_err(|_| {
+            event(stage, "invalid_reply", None);
+            reject()
+        })
     }
     fn check_rp(&self, rp: &str) -> io::Result<()> {
         if rp != self.rp
@@ -203,6 +217,15 @@ impl Authenticator for Passkey<'_> {
             vec![json!({"type":"public-key", "id":URL_SAFE_NO_PAD.encode(exclude)})]
         };
         let result = self.request("create", json!({"rp":{"id":rp,"name":"Cryptofile"},"user":{"id":URL_SAFE_NO_PAD.encode(user),"name":name,"displayName":name},"challenge":URL_SAFE_NO_PAD.encode(challenge),"pubKeyCredParams":[{"type":"public-key","alg":-7}],"authenticatorSelection":{"residentKey":"required","userVerification":"required"},"excludeCredentials":exclusions,"attestation":"none","extensions":{"prf":{}}}))?;
+        event(
+            "passkey.create",
+            match result["clientExtensionResults"]["prf"]["enabled"].as_bool() {
+                Some(true) => "prf_enabled",
+                Some(false) => "prf_disabled",
+                None => "prf_unreported",
+            },
+            None,
+        );
         let id = credential(&result)?;
         if id == exclude {
             return Err(reject());
@@ -258,6 +281,7 @@ impl VerifiedPrf for Passkey<'_> {
         }
         let mut result = self.request("get", json!({"rpId":rp,"challenge":URL_SAFE_NO_PAD.encode(challenge),"allowCredentials":[{"type":"public-key","id":URL_SAFE_NO_PAD.encode(id)}],"userVerification":"required","extensions":{"prf":{"eval":{"first":URL_SAFE_NO_PAD.encode(salt)}}}}))?;
         if credential(&result)? != id {
+            event("passkey.get", "credential_mismatch", None);
             return Err(reject());
         }
         let client = client(&result, self.origin, challenge, false)?;
@@ -267,11 +291,17 @@ impl VerifiedPrf for Passkey<'_> {
         let signature = decode(&result["response"]["signature"], 80)?;
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &self.public)
             .verify(&[auth, hash(&client).as_ref()].concat(), &signature)
-            .map_err(|_| reject())?;
+            .map_err(|_| {
+                event("passkey.get", "invalid_signature", None);
+                reject()
+            })?;
         let first = result["clientExtensionResults"]["prf"]["results"]
             .as_object_mut()
             .and_then(|v| v.remove("first"))
-            .ok_or_else(reject)?;
+            .ok_or_else(|| {
+                event("passkey.get", "prf_missing", None);
+                reject()
+            })?;
         let Value::String(encoded) = first else {
             return Err(reject());
         };

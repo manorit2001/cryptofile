@@ -1,3 +1,4 @@
+import 'diagnostics.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
@@ -13,14 +14,33 @@ import 'package:material_ui/material_ui.dart';
 
 import 'vault.dart';
 
+void _actionFailed(Object error) {
+  diagnostics.event(DiagnosticEvent.actionFailed);
+  diagnostics.event(
+    error is VaultError ? DiagnosticEvent.vaultFailure : failureType(error),
+  );
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  installDiagnostics();
   final transport = nativeAvailable
       ? nativeRequest
       : (!Platform.isWindows && supported ? send : null);
-  final root = (Platform.isAndroid || Platform.isIOS) && transport != null
-      ? p.join((await getApplicationSupportDirectory()).path, 'vault')
-      : null;
+  String? directory;
+  if ((Platform.isAndroid || Platform.isIOS) && transport != null) {
+    try {
+      directory = (await getApplicationSupportDirectory()).path;
+    } catch (error) {
+      diagnostics.event(failureType(error));
+    }
+    if (directory == null) {
+      runApp(const VaultApp(transport: null));
+      return;
+    }
+  }
+  if (nativeAvailable) configureDiagnostics(directory);
+  final root = directory == null ? null : p.join(directory, 'vault');
   runApp(
     VaultApp(
       transport: transport,
@@ -61,7 +81,10 @@ class VaultApp extends StatelessWidget {
     ),
     home: transport == null
         ? Scaffold(
-            appBar: AppBar(title: const Text('Cryptofile')),
+            appBar: AppBar(
+              title: const Text('Cryptofile'),
+              actions: const [DiagnosticsButton()],
+            ),
             body: const Center(
               child: Text(
                 'Vault access unavailable.\nInstall a build with the native Rust library or a trusted desktop VAULT_CLI.',
@@ -120,7 +143,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       ? driveAvailable == true && googleConfigured == true
       : driveConfigured;
   bool mobileOAuth = false, authorizingDrive = false, playServices = false;
-  static const oauth = MethodChannel('cryptofile/oauth');
+  static const oauth = DiagnosticChannel('cryptofile/oauth');
   Map<String, dynamic>? review;
   String? confirmBranch;
   RecoverySetup? recoverySetup;
@@ -176,7 +199,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             : '';
         arm();
       }
-    } catch (_) {
+    } catch (e) {
+      _actionFailed(e);
       if (mounted && token == epoch) {
         message = 'Document unavailable or over 4 MiB.';
       }
@@ -193,7 +217,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       shortLock = false,
       offlineRecovery = false,
       hardwarePending = false;
-  static const lifecycle = MethodChannel('cryptofile/lifecycle');
+  static const lifecycle = DiagnosticChannel('cryptofile/lifecycle');
   String? adding;
   bool creating = false, recovering = false, justCreated = false;
   bool unlockingHardware = false, awaitingDrill = false;
@@ -285,7 +309,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           default:
             throw const VaultError();
         }
-      } catch (_) {
+      } catch (e) {
+        _actionFailed(e);
         if (mounted && t == epoch) {
           endReplica(
             'Sync stopped. Check Drive access, account binding and local history before retrying.',
@@ -311,8 +336,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (widget.runtimeConfig) loadConfig();
     if (widget.hardware || widget.runtimeConfig) {
       lifecycle.setMethodCallHandler((call) async {
-        if (call.method == 'deviceRemoved' &&
-            mounted &&
+        if (call.method != 'deviceRemoved') return;
+        diagnostics.event(DiagnosticEvent.deviceRemoved);
+        if (mounted &&
             (unlockingHardware || secret == 'primary' || secret == 'backup')) {
           lock();
         }
@@ -453,7 +479,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         mobileOAuth = result['mobile_oauth'] == true;
         playServices = result['play_services'] == true;
       });
-    } catch (_) {
+    } catch (e) {
+      _actionFailed(e);
       // Unsupported transports do not expose settings.
     }
   }
@@ -491,6 +518,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     try {
       await task(token);
     } catch (e) {
+      _actionFailed(e);
       if (mounted && token == epoch) {
         message = e is VaultError && e.detail.startsWith('restore-drive:')
             ? 'Drive recovery failed. Check the Google client, account, inventory fingerprint and a new destination directory.'
@@ -575,7 +603,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             secret == null &&
             hardware == null,
       );
-    } catch (_) {
+    } catch (e) {
+      _actionFailed(e);
       if (afterWrite && mounted && token == epoch) {
         final root = repo.text;
         lock();
@@ -837,7 +866,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 : 'Choose parent folder',
             icon: const Icon(Icons.folder_open_outlined),
             onPressed: () => run((token) async {
-              final selected = await const MethodChannel(
+              final selected = await const DiagnosticChannel(
                 'cryptofile/folders',
               ).invokeMethod<String>('choose');
               if (!mounted ||
@@ -2062,6 +2091,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     appBar: AppBar(
       title: const Text('Cryptofile'),
       actions: [
+        const DiagnosticsButton(),
         if (secret != null ||
             pending != null ||
             busy ||

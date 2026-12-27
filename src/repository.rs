@@ -223,27 +223,41 @@ fn private_root(root: &Path) -> io::Result<()> {
 impl Repository {
     /// Create a fresh private directory. Keep the random recovery secret offline.
     pub fn create(root: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
-        private_root(root)?;
-        let (slot, secret) = Admin::provision_recovery()?;
-        let header = slot.recover(slot.admin_id(), &secret)?.create_vault()?;
-        publish(
-            &root.join("header-v1"),
-            &serde_json::to_vec(&(slot, header))?,
-        )?;
-        Ok(secret)
+        (|| {
+            private_root(root)?;
+            let (slot, secret) = Admin::provision_recovery()?;
+            let header = slot.recover(slot.admin_id(), &secret)?.create_vault()?;
+            publish(
+                &root.join("header-v1"),
+                &serde_json::to_vec(&(slot, header))?,
+            )?;
+            Ok(secret)
+        })()
+        .inspect_err(|_| {
+            crate::diagnostics::event("vault.create", "failure", None);
+        })
     }
     pub fn open(root: &Path, secret: &[u8; 32]) -> io::Result<Self> {
-        let (name, bytes) = read_header(root)?;
-        let (slot, header) = if name == LEGACY {
-            serde_json::from_slice::<(Slot, Header)>(&bytes)?
-        } else {
-            let h = HardwareHeader::decode(&bytes)?;
-            (h.recovery.ok_or(io::ErrorKind::PermissionDenied)?, h.header)
-        };
-        let admin = slot.recover(header.state.admin, &Zeroizing::new(*secret))?;
-        let mut repo = Self::unlocked(root, name, bytes, &header, admin)?;
-        repo.recovery_only |= name == HARDWARE;
-        Ok(repo)
+        (|| {
+            let (name, bytes) = read_header(root)?;
+            let (slot, header) = if name == LEGACY {
+                serde_json::from_slice::<(Slot, Header)>(&bytes)?
+            } else {
+                let h = HardwareHeader::decode(&bytes)?;
+                (h.recovery.ok_or(io::ErrorKind::PermissionDenied)?, h.header)
+            };
+            let admin = slot
+                .recover(header.state.admin, &Zeroizing::new(*secret))
+                .inspect_err(|_| {
+                    crate::diagnostics::event("credential.recovery", "failure", None);
+                })?;
+            let mut repo = Self::unlocked(root, name, bytes, &header, admin)?;
+            repo.recovery_only |= name == HARDWARE;
+            Ok(repo)
+        })()
+        .inspect_err(|_| {
+            crate::diagnostics::event("vault.unlock", "failure", None);
+        })
     }
     /// Create only after both external keys have independently reopened their slots.
     pub fn create_hardware(
@@ -261,41 +275,50 @@ impl Repository {
         offline: bool,
         defer_backup: bool,
     ) -> io::Result<Option<Secret>> {
-        adapter.mode().validate(rp)?;
-        if root.try_exists()? {
-            return Err(invalid());
-        }
-        let (id, public) = adapter.register_for(rp, &[], !defer_backup)?;
-        adapter.select(&public)?;
-        let slot = Admin::provision_prf(rp, id, adapter)?;
-        let admin_id = slot.admin_id();
-        let first = Token { slot, public };
-        let (primary, backup) = if defer_backup {
-            (first, None)
-        } else {
-            let admin = first.slot.unlock_prf(admin_id, rp, adapter)?;
-            (first.second(admin, rp, adapter, false)?, Some(first))
-        };
-        let unlock = |a: &mut _| primary.slot.unlock_prf(admin_id, rp, a);
-        let (header, signer) = unlock(adapter)?.initialize()?;
-        let (recovery, secret) = if offline {
-            let (slot, secret) = unlock(adapter)?.add_recovery()?;
-            slot.recover(admin_id, &secret)?
-                .open(&header, header.state)?;
-            (Some(slot), Some(secret))
-        } else {
-            (None, None)
-        };
-        let bytes = HardwareHeader {
-            header,
-            primary,
-            backup,
-            recovery,
-        }
-        .encode(&signer)?;
-        private_root(root)?;
-        publish(&root.join(HARDWARE), &bytes)?;
-        Ok(secret)
+        (|| {
+            adapter.mode().validate(rp)?;
+            if root.try_exists()? {
+                return Err(invalid());
+            }
+            let (id, public) = adapter
+                .register_for(rp, &[], !defer_backup)
+                .inspect_err(|_| {
+                    crate::diagnostics::event("credential.register", "failure", None);
+                })?;
+            adapter.select(&public)?;
+            let slot = Admin::provision_prf(rp, id, adapter)?;
+            let admin_id = slot.admin_id();
+            let first = Token { slot, public };
+            let (primary, backup) = if defer_backup {
+                (first, None)
+            } else {
+                let admin = first.slot.unlock_prf(admin_id, rp, adapter)?;
+                (first.second(admin, rp, adapter, false)?, Some(first))
+            };
+            let unlock = |a: &mut _| primary.slot.unlock_prf(admin_id, rp, a);
+            let (header, signer) = unlock(adapter)?.initialize()?;
+            let (recovery, secret) = if offline {
+                let (slot, secret) = unlock(adapter)?.add_recovery()?;
+                slot.recover(admin_id, &secret)?
+                    .open(&header, header.state)?;
+                (Some(slot), Some(secret))
+            } else {
+                (None, None)
+            };
+            let bytes = HardwareHeader {
+                header,
+                primary,
+                backup,
+                recovery,
+            }
+            .encode(&signer)?;
+            private_root(root)?;
+            publish(&root.join(HARDWARE), &bytes)?;
+            Ok(secret)
+        })()
+        .inspect_err(|_| {
+            crate::diagnostics::event("vault.create_hardware", "failure", None);
+        })
     }
     pub(crate) fn hardware_mode(root: &Path) -> io::Result<crate::keys::PrfMode> {
         let (name, bytes) = read_header(root)?;
@@ -317,15 +340,25 @@ impl Repository {
         adapter: &mut dyn Authenticator,
         backup: bool,
     ) -> io::Result<Self> {
-        let (name, bytes) = read_header(root)?;
-        if name != HARDWARE {
-            return Err(invalid());
-        }
-        let h = HardwareHeader::decode(&bytes)?;
-        let token = h.token(backup)?;
-        adapter.select(&token.public)?;
-        let admin = token.slot.unlock_prf(h.header.state.admin, rp, adapter)?;
-        Self::unlocked(root, name, bytes, &h.header, admin)
+        (|| {
+            let (name, bytes) = read_header(root)?;
+            if name != HARDWARE {
+                return Err(invalid());
+            }
+            let h = HardwareHeader::decode(&bytes)?;
+            let token = h.token(backup)?;
+            adapter.select(&token.public)?;
+            let admin = token
+                .slot
+                .unlock_prf(h.header.state.admin, rp, adapter)
+                .inspect_err(|_| {
+                    crate::diagnostics::event("credential.verify", "failure", None);
+                })?;
+            Self::unlocked(root, name, bytes, &h.header, admin)
+        })()
+        .inspect_err(|_| {
+            crate::diagnostics::event("vault.unlock_hardware", "failure", None);
+        })
     }
     fn unlocked(
         root: &Path,
@@ -336,7 +369,9 @@ impl Repository {
     ) -> io::Result<Self> {
         let (key, signing) = admin.repository_keys(header, header.state)?;
         Ok(Self {
-            store: Store::open(root)?,
+            store: Store::open(root).inspect_err(|_| {
+                crate::diagnostics::event("storage.open", "failure", None);
+            })?,
             vault: header.state.id,
             key,
             signing,
@@ -503,53 +538,60 @@ impl Repository {
     }
     /// Copy every published revision to a fresh offline destination. The header is the commit marker.
     pub fn backup(&self, destination: &Path) -> io::Result<()> {
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        if parent.canonicalize()?.starts_with(&self.store.0) {
-            return Err(invalid());
-        }
-        let revisions = self.history(&[])?;
-        private_root(destination)?;
-        let target = Store::open(destination)?;
-        let mut copied = BTreeSet::new();
-        for rev in revisions.iter().rev() {
-            let id = parse_id(&rev.snapshot)?;
-            let objects: Vec<_> = self
-                .verify(id)?
-                .into_iter()
-                .filter(|obj| copied.insert(*obj))
-                .collect();
-            crate::redundancy::mirror(&self.store, &target, &objects)?;
-            publish(
-                &destination
-                    .join("refs")
-                    .join(format!("{}.ref", rev.snapshot)),
-                b"",
-            )?;
-        }
-        for id in self.layouts()? {
-            let inventory = crate::redundancy::inventory(&self.store, &self.key, id)?;
-            let missing: Vec<_> = inventory
-                .into_iter()
-                .filter(|obj| copied.insert(*obj))
-                .collect();
-            crate::redundancy::mirror(&self.store, &target, &missing)?;
-            publish(
-                &destination.join("refs").join(format!("{}.stripe", hex(id))),
-                b"",
-            )?;
-        }
-        if !crate::redundancy::scrub(&target, &copied.into_iter().collect::<Vec<_>>()).is_empty() {
-            return Err(invalid());
-        }
-        if self.header_name == HARDWARE {
-            let (key, version) = self.probe();
-            let manifest = target.put_file(&key, version, PROBE)?;
-            publish(&destination.join("drill-v2"), &manifest.0)?;
-        }
-        publish(&destination.join(self.header_name), &self.header)
+        (|| {
+            let parent = destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            if parent.canonicalize()?.starts_with(&self.store.0) {
+                return Err(invalid());
+            }
+            let revisions = self.history(&[])?;
+            private_root(destination)?;
+            let target = Store::open(destination)?;
+            let mut copied = BTreeSet::new();
+            for rev in revisions.iter().rev() {
+                let id = parse_id(&rev.snapshot)?;
+                let objects: Vec<_> = self
+                    .verify(id)?
+                    .into_iter()
+                    .filter(|obj| copied.insert(*obj))
+                    .collect();
+                crate::redundancy::mirror(&self.store, &target, &objects)?;
+                publish(
+                    &destination
+                        .join("refs")
+                        .join(format!("{}.ref", rev.snapshot)),
+                    b"",
+                )?;
+            }
+            for id in self.layouts()? {
+                let inventory = crate::redundancy::inventory(&self.store, &self.key, id)?;
+                let missing: Vec<_> = inventory
+                    .into_iter()
+                    .filter(|obj| copied.insert(*obj))
+                    .collect();
+                crate::redundancy::mirror(&self.store, &target, &missing)?;
+                publish(
+                    &destination.join("refs").join(format!("{}.stripe", hex(id))),
+                    b"",
+                )?;
+            }
+            if !crate::redundancy::scrub(&target, &copied.into_iter().collect::<Vec<_>>())
+                .is_empty()
+            {
+                return Err(invalid());
+            }
+            if self.header_name == HARDWARE {
+                let (key, version) = self.probe();
+                let manifest = target.put_file(&key, version, PROBE)?;
+                publish(&destination.join("drill-v2"), &manifest.0)?;
+            }
+            publish(&destination.join(self.header_name), &self.header)
+        })()
+        .inspect_err(|_| {
+            crate::diagnostics::event("backup.create", "failure", None);
+        })
     }
     fn probe(&self) -> (Secret, FileVersion) {
         (
@@ -604,26 +646,31 @@ impl Repository {
         rp: &str,
         adapter: &mut dyn Authenticator,
     ) -> io::Result<()> {
-        let root = root.canonicalize()?;
-        let copy = copy.canonicalize()?;
-        if copy.starts_with(&root) || root.starts_with(&copy) {
-            return Err(invalid());
-        }
-        let backup = Self::open_hardware(&copy, rp, adapter, true)?;
-        if read_header(&root)?.1 != backup.header {
-            return Err(invalid());
-        }
-        let mut id = [0; 32];
-        File::open(copy.join("drill-v2"))?.read_exact(&mut id)?;
-        let (key, version) = backup.probe();
-        if backup.store.restore_file(&key, version, ObjectId(id))? != PROBE {
-            return Err(invalid());
-        }
-        backup.scrub()?;
-        publish(
-            &root.join(RECEIPT),
-            &backup.signing.sign(&backup.receipt()).to_bytes(),
-        )
+        (|| {
+            let root = root.canonicalize()?;
+            let copy = copy.canonicalize()?;
+            if copy.starts_with(&root) || root.starts_with(&copy) {
+                return Err(invalid());
+            }
+            let backup = Self::open_hardware(&copy, rp, adapter, true)?;
+            if read_header(&root)?.1 != backup.header {
+                return Err(invalid());
+            }
+            let mut id = [0; 32];
+            File::open(copy.join("drill-v2"))?.read_exact(&mut id)?;
+            let (key, version) = backup.probe();
+            if backup.store.restore_file(&key, version, ObjectId(id))? != PROBE {
+                return Err(invalid());
+            }
+            backup.scrub()?;
+            publish(
+                &root.join(RECEIPT),
+                &backup.signing.sign(&backup.receipt()).to_bytes(),
+            )
+        })()
+        .inspect_err(|_| {
+            crate::diagnostics::event("backup.recovery_drill", "failure", None);
+        })
     }
     pub fn enqueue(&self, id: ObjectId) -> io::Result<usize> {
         let _lock = self.store.lock("write.lock")?;

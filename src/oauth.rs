@@ -115,6 +115,20 @@ fn authorize(client: &str, redirect: &str, state: &str, verifier: &str) -> Url {
 }
 
 fn io_error(error: Error) -> io::Error {
+    let outcome = match error {
+        Error::Configuration => "configuration",
+        Error::Random => "random",
+        Error::Loopback => "loopback",
+        Error::Browser => "browser",
+        Error::Cancelled => "cancelled",
+        Error::Timeout => "timeout",
+        Error::InvalidCallback => "invalid_callback",
+        Error::Denied => "denied",
+        Error::Transport => "transport",
+        Error::Rejected => "rejected",
+        Error::InvalidResponse => "invalid_response",
+    };
+    crate::diagnostics::event("drive.authorization", outcome, None);
     let kind = match error {
         Error::Configuration => ErrorKind::InvalidInput,
         Error::Timeout => ErrorKind::TimedOut,
@@ -348,6 +362,11 @@ fn post(endpoint: &str, fields: &[(&str, &str)]) -> Result<ureq::Body, Error> {
         .send(body.as_bytes())
         .map_err(|_| Error::Transport)?;
     if response.status() != 200 {
+        crate::diagnostics::event(
+            "drive.token_http",
+            "failure",
+            Some(i64::from(response.status().as_u16())),
+        );
         return Err(Error::Rejected);
     }
     Ok(response.into_body())

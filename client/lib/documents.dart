@@ -1,6 +1,7 @@
+import 'diagnostics.dart';
 import 'package:flutter/services.dart';
 
-const _channel = MethodChannel('cryptofile/documents');
+const _channel = DiagnosticChannel('cryptofile/documents');
 const _limit = 4 * 1024 * 1024;
 
 Future<({String name, Uint8List bytes})?> openDocument() async {

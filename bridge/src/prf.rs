@@ -115,6 +115,108 @@ impl Response {
 mod windows {
     use super::*;
     use ring::rand::{SecureRandom, SystemRandom};
+    fn native_diagnostic(
+        stage: u32,
+        outcome: u32,
+        code: i64,
+    ) -> Option<(&'static str, &'static str, Option<i64>)> {
+        let stage = match stage {
+            1 => "webauthn.windows.availability",
+            2 => "webauthn.windows.registration",
+            3 => "webauthn.windows.assertion",
+            4 => "webauthn.windows.owner",
+            _ => return None,
+        };
+        // Keep in sync with WebAuthnEvent in windows.cpp. Never accept native text.
+        let (outcome, numeric) = match outcome {
+            1 => ("api_version", true),
+            2 => ("missing_entry_points", false),
+            3 => ("unsupported_api_version", false),
+            4 => ("supported", false),
+            5 => ("begin", false),
+            6 => ("options_version", true),
+            7 => ("requested_attachment", true),
+            8 => ("requested_user_verification", true),
+            9 => ("requested_prf", true),
+            10 => ("requested_hmac_secret", true),
+            11 => ("requested_resident_key", true),
+            12 => ("requested_flags", true),
+            13 => ("raw_salt", true),
+            14 => ("hresult", true),
+            15 => ("response_returned", true),
+            16 => ("response_version", true),
+            17 => ("prf_enabled", true),
+            18 => ("used_transport", true),
+            19 => ("unsupported_response_version", false),
+            20 => ("missing_prf", false),
+            21 => ("rejected_transport", false),
+            22 => ("invalid_response", false),
+            23 => ("missing_response", false),
+            24 => ("success", false),
+            25 => ("mapped_status", true),
+            26 => ("switch_key_cancelled", false),
+            27 => ("rejected_owner", false),
+            28 => ("requested_salt", true),
+            29 => ("invalid_signature", false),
+            30 => ("invalid_prf", false),
+            31 => ("authenticator_flags", true),
+            _ => return None,
+        };
+        Some((stage, outcome, numeric.then_some(code)))
+    }
+    #[cfg(windows)]
+    #[no_mangle]
+    extern "C" fn vault_webauthn_diagnostic(stage: u32, outcome: u32, code: i64) {
+        if let Some((stage, outcome, code)) = native_diagnostic(stage, outcome, code) {
+            vault_core::diagnostics::event(stage, outcome, code);
+        }
+    }
+    fn mode_event(mode: PrfMode) {
+        vault_core::diagnostics::event(
+            "webauthn.windows.mode",
+            match mode {
+                PrfMode::WebAuthn => "legacy_webauthn",
+                PrfMode::Passkey => "passkey",
+                PrfMode::Ctap2HmacSecret => "ctap2_raw",
+            },
+            None,
+        );
+    }
+    fn verified<T>(stage: &'static str, result: io::Result<T>) -> io::Result<T> {
+        vault_core::diagnostics::event(
+            stage,
+            if result.is_ok() {
+                "verified"
+            } else {
+                "rejected"
+            },
+            None,
+        );
+        result
+    }
+    #[test]
+    fn native_diagnostics_accept_only_known_static_metadata() {
+        assert!(native_diagnostic(0, 1, 9).is_none());
+        assert!(native_diagnostic(1, 0, 9).is_none());
+        assert!(native_diagnostic(1, 32, 9).is_none());
+        for stage in 1..=4 {
+            for outcome in 1..=31 {
+                assert!(native_diagnostic(stage, outcome, 0).is_some());
+            }
+        }
+        assert_eq!(
+            native_diagnostic(2, 14, -2146893783),
+            Some((
+                "webauthn.windows.registration",
+                "hresult",
+                Some(-2146893783)
+            ))
+        );
+        assert_eq!(
+            native_diagnostic(3, 20, 123),
+            Some(("webauthn.windows.assertion", "missing_prf", None))
+        );
+    }
     extern "C" {
         #[cfg(windows)]
         fn vault_webauthn_available() -> i32;
@@ -180,20 +282,28 @@ mod windows {
         passkey: bool,
         raw_salt: bool,
     ) -> io::Result<Response> {
-        let mut json = client_data(rp, challenge, salt.is_none())?;
+        let stage = if salt.is_none() {
+            "webauthn.windows.registration.prepare"
+        } else {
+            "webauthn.windows.assertion.prepare"
+        };
+        let mut json = verified(stage, client_data(rp, challenge, salt.is_none()))?;
         let site: Vec<_> = rp.encode_utf16().chain([0]).collect();
         let mut user = [0; 32];
         let mut value = salt.copied().unwrap_or_default();
         let mut id = id.to_vec();
         let mut out = Response::empty();
         let account = if salt.is_none() {
-            SystemRandom::new().fill(&mut user).map_err(|_| reject())?;
+            verified(
+                "webauthn.windows.registration.user_random",
+                SystemRandom::new().fill(&mut user).map_err(|_| reject()),
+            )?;
             user.as_mut_ptr()
         } else {
             std::ptr::null_mut()
         };
         // SAFETY: the SDK wrapper copies bounded results synchronously into repr(C) storage.
-        match unsafe {
+        let status = unsafe {
             vault_webauthn(
                 site.as_ptr(),
                 json.as_mut_ptr(),
@@ -207,7 +317,13 @@ mod windows {
                 raw_salt.into(),
                 &mut out,
             )
-        } {
+        };
+        vault_core::diagnostics::event(
+            "webauthn.windows.native_return",
+            if status == 0 { "success" } else { "failure" },
+            Some(i64::from(status)),
+        );
+        match status {
             0 => Ok(out),
             50 => Err(io::ErrorKind::Unsupported.into()),
             1223 => Err(io::ErrorKind::Interrupted.into()),
@@ -224,23 +340,37 @@ mod windows {
             exclude: &[u8],
             backup: bool,
         ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+            mode_event(self.mode);
             let mut nonce = [0; 32];
-            SystemRandom::new().fill(&mut nonce).map_err(|_| reject())?;
-            call(
+            verified(
+                "webauthn.windows.registration.challenge_random",
+                SystemRandom::new().fill(&mut nonce).map_err(|_| reject()),
+            )?;
+            let raw_salt = verified("webauthn.windows.salt_mode", self.raw_salt(rp))?;
+            let response = call(
                 rp,
                 exclude,
                 &nonce,
                 None,
                 backup,
                 self.mode == PrfMode::Passkey,
-                self.raw_salt(rp)?,
-            )?
-            .registration(rp, self.mode)
+                raw_salt,
+            )?;
+            verified(
+                "webauthn.windows.registration.validate",
+                response.registration(rp, self.mode),
+            )
         }
         fn select(&mut self, public: &[u8]) -> io::Result<()> {
             if public.len() != 65 || public[0] != 4 {
+                vault_core::diagnostics::event(
+                    "webauthn.windows.select",
+                    "invalid_public_key",
+                    None,
+                );
                 return Err(reject());
             }
+            vault_core::diagnostics::event("webauthn.windows.select", "accepted", None);
             self.public = public.to_vec();
             Ok(())
         }
@@ -256,6 +386,8 @@ mod windows {
             salt: &[u8; 32],
             challenge: &[u8; 32],
         ) -> io::Result<Secret> {
+            mode_event(self.mode);
+            let raw_salt = verified("webauthn.windows.salt_mode", self.raw_salt(rp))?;
             let response = call(
                 rp,
                 id,
@@ -263,9 +395,12 @@ mod windows {
                 Some(salt),
                 false,
                 self.mode == PrfMode::Passkey,
-                self.raw_salt(rp)?,
+                raw_salt,
             )?;
-            response.assertion(rp, id, &self.public, challenge, self.mode)
+            verified(
+                "webauthn.windows.assertion.validate",
+                response.assertion(rp, id, &self.public, challenge, self.mode),
+            )
         }
     }
 }

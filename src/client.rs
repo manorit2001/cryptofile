@@ -371,6 +371,7 @@ fn dispatch_configured(
     on_ac: bool,
     drive_config: Option<&str>,
 ) -> io::Result<Value> {
+    crate::diagnostics::operation(req.op);
     if req.defer_backup && (req.op != "init" || req.hardware.is_none() || trusted.is_none()) {
         return Err(invalid());
     }
@@ -422,7 +423,9 @@ fn dispatch_configured(
         let Some(store) = drive_custody else {
             return crate::oauth::mobile::access(&drive_slot(repo, client_id));
         };
-        let refresh = store.load(&drive_slot(repo, client_id))?;
+        let refresh = store.load(&drive_slot(repo, client_id)).inspect_err(|_| {
+            crate::diagnostics::event("drive.token_store.load", "failure", None);
+        })?;
         check()?;
         crate::oauth::refresh(
             client_id,
@@ -719,15 +722,22 @@ fn dispatch_configured(
                 match store.load(&slot) {
                     Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        crate::diagnostics::event("drive.token_store.load", "failure", None);
+                        return Err(e);
+                    }
                 }
                 let refresh = crate::oauth::connect(client_id, &check)?;
                 check()?;
-                store.save(&slot, refresh.as_bytes())?;
+                store.save(&slot, refresh.as_bytes()).inspect_err(|_| {
+                    crate::diagnostics::event("drive.token_store.save", "failure", None);
+                })?;
             }
             "disconnect-drive" => {
                 if let Some(store) = drive_custody {
-                    store.remove(&slot)?
+                    store.remove(&slot).inspect_err(|_| {
+                        crate::diagnostics::event("drive.token_store.remove", "failure", None);
+                    })?
                 } else {
                     crate::oauth::mobile::clear()
                 }

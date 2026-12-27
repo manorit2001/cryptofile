@@ -114,7 +114,10 @@ fn run() -> io::Result<Value> {
     }
 }
 fn main() -> ExitCode {
-    match run() {
+    let request = vault_core::diagnostics::Request::new(&env::args().nth(1).unwrap_or_default());
+    let result = run();
+    request.finish(&result);
+    match result {
         Ok(value) => {
             println!("{value}");
             ExitCode::SUCCESS

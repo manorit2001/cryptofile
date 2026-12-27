@@ -10,6 +10,7 @@ use std::{
 pub mod ctap2;
 #[cfg(windows)]
 mod custody;
+mod diagnostics;
 #[cfg(target_os = "linux")]
 mod linux_drive;
 #[cfg(target_os = "macos")]
@@ -203,18 +204,22 @@ fn request(
     generation: u64,
     provider: Option<prompt::Provider>,
 ) -> *mut c_char {
+    let request = vault_core::diagnostics::Request::new("ffi");
     if root.is_null() || input.is_null() {
+        request.finish(&Err::<(), _>(std::io::ErrorKind::InvalidInput.into()));
         return ptr::null_mut();
     }
     catch_unwind(|| {
         // SAFETY: Dart retains both strings until this synchronous call returns.
         let (root, input) = unsafe { (CStr::from_ptr(root), CStr::from_ptr(input)) };
-        let value = match client(
+        let result = client(
             Path::new(root.to_str().ok()?),
             input.to_bytes(),
             generation,
             provider,
-        ) {
+        );
+        request.finish(&result);
+        let value = match result {
             Ok(value) => value,
             Err(e) => {
                 return Some(

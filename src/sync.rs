@@ -40,6 +40,7 @@ impl From<io::Error> for Error {
 }
 impl From<ureq::Error> for Error {
     fn from(_: ureq::Error) -> Self {
+        crate::diagnostics::event("sync.transport", "failure", None);
         Self::Transient
     }
 }
@@ -481,6 +482,9 @@ fn json(response: &mut Response<Body>) -> Result<serde_json::Value> {
 }
 fn check(mut response: Response<Body>) -> Result<Response<Body>> {
     let status = response.status().as_u16();
+    if !matches!(status, 200 | 201 | 206 | 308) {
+        crate::diagnostics::event("sync.http", "failure", Some(i64::from(status)));
+    }
     if matches!(status, 429 | 503) {
         if let Some(value) = response
             .headers()

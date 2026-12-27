@@ -224,7 +224,13 @@ impl Authenticator for Direct<'_> {
             if !exclude.is_empty() {
                 ok(fido_cred_exclude(c.0, exclude.as_ptr(), exclude.len()))?;
             }
-            ok(fido_dev_make_cred(d.dev.0, c.0, d.pin.as_ptr().cast()))?;
+            let status = fido_dev_make_cred(d.dev.0, c.0, d.pin.as_ptr().cast());
+            vault_core::diagnostics::event(
+                "ctap2.create",
+                if status == 0 { "ok" } else { "failed" },
+                Some(i64::from(status)),
+            );
+            ok(status)?;
             if fido_cred_flags(c.0) & 5 != 5 {
                 return Err(reject());
             }
@@ -302,7 +308,13 @@ impl VerifiedPrf for Direct<'_> {
         let d = self.device("Cryptofile: use only the selected key and enter its PIN")?;
         // SAFETY: the device and its NUL-terminated PIN live through the call.
         unsafe {
-            ok(fido_dev_get_assert(d.dev.0, a.0, d.pin.as_ptr().cast()))?;
+            let status = fido_dev_get_assert(d.dev.0, a.0, d.pin.as_ptr().cast());
+            vault_core::diagnostics::event(
+                "ctap2.get",
+                if status == 0 { "ok" } else { "failed" },
+                Some(i64::from(status)),
+            );
+            ok(status)?;
             if fido_assert_count(a.0) != 1 {
                 return Err(reject());
             }

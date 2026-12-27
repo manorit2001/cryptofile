@@ -1,3 +1,4 @@
+import 'diagnostics.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -24,7 +25,10 @@ typedef Transport =
       Map<String, Object> request,
     );
 
-Future<Map<String, dynamic>> send(
+Future<Map<String, dynamic>> send(String repo, Map<String, Object> request) =>
+    traceTransport(false, request, () => _send(repo, request));
+
+Future<Map<String, dynamic>> _send(
   String repo,
   Map<String, Object> request,
 ) async {
@@ -460,5 +464,31 @@ class Vault {
     } finally {
       bytes.fillRange(0, bytes.length, 0);
     }
+  }
+}
+
+Future<Map<String, dynamic>> traceTransport(
+  bool native,
+  Map<String, Object> request,
+  Future<Map<String, dynamic>> Function() call,
+) async {
+  diagnostics.operation(request['op']);
+  diagnostics.event(
+    native ? DiagnosticEvent.nativeStart : DiagnosticEvent.cliStart,
+  );
+  try {
+    final result = await call();
+    diagnostics.event(
+      native ? DiagnosticEvent.nativeDone : DiagnosticEvent.cliDone,
+    );
+    return result;
+  } catch (e) {
+    diagnostics.event(
+      native ? DiagnosticEvent.nativeFailed : DiagnosticEvent.cliFailed,
+    );
+    diagnostics.event(
+      e is VaultError ? DiagnosticEvent.vaultFailure : failureType(e),
+    );
+    rethrow;
   }
 }

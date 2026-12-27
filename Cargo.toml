@@ -27,3 +27,6 @@ resolver = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[target."cfg(windows)".dependencies]
+winreg = "0.55"

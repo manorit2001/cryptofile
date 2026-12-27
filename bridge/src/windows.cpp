@@ -1,6 +1,21 @@
 #include <windows.h>
 #include <webauthn.h>
 #include <cstring>
+// Numeric metadata only crosses this boundary; Rust maps it to fixed log labels.
+extern "C" void vault_webauthn_diagnostic(DWORD stage, DWORD outcome, long long code);
+enum class WebAuthnStage : DWORD { Availability = 1, Registration, Assertion, Owner };
+enum class WebAuthnEvent : DWORD {
+  ApiVersion = 1, MissingEntryPoints, UnsupportedApiVersion, Supported, Begin,
+  OptionsVersion, RequestedAttachment, RequestedVerification, RequestedPrf,
+  RequestedHmacSecret, RequestedResidentKey, RequestedFlags, RawSalt,
+  Hresult, ResponseReturned, ResponseVersion, PrfEnabled, UsedTransport,
+  UnsupportedResponseVersion, MissingPrf, RejectedTransport, InvalidResponse,
+  MissingResponse, Success, MappedStatus, SwitchKeyCancelled, RejectedOwner,
+  RequestedSalt, InvalidSignature, InvalidPrf, AuthenticatorFlags
+};
+static void diagnostic(WebAuthnStage stage, WebAuthnEvent outcome, long long code = 0) {
+  vault_webauthn_diagnostic(static_cast<DWORD>(stage), static_cast<DWORD>(outcome), code);
+}
 
 // Keep SDK structure layouts in the SDK. Never pass an OS allocation to Dart.
 struct Response {
@@ -34,8 +49,16 @@ struct WebAuthn {
   decltype(&WebAuthNFreeAssertion) free_assertion = load<decltype(free_assertion)>("WebAuthNFreeAssertion");
 
   bool supported() const {
-    return version && create && free_attestation && get && free_assertion &&
-           version() >= WEBAUTHN_API_VERSION_6;
+    const auto stage = WebAuthnStage::Availability;
+    DWORD number = version ? version() : 0;
+    if (version) diagnostic(stage, WebAuthnEvent::ApiVersion, number);
+    if (!version || !create || !free_attestation || !get || !free_assertion) {
+      diagnostic(stage, WebAuthnEvent::MissingEntryPoints);
+      return false;
+    }
+    bool supported = number >= WEBAUTHN_API_VERSION_6;
+    diagnostic(stage, supported ? WebAuthnEvent::Supported : WebAuthnEvent::UnsupportedApiVersion);
+    return supported;
   }
 };
 
@@ -55,6 +78,9 @@ static DWORD webauthn(const WebAuthn& api, HWND owner, const wchar_t* rp,
                       BYTE* json, DWORD json_len, BYTE* id, DWORD id_len,
                       BYTE* salt, BYTE* user, BOOL backup, BOOL passkey,
                       BOOL raw_salt, Response* out) {
+  const auto stage = user ? WebAuthnStage::Registration : WebAuthnStage::Assertion;
+  diagnostic(stage, WebAuthnEvent::Begin);
+  diagnostic(stage, WebAuthnEvent::RawSalt, raw_salt != FALSE);
   WEBAUTHN_CLIENT_DATA client{1, json_len, json, WEBAUTHN_HASH_ALGORITHM_SHA_256};
   WEBAUTHN_CREDENTIAL_EX credential{1, id_len, id, WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY,
                                     passkey ? 0UL : WEBAUTHN_CTAP_TRANSPORT_USB};
@@ -67,8 +93,10 @@ static DWORD webauthn(const WebAuthn& api, HWND owner, const wchar_t* rp,
   if (user) {
     if (!passkey && id_len &&
         MessageBoxW(owner, L"Switch to a different USB security key for registration.",
-                    L"Cryptofile security key", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+                    L"Cryptofile security key", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) {
+      diagnostic(stage, WebAuthnEvent::SwitchKeyCancelled);
       return ERROR_CANCELLED;
+    }
     WEBAUTHN_RP_ENTITY_INFORMATION site{1, rp, L"Cryptofile", nullptr};
     const wchar_t* name = backup ? L"Cryptofile backup" : L"Cryptofile primary";
     WEBAUTHN_USER_ENTITY_INFORMATION person{1, 32, user, name, nullptr, name};
@@ -87,17 +115,43 @@ static DWORD webauthn(const WebAuthn& api, HWND owner, const wchar_t* rp,
     opt.bEnablePrf = TRUE;
     opt.bRequireResidentKey = passkey;
     if (id_len) opt.pExcludeCredentialList = &list;
+    diagnostic(stage, WebAuthnEvent::OptionsVersion, opt.dwVersion);
+    diagnostic(stage, WebAuthnEvent::RequestedAttachment, opt.dwAuthenticatorAttachment);
+    diagnostic(stage, WebAuthnEvent::RequestedVerification, opt.dwUserVerificationRequirement);
+    diagnostic(stage, WebAuthnEvent::RequestedPrf, opt.bEnablePrf);
+    diagnostic(stage, WebAuthnEvent::RequestedHmacSecret, hmac_secret);
+    diagnostic(stage, WebAuthnEvent::RequestedResidentKey, opt.bRequireResidentKey);
+    diagnostic(stage, WebAuthnEvent::RequestedFlags, opt.dwFlags);
     PWEBAUTHN_CREDENTIAL_ATTESTATION a = nullptr;
     HRESULT hr = api.create(owner, &site, &person, &params, &client, &opt, &a);
+    diagnostic(stage, WebAuthnEvent::Hresult, hr);
+    diagnostic(stage, WebAuthnEvent::ResponseReturned, a != nullptr);
     if (SUCCEEDED(hr) && a) {
-      if (a->dwVersion < WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_5 ||
-          !a->bPrfEnabled || (!passkey && a->dwUsedTransport != WEBAUTHN_CTAP_TRANSPORT_USB))
+      diagnostic(stage, WebAuthnEvent::ResponseVersion, a->dwVersion);
+      if (a->pbAuthenticatorData && a->cbAuthenticatorData >= 37)
+        diagnostic(stage, WebAuthnEvent::AuthenticatorFlags, a->pbAuthenticatorData[32]);
+      if (a->dwVersion >= WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_4)
+        diagnostic(stage, WebAuthnEvent::UsedTransport, a->dwUsedTransport);
+      if (a->dwVersion >= WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_5)
+        diagnostic(stage, WebAuthnEvent::PrfEnabled, a->bPrfEnabled);
+      if (a->dwVersion < WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_5) {
+        diagnostic(stage, WebAuthnEvent::UnsupportedResponseVersion);
         status = ERROR_NOT_SUPPORTED;
-      else if (copy_response(out,a->cbAuthenticatorData,a->pbAuthenticatorData,a->cbCredentialId,a->pbCredentialId))
+      } else if (!a->bPrfEnabled) {
+        diagnostic(stage, WebAuthnEvent::MissingPrf);
+        status = ERROR_NOT_SUPPORTED;
+      } else if (!passkey && a->dwUsedTransport != WEBAUTHN_CTAP_TRANSPORT_USB) {
+        diagnostic(stage, WebAuthnEvent::RejectedTransport);
+        status = ERROR_NOT_SUPPORTED;
+      } else if (copy_response(out,a->cbAuthenticatorData,a->pbAuthenticatorData,a->cbCredentialId,a->pbCredentialId)) {
+        diagnostic(stage, WebAuthnEvent::Success);
         status = ERROR_SUCCESS;
-    }
+      } else diagnostic(stage, WebAuthnEvent::InvalidResponse);
+    } else if (SUCCEEDED(hr)) diagnostic(stage, WebAuthnEvent::MissingResponse);
     if (a) api.free_attestation(a);
-    return FAILED(hr) ? failure(hr) : status;
+    status = FAILED(hr) ? failure(hr) : status;
+    diagnostic(stage, WebAuthnEvent::MappedStatus, status);
+    return status;
   }
   WEBAUTHN_HMAC_SECRET_SALT first{32, salt, 0, nullptr};
   WEBAUTHN_HMAC_SECRET_SALT_VALUES values{&first, 0, nullptr};
@@ -110,24 +164,50 @@ static DWORD webauthn(const WebAuthn& api, HWND owner, const wchar_t* rp,
   // Passkeys and legacy WebAuthn slots use the SDK's PRF salt transform.
   if (raw_salt) opt.dwFlags = WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG;
   opt.pHmacSecretSaltValues = &values;
+  diagnostic(stage, WebAuthnEvent::OptionsVersion, opt.dwVersion);
+  diagnostic(stage, WebAuthnEvent::RequestedAttachment, opt.dwAuthenticatorAttachment);
+  diagnostic(stage, WebAuthnEvent::RequestedVerification, opt.dwUserVerificationRequirement);
+  diagnostic(stage, WebAuthnEvent::RequestedFlags, opt.dwFlags);
+  diagnostic(stage, WebAuthnEvent::RequestedSalt, opt.pHmacSecretSaltValues != nullptr);
   PWEBAUTHN_ASSERTION a = nullptr;
   HRESULT hr = api.get(owner, rp, &client, &opt, &a);
+  diagnostic(stage, WebAuthnEvent::Hresult, hr);
+  diagnostic(stage, WebAuthnEvent::ResponseReturned, a != nullptr);
   if (SUCCEEDED(hr) && a) {
+    diagnostic(stage, WebAuthnEvent::ResponseVersion, a->dwVersion);
+    if (a->pbAuthenticatorData && a->cbAuthenticatorData >= 37)
+      diagnostic(stage, WebAuthnEvent::AuthenticatorFlags, a->pbAuthenticatorData[32]);
+    if (a->dwVersion >= WEBAUTHN_ASSERTION_VERSION_4)
+      diagnostic(stage, WebAuthnEvent::UsedTransport, a->dwUsedTransport);
     auto result = a->dwVersion >= WEBAUTHN_ASSERTION_VERSION_3 ? a->pHmacSecret : nullptr;
-    if (!result || !result->pbFirst || result->cbFirst != 32 ||
-        a->dwVersion < WEBAUTHN_ASSERTION_VERSION_4 ||
-        (!passkey && a->dwUsedTransport != WEBAUTHN_CTAP_TRANSPORT_USB)) status = ERROR_NOT_SUPPORTED;
-    else if (a->pbSignature && a->cbSignature && a->cbSignature <= sizeof(out->sig) &&
-             copy_response(out,a->cbAuthenticatorData,a->pbAuthenticatorData,a->Credential.cbId,a->Credential.pbId)) {
+    diagnostic(stage, WebAuthnEvent::PrfEnabled, result && result->pbFirst && result->cbFirst == 32);
+    if (a->dwVersion < WEBAUTHN_ASSERTION_VERSION_4) {
+      diagnostic(stage, WebAuthnEvent::UnsupportedResponseVersion);
+      status = ERROR_NOT_SUPPORTED;
+    } else if (!result || !result->pbFirst) {
+      diagnostic(stage, WebAuthnEvent::MissingPrf);
+      status = ERROR_NOT_SUPPORTED;
+    } else if (result->cbFirst != 32) {
+      diagnostic(stage, WebAuthnEvent::InvalidPrf);
+      status = ERROR_NOT_SUPPORTED;
+    } else if (!passkey && a->dwUsedTransport != WEBAUTHN_CTAP_TRANSPORT_USB) {
+      diagnostic(stage, WebAuthnEvent::RejectedTransport);
+      status = ERROR_NOT_SUPPORTED;
+    } else if (!a->pbSignature || !a->cbSignature || a->cbSignature > sizeof(out->sig)) {
+      diagnostic(stage, WebAuthnEvent::InvalidSignature);
+    } else if (copy_response(out,a->cbAuthenticatorData,a->pbAuthenticatorData,a->Credential.cbId,a->Credential.pbId)) {
       memcpy(out->sig,a->pbSignature,a->cbSignature);
       out->sig_len = a->cbSignature;
       memcpy(out->prf,result->pbFirst,32);
+      diagnostic(stage, WebAuthnEvent::Success);
       status = ERROR_SUCCESS;
-    }
+    } else diagnostic(stage, WebAuthnEvent::InvalidResponse);
     if (result && result->pbFirst && result->cbFirst == 32) SecureZeroMemory(result->pbFirst,32);
-  }
+  } else if (SUCCEEDED(hr)) diagnostic(stage, WebAuthnEvent::MissingResponse);
   if (a) api.free_assertion(a);
-  return FAILED(hr) ? failure(hr) : status;
+  status = FAILED(hr) ? failure(hr) : status;
+  diagnostic(stage, WebAuthnEvent::MappedStatus, status);
+  return status;
 }
 
 extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
@@ -137,8 +217,10 @@ extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
   if (!api.supported()) return ERROR_NOT_SUPPORTED;
   HWND owner = GetForegroundWindow();
   DWORD pid = 0;
-  if (!owner || !GetWindowThreadProcessId(owner, &pid) || pid != GetCurrentProcessId())
+  if (!owner || !GetWindowThreadProcessId(owner, &pid) || pid != GetCurrentProcessId()) {
+    diagnostic(WebAuthnStage::Owner, WebAuthnEvent::RejectedOwner);
     return ERROR_CANCELLED;
+  }
   return webauthn(api, owner, rp, json, json_len, id, id_len, salt, user,
                   backup, passkey, raw_salt, out);
 }

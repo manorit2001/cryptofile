@@ -4,11 +4,36 @@
 #include <cwchar>
 #include <cstdio>
 #include <initializer_list>
+#include <vector>
 
 #define CHECK(condition) do { if (!(condition)) { \
   std::fprintf(stderr, "line %d: %s\n", __LINE__, #condition); std::abort(); \
 } } while (false)
 
+static_assert(static_cast<DWORD>(WebAuthnStage::Owner) == 4, "Rust stage mapping");
+static_assert(static_cast<DWORD>(WebAuthnEvent::AuthenticatorFlags) == 31, "Rust event mapping");
+struct Diagnostic { DWORD stage, outcome; long long code; };
+static std::vector<Diagnostic> diagnostics;
+extern "C" void vault_webauthn_diagnostic(DWORD stage, DWORD outcome, long long code) {
+  diagnostics.push_back({stage, outcome, code});
+}
+static void logged(WebAuthnStage stage, WebAuthnEvent outcome, long long code = 0) {
+  for (const auto& event : diagnostics) {
+    if (event.stage == static_cast<DWORD>(stage) &&
+        event.outcome == static_cast<DWORD>(outcome) && event.code == code) return;
+  }
+  CHECK(false);
+}
+static void response_logged(WebAuthnStage stage, HRESULT result, DWORD status) {
+  logged(stage, WebAuthnEvent::Hresult, result);
+  logged(stage, WebAuthnEvent::MappedStatus, status);
+  size_t hresult_index = diagnostics.size(), status_index = diagnostics.size();
+  for (size_t i = 0; i < diagnostics.size(); ++i) {
+    if (diagnostics[i].outcome == static_cast<DWORD>(WebAuthnEvent::Hresult)) hresult_index = i;
+    if (diagnostics[i].outcome == static_cast<DWORD>(WebAuthnEvent::MappedStatus)) status_index = i;
+  }
+  CHECK(hresult_index < status_index); // Preserve the original error before mapping.
+}
 static DWORD api_version = 6;
 static DWORD WINAPI version() { return api_version; }
 static WEBAUTHN_CREDENTIAL_ATTESTATION attestation{};
@@ -73,8 +98,10 @@ static void WINAPI free_assertion(PWEBAUTHN_ASSERTION a) {
   CHECK(a == &assertion); ++frees;
 }
 static void reset() {
+  diagnostics.clear();
   result = S_OK;
   return_response = true;
+  auth[32] = 0x45;
   attestation = {};
   attestation.dwVersion = WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_5;
   attestation.bPrfEnabled = TRUE;
@@ -107,10 +134,14 @@ int main() {
   api.free_assertion = free_assertion;
   for (DWORD v : {5UL, 6UL, 9UL}) {
     api_version = v;
+    diagnostics.clear();
     CHECK(api.supported() == (v >= 6));
+    logged(WebAuthnStage::Availability, WebAuthnEvent::ApiVersion, v);
+    logged(WebAuthnStage::Availability, v >= 6 ? WebAuthnEvent::Supported : WebAuthnEvent::UnsupportedApiVersion);
   }
   api.get = nullptr;
   CHECK(!api.supported());
+  logged(WebAuthnStage::Availability, WebAuthnEvent::MissingEntryPoints);
   api.get = get;
   Response out{};
   BYTE user[32]{}, json[2]{'{', '}'};
@@ -118,6 +149,23 @@ int main() {
     auto calls = creates, released = frees;
     auto status = webauthn(api, nullptr, L"vault.example", json, sizeof(json),
         credential_id, 0, salt, user, FALSE, passkey, raw_salt, &out);
+    response_logged(WebAuthnStage::Registration, result, status);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::RequestedPrf, TRUE);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::RequestedHmacSecret, TRUE);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::RequestedResidentKey, passkey);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::OptionsVersion, 6);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::RequestedAttachment, passkey ?
+        WEBAUTHN_AUTHENTICATOR_ATTACHMENT_ANY : WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::RequestedVerification, WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::ResponseReturned, return_response);
+    if (SUCCEEDED(result) && return_response) {
+      logged(WebAuthnStage::Registration, WebAuthnEvent::ResponseVersion, attestation.dwVersion);
+      logged(WebAuthnStage::Registration, WebAuthnEvent::AuthenticatorFlags, auth[32]);
+      if (attestation.dwVersion >= WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_5)
+        logged(WebAuthnStage::Registration, WebAuthnEvent::PrfEnabled, attestation.bPrfEnabled);
+      if (attestation.dwVersion >= WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_4)
+        logged(WebAuthnStage::Registration, WebAuthnEvent::UsedTransport, attestation.dwUsedTransport);
+    }
     CHECK(creates == calls + 1); // No retry after an unsupported response.
     CHECK(frees == released + (return_response ? 1 : 0));
     return status;
@@ -126,6 +174,19 @@ int main() {
     auto calls = gets, released = frees;
     auto status = webauthn(api, nullptr, L"vault.example", json, sizeof(json),
         credential_id, sizeof(credential_id), salt, nullptr, FALSE, passkey, raw_salt, &out);
+    response_logged(WebAuthnStage::Assertion, result, status);
+    logged(WebAuthnStage::Assertion, WebAuthnEvent::OptionsVersion, 6);
+    logged(WebAuthnStage::Assertion, WebAuthnEvent::RawSalt, raw_salt);
+    logged(WebAuthnStage::Assertion, WebAuthnEvent::RequestedFlags, raw_salt ? WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG : 0);
+    logged(WebAuthnStage::Assertion, WebAuthnEvent::RequestedSalt, TRUE);
+    logged(WebAuthnStage::Assertion, WebAuthnEvent::ResponseReturned, return_response);
+    if (SUCCEEDED(result) && return_response) {
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::ResponseVersion, assertion.dwVersion);
+      if (assertion.pbAuthenticatorData)
+        logged(WebAuthnStage::Assertion, WebAuthnEvent::AuthenticatorFlags, auth[32]);
+      if (assertion.dwVersion >= WEBAUTHN_ASSERTION_VERSION_4)
+        logged(WebAuthnStage::Assertion, WebAuthnEvent::UsedTransport, assertion.dwUsedTransport);
+    }
     CHECK(gets == calls + 1);
     CHECK(frees == released + (return_response ? 1 : 0));
     return status;
@@ -134,39 +195,62 @@ int main() {
     passkey = platform;
     reset();
     CHECK(registration() == ERROR_SUCCESS);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::Success);
     CHECK(out.auth_len == sizeof(auth) && out.id_len == sizeof(credential_id));
     attestation.bPrfEnabled = FALSE;
     CHECK(registration() == ERROR_NOT_SUPPORTED); // No non-PRF fallback.
+    logged(WebAuthnStage::Registration, WebAuthnEvent::MissingPrf);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::PrfEnabled, FALSE);
     reset(); attestation.dwVersion = WEBAUTHN_CREDENTIAL_ATTESTATION_VERSION_4;
     CHECK(registration() == ERROR_NOT_SUPPORTED);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::UnsupportedResponseVersion);
     reset(); attestation.dwUsedTransport = WEBAUTHN_CTAP_TRANSPORT_INTERNAL;
     CHECK(registration() == (passkey ? ERROR_SUCCESS : ERROR_NOT_SUPPORTED));
+    logged(WebAuthnStage::Registration, passkey ? WebAuthnEvent::Success : WebAuthnEvent::RejectedTransport);
     reset(); attestation.cbAuthenticatorData = sizeof(out.auth) + 1;
     CHECK(registration() == ERROR_INVALID_DATA);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::InvalidResponse);
     reset(); return_response = false;
     CHECK(registration() == ERROR_INVALID_DATA);
+    logged(WebAuthnStage::Registration, WebAuthnEvent::MissingResponse);
     reset(); result = NTE_USER_CANCELLED;
     CHECK(registration() == ERROR_CANCELLED);
     for (bool raw : {false, true}) {
       raw_salt = raw;
       reset();
       CHECK(evaluate() == ERROR_SUCCESS);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::Success);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::PrfEnabled, TRUE);
       for (auto byte : out.prf) CHECK(byte == 0x5a);
       for (auto byte : secret) CHECK(byte == 0);
       reset(); assertion.pHmacSecret = nullptr;
       CHECK(evaluate() == ERROR_NOT_SUPPORTED);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::MissingPrf);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::PrfEnabled, FALSE);
       reset(); hmac.pbFirst = nullptr;
       CHECK(evaluate() == ERROR_NOT_SUPPORTED);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::MissingPrf);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::PrfEnabled, FALSE);
       reset(); hmac.cbFirst = 31;
       CHECK(evaluate() == ERROR_NOT_SUPPORTED);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::InvalidPrf);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::PrfEnabled, FALSE);
       reset(); assertion.dwVersion = WEBAUTHN_ASSERTION_VERSION_2;
       CHECK(evaluate() == ERROR_NOT_SUPPORTED);
       reset(); assertion.dwVersion = WEBAUTHN_ASSERTION_VERSION_3;
       CHECK(evaluate() == ERROR_NOT_SUPPORTED);
       reset(); assertion.dwUsedTransport = WEBAUTHN_CTAP_TRANSPORT_INTERNAL;
       CHECK(evaluate() == (passkey ? ERROR_SUCCESS : ERROR_NOT_SUPPORTED));
+      logged(WebAuthnStage::Assertion, passkey ? WebAuthnEvent::Success : WebAuthnEvent::RejectedTransport);
       reset(); return_response = false;
       CHECK(evaluate() == ERROR_INVALID_DATA);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::MissingResponse);
+      reset(); assertion.pbSignature = nullptr;
+      CHECK(evaluate() == ERROR_INVALID_DATA);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::InvalidSignature);
+      reset(); assertion.pbAuthenticatorData = nullptr;
+      CHECK(evaluate() == ERROR_INVALID_DATA);
+      logged(WebAuthnStage::Assertion, WebAuthnEvent::InvalidResponse);
       reset(); result = NTE_NOT_SUPPORTED;
       auto calls = gets;
       CHECK(evaluate() == ERROR_NOT_SUPPORTED);

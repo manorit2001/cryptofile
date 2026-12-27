@@ -1,3 +1,4 @@
+import 'diagnostics.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
@@ -26,6 +27,9 @@ DynamicLibrary _library() => _apple
         Platform.isAndroid ? 'libvault_bridge.so' : libraryPath,
       );
 
+void configureDiagnostics(String? directory) =>
+    diagnostics.configure(_library(), directory);
+
 bool get prfConfigured {
   if (!Platform.isWindows || !nativeAvailable) return false;
   final lib = _library();
@@ -52,7 +56,7 @@ bool get nativeAvailable {
 
 const _rp = String.fromEnvironment('CRYPTOFILE_PASSKEY_RP');
 const _androidOrigin = String.fromEnvironment('CRYPTOFILE_ANDROID_ORIGIN');
-const _channel = MethodChannel('cryptofile/passkeys');
+const _channel = DiagnosticChannel('cryptofile/passkeys');
 final _browser = BrowserPasskeys();
 typedef _Notify = Void Function(Uint64, Pointer<Utf8>);
 typedef _Prompt = (String, String, int);
@@ -138,6 +142,11 @@ Future<void> _prompt(int id, Pointer<Utf8> data, int generation) async {
 int _generation() => _library()
     .lookupFunction<Uint64 Function(), int Function()>('vault_generation')();
 Future<Map<String, dynamic>> nativeRequest(
+  String root,
+  Map<String, Object> request,
+) => traceTransport(true, request, () => _nativeRequest(root, request));
+
+Future<Map<String, dynamic>> _nativeRequest(
   String root,
   Map<String, Object> request,
 ) async {

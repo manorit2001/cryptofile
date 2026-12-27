@@ -12,6 +12,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub mod client;
+pub mod diagnostics;
 pub mod keys;
 mod manifest;
 pub mod oauth;
