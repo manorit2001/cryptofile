@@ -1,0 +1,35 @@
+name: Local PWA checks
+on:
+  push:
+    paths: &files
+      - 'client/web/preview/**'
+      - 'client/web/passkeys.mjs'
+      - 'scripts/serve_pwa.py'
+      - 'scripts/test_serve_pwa.py'
+      - '.github/workflows/pwa.yml'
+  pull_request:
+    paths: *files
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check mocked Google authorization and upload
+        run: python3 -B -m unittest discover -s scripts -p test_serve_pwa.py -v
+      - name: Install Chromium for the browser test
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pwa" --no-audit --no-fund playwright@1.58.2
+          "$RUNNER_TEMP/pwa/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Exercise the local locker and mocked Drive flow
+        run: |
+          python3 -B scripts/serve_pwa.py &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --fail --silent --retry-connrefused --retry 5 http://localhost:8787/preview/ -o /dev/null
+          NODE_PATH="$RUNNER_TEMP/pwa/node_modules" node client/web/preview/browser.test.cjs
