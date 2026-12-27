@@ -4,9 +4,11 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
+from datetime import datetime
 from http.cookies import CookieError, SimpleCookie
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -29,6 +31,8 @@ SCOPE = "https://www.googleapis.com/auth/drive.file"
 SESSIONS = {}
 LOCK = threading.RLock()
 DIAGNOSTICS = deque(maxlen=100)
+MAX_BACKUP = 32 * 1024 * 1024
+DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
 DIAGNOSTIC_EVENTS = frozenset({"authorization_failed", "upload_failed", "disconnect_failed"})
 
 def diagnostic(event):
@@ -63,6 +67,30 @@ def google_request(url, data, headers):
         return json.loads(response.read(65537))
 
 
+def drive_get(url, token, limit):
+    request = Request(url, headers={"Authorization": "Bearer " + token}, method="GET")
+    with build_opener(NoRedirect()).open(request, timeout=30) as response:
+        body = response.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError()
+    return json.loads(body)
+
+
+def backup_metadata(item):
+    if not isinstance(item, dict) or item.get("name") != "files.locker" or item.get("mimeType") != "application/octet-stream" or item.get("trashed") is not False:
+        raise ValueError()
+    file_id, modified, size = item.get("id"), item.get("modifiedTime"), item.get("size")
+    if not isinstance(file_id, str) or not DRIVE_ID.fullmatch(file_id) or not isinstance(modified, str) or not isinstance(size, str) or not size.isascii() or not size.isdecimal() or len(size) > 10:
+        raise ValueError()
+    size = int(size)
+    if size > MAX_BACKUP:
+        raise ValueError()
+    timestamp = datetime.fromisoformat(modified.replace("Z", "+00:00"))
+    if timestamp.tzinfo is None:
+        raise ValueError()
+    return {"id": file_id, "modifiedTime": modified, "size": size}, timestamp.timestamp()
+
+
 class App(BaseHTTPRequestHandler):
     def session(self):
         try:
@@ -93,9 +121,11 @@ class App(BaseHTTPRequestHandler):
             return self.send_error(403)
         if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
             return self.send_error(400)
+        path = urlsplit(self.path).path
         try:
             length = int(self.headers["Content-Length"])
-            if length < 0 or length > 32 * 1024 * 1024:
+            limit = 0 if path == "/drive/list" else 256 if path == "/drive/download" else MAX_BACKUP
+            if length < 0 or length > limit:
                 return self.send_error(413)
         except ValueError:
             return self.send_error(400)
@@ -129,6 +159,43 @@ class App(BaseHTTPRequestHandler):
                     "code_challenge": challenge, "code_challenge_method": "S256",
                 })
                 return self.json_response(200, {"url": url})
+            if path in ("/drive/list", "/drive/download"):
+                if session.get("expires", 0) <= time.time() or not session.get("token"):
+                    session.clear()
+                    return self.json_response(401, {"error": "Drive session expired"})
+                try:
+                    token = session["token"]
+                    fields = "id,name,mimeType,trashed,modifiedTime,size"
+                    if path == "/drive/list":
+                        query = urlencode({"q": "name = 'files.locker' and trashed = false and mimeType = 'application/octet-stream'", "fields": "files(" + fields + ")", "pageSize": 50, "orderBy": "modifiedTime desc"})
+                        result = drive_get("https://www.googleapis.com/drive/v3/files?" + query, token, 65536)
+                        if not isinstance(result, dict) or not isinstance(result.get("files"), list) or len(result["files"]) > 50:
+                            raise ValueError()
+                        files = []
+                        for item in result["files"]:
+                            try:
+                                files.append(backup_metadata(item))
+                            except (ValueError, TypeError, OverflowError):
+                                continue
+                        files.sort(key=lambda item: item[1], reverse=True)
+                        return self.json_response(200, {"files": [item[0] for item in files]})
+                    try:
+                        file_id = body.decode("ascii")
+                    except UnicodeDecodeError:
+                        return self.json_response(400, {"error": "Invalid file ID"})
+                    if not DRIVE_ID.fullmatch(file_id):
+                        return self.json_response(400, {"error": "Invalid file ID"})
+                    url = "https://www.googleapis.com/drive/v3/files/" + file_id
+                    metadata = drive_get(url + "?" + urlencode({"fields": fields}), token, 65536)
+                    info, _ = backup_metadata(metadata)
+                    if info["id"] != file_id:
+                        raise ValueError()
+                    backup = drive_get(url + "?alt=media", token, MAX_BACKUP)
+                    if not isinstance(backup, dict) or not isinstance(backup.get("payload"), dict):
+                        raise ValueError()
+                    return self.json_response(200, backup)
+                except (UnicodeDecodeError, ValueError, TypeError, OverflowError, KeyError, HTTPError, URLError, OSError):
+                    return self.json_response(502, {"error": "Drive request failed"})
             if path == "/drive/upload":
                 if session.get("expires", 0) <= time.time():
                     session.clear()

@@ -47,14 +47,18 @@
       <label>Add files<input id="files" multiple type="file"></label>
       <ul id="list"></ul>
       <button id="export">Export encrypted backup</button>
-      <div id="drive">
-        <p id="drive-status">Google Drive backup unavailable offline.</p>
-        <button id="drive-connect" hidden>Connect Google Drive</button>
-        <button id="drive-upload" hidden>Upload encrypted backup to Google Drive</button>
-        <button id="drive-disconnect" hidden>Disconnect Google Drive</button>
-      </div>
       <p>Downloads are unencrypted. Original files remain on your device.</p>
     </section>
+    <div id="drive" hidden>
+      <p id="drive-status">Google Drive backup unavailable offline.</p>
+      <button id="drive-connect" hidden>Connect Google Drive</button>
+      <label id="drive-option" hidden><input id="drive-auto" type="checkbox" autocomplete="off"> Upload a new encrypted backup after each edit until I lock or disconnect</label>
+      <p id="drive-pending" role="status" hidden>Saved locally. Changes not synced to Drive. Retry with Upload encrypted backup after connecting.</p>
+      <button id="drive-upload" hidden>Upload encrypted backup to Google Drive</button>
+      <button id="drive-import" hidden>Import from Google Drive</button>
+      <div id="drive-backups"></div>
+      <button id="drive-disconnect" hidden>Disconnect Google Drive</button>
+    </div>
     <button class="secondary" id="cancel" hidden>Cancel</button>
     <details>
       <summary>Local diagnostics</summary>

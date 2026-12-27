@@ -13,9 +13,11 @@ button:disabled { opacity: .55; cursor: wait; }
 .secondary,li button { color: #135d51; background: transparent; }
 #lock { float: right; }
 label { display: block; margin-top: 1rem; font-weight: 600; }
+label[hidden], input[hidden] { display: none; }
 input { width: 100%; display: block; background: white; border: 1px solid #77968f; }
 ul { padding: 0; }
 li { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; border-bottom: 1px solid #cadbd6; padding: .5rem 0; }
 li span { flex: 1 1 10rem; overflow-wrap: anywhere; }
 li button:last-child { color: #932d16; border-color: currentColor; }
 :focus-visible { outline: 3px solid #b0500f; outline-offset: 3px; }
+#drive-auto { display: inline; width: auto; }

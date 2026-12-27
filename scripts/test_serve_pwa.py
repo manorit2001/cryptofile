@@ -1,6 +1,8 @@
 """Offline tests for the optional localhost Drive flow."""
 import http.client
 import json
+import io
+import time
 import threading
 import unittest
 from unittest.mock import patch
@@ -66,6 +68,73 @@ class DriveTest(unittest.TestCase):
             self.assertEqual(self.post("/drive/upload", b'{"payload":{"data":"ciphertext"}}')[0], 502)
         self.assertEqual(self.post("/drive/disconnect")[0], 200)
         self.assertEqual(self.post("/drive/upload", b'{}')[0], 401)
+
+    def connect(self):
+        self.request("GET", "/drive/status")
+        next(iter(app.SESSIONS.values())).update(token="private-token", expires=time.time() + 60)
+
+    @staticmethod
+    def metadata(file_id="abc_123", modified="2025-01-02T00:00:00Z", size="12"):
+        return {"id": file_id, "name": "files.locker", "mimeType": "application/octet-stream",
+                "trashed": False, "modifiedTime": modified, "size": size}
+
+    def test_list_and_download(self):
+        self.connect()
+        older = self.metadata("older", "2024-01-01T00:00:00Z", "9")
+        newer = self.metadata()
+        backup = {"payload": {"data": "encrypted"}, "version": 1}
+        with patch.object(app, "drive_get", side_effect=[{"files": [older, newer]}, newer, backup]) as google:
+            status, data, _ = self.post("/drive/list")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(data), {"files": [{"id": "abc_123", "modifiedTime": newer["modifiedTime"], "size": 12},
+                                                            {"id": "older", "modifiedTime": older["modifiedTime"], "size": 9}]})
+            status, data, _ = self.post("/drive/download", b"abc_123")
+            self.assertEqual((status, json.loads(data)), (200, backup))
+            self.assertIn("alt=media", google.call_args.args[0])
+            query = parse_qs(urlsplit(google.call_args_list[0].args[0]).query)
+            self.assertEqual(query["pageSize"], ["50"])
+            self.assertEqual(query["orderBy"], ["modifiedTime desc"])
+            self.assertEqual(google.call_args.args[1], "private-token")
+
+    def test_import_rejections_and_privacy(self):
+        self.connect()
+        for path in ("/drive/list", "/drive/download"):
+            self.assertEqual(self.request("POST", path, Origin="http://evil.example", **{"X-Cryptofile": "1"})[0], 403)
+            self.assertEqual(self.request("POST", path, Origin=app.ORIGIN)[0], 403)
+        with patch.object(app, "drive_get") as google:
+            self.assertEqual(self.post("/drive/list", b"x")[0], 413)
+            self.assertEqual(self.post("/drive/download", b"x" * 257)[0], 413)
+            self.assertEqual(self.post("/drive/download", b"../private")[0], 400)
+            self.assertEqual(self.post("/drive/download", b"\xff")[0], 400)
+            google.assert_not_called()
+            for field, value in [("name", "other"), ("mimeType", "application/json"), ("trashed", True),
+                                 ("id", "other"), ("size", str(app.MAX_BACKUP + 1))]:
+                metadata = self.metadata()
+                metadata[field] = value
+                google.return_value = metadata
+                self.assertEqual(self.post("/drive/download", b"abc_123")[0], 502)
+            google.side_effect = OSError("private-token https://private.example/files/abc_123")
+            status, data, _ = self.post("/drive/list")
+            self.assertEqual(status, 502)
+            self.assertNotIn(b"private", data)
+            self.assertNotIn(b"private", self.request("GET", "/diagnostics")[1])
+        next(iter(app.SESSIONS.values()))["expires"] = 0
+        self.assertEqual(self.post("/drive/list")[0], 401)
+        self.assertNotIn("token", next(iter(app.SESSIONS.values())))
+
+    def test_network_response_is_capped_and_redirects_disabled(self):
+        class Response(io.BytesIO):
+            pass
+        class Opener:
+            def open(self, request, timeout):
+                self.request = request
+                return Response(b"x" * 11)
+        opener = Opener()
+        with patch.object(app, "build_opener", return_value=opener) as build:
+            with self.assertRaises(ValueError):
+                app.drive_get("https://www.googleapis.com/drive/v3/files", "private-token", 10)
+            self.assertIsInstance(build.call_args.args[0], app.NoRedirect)
+            self.assertEqual(opener.request.get_header("Authorization"), "Bearer private-token")
 
     def test_wrong_scope_does_not_connect(self):
         self.request("GET", "/drive/status")

@@ -11,6 +11,8 @@ provider with WebAuthn JSON, user verification and PRF support.
    Re-enter it, create a passkey and verify it. Cancelling after registration
    may leave a passkey in your password manager.
 2. Add up to 100 files (16 MiB combined, 255 UTF-16 code units per name).
+   Replace changes a file’s name and contents to the chosen file. Replace and
+   Delete require confirmation and leave older backups unchanged.
    Files are processed together in memory. Large operations need extra memory
    and storage. Downloaded copies and the originals are outside the locker.
 3. Export after each change. Browser eviction, clearing site data or losing
@@ -50,13 +52,24 @@ the OAuth consent screen and, while in testing, add your Google account as a
 test user. Save the downloaded client JSON **outside this repository** and run
 `CRYPTOFILE_GOOGLE_OAUTH_CLIENT=/absolute/path/to/client.json python3 scripts/serve_pwa.py`.
 Without it, the locker remains usable offline. The Drive option requests only
-`drive.file` and uploads only after you click Upload; each upload creates a new
-`files.locker` file. Sign-in navigates away and locks the locker; unlock again to
+`drive.file`. Upload manually or opt in while connected to upload after each
+add, replacement or deletion. Each upload creates a new encrypted `files.locker`
+version. Locking or disconnecting turns automatic uploads off. Edits save locally
+first; if an upload fails, reconnect if needed and retry with **Upload encrypted
+backup**. Sign-in navigates away and locks the locker; unlock again to
 upload. The server keeps the access token in memory until expiration, disconnect
 or server exit; it never stores refresh tokens. Disconnect does not delete
 backups or revoke Google's authorization; manage those in Google Drive and your
-Google account. The server and browser profile must be trusted. No cloud restore
-is provided: download a backup from Drive and use the local restore control.
+Google account. The server and browser profile must be trusted.
+
+To pull changes uploaded by another browser locker, lock first. There is no
+background merge or automatic pull. From the start or locked screen, connect
+Google Drive and choose **Import from Google Drive**. Disconnect and reconnect to choose another account. Select one
+of the newest 50 accessible `files.locker` backups by date and size, then enter
+its recovery key locally. Import verifies the browser backup before saving.
+Replacing an existing locker requires confirmation and replaces all local files;
+export any changes first. Native vaults use a separate format. You can also
+download a backup manually and restore it into an empty browser profile.
 
 The server flow has network-free mocked tests suitable for CI:
 `python3 -m unittest discover -s scripts -p test_serve_pwa.py -v`.

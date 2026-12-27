@@ -13,6 +13,8 @@ function show(page, text) {
   for (const section of sections) section.hidden = section.id !== page;
   $('recover').hidden = page !== 'locked' && page !== 'recover';
   $('cancel').hidden = !['setup', 'enroll', 'recover'].includes(page);
+  $('drive-backups').replaceChildren();
+  $('drive').hidden = !['home', 'locked', 'open'].includes(page);
   message(text);
 }
 function idle() {
@@ -21,6 +23,8 @@ function idle() {
 }
 function lock() {
   adapter?.cancel();
+  $('drive-auto').checked = false;
+  $('drive-pending').hidden = true;
   active = session = incoming = undefined;
   setup?.recovery.fill(0);
   setup = undefined;
@@ -31,6 +35,7 @@ function lock() {
   $('restore').textContent = 'Unlock with recovery key';
   show(record ? 'locked' : 'home', record ? 'Verify to view your files.' : 'Local only · No cloud sync');
   busy(false);
+  driveStatus();
 }
 function busy(value) {
   for (const el of document.querySelectorAll('button, input')) {
@@ -164,15 +169,17 @@ $('backup').onchange = () => {
   const [file] = $('backup').files;
   $('backup').value = '';
   if (!file) return;
-  run(async token => {
-    if (file.size > 32 * 1024 * 1024) throw Error();
-    const data = JSON.parse(await file.text());
-    guard(token);
-    incoming = { ...headerOf(data), payload: { iv: data.payload.iv, data: data.payload.data } };
-    $('restore').textContent = 'Decrypt and restore';
-    show('recover', 'Enter the recovery key for this backup.');
-  }, 'Choose a valid File Locker backup under 32 MiB.', 'backup_restore_failed');
+  run(token => prepareRestore(file, token), 'Choose a valid File Locker backup under 32 MiB.', 'backup_restore_failed');
 };
+async function prepareRestore(file, token) {
+  if (file.size > 32 * 1024 * 1024) throw Error();
+  const data = JSON.parse(await file.text());
+  guard(token);
+  incoming = { ...headerOf(data), payload: { iv: data.payload.iv, data: data.payload.data } };
+  $('secret').value = '';
+  $('restore').textContent = record ? 'Decrypt and review replacement' : 'Decrypt and restore';
+  show('recover', 'Enter the recovery key for this backup.');
+}
 $('recovery').onsubmit = event => {
   event.preventDefault();
   run(async token => {
@@ -180,6 +187,10 @@ $('recovery').onsubmit = event => {
     $('secret').value = '';
     const opened = await openLocker(incoming || record, secret, true);
     guard(token);
+    if (incoming && record && !confirm(`Replace the entire local locker with ${opened.files.length} files from this backup? Local changes will be lost. Cancel to export them first.`)) {
+      lock();
+      return;
+    }
     if (incoming) await save(incoming, token);
     guard(token);
     incoming = undefined;
@@ -195,42 +206,89 @@ function download(blob, name) {
   const url = link.href;
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
+let statusRequest;
 async function driveStatus() {
+  const request = statusRequest = {};
+  for (const id of ['drive-option', 'drive-connect', 'drive-upload', 'drive-import', 'drive-disconnect']) $(id).hidden = true;
   try {
     const response = await fetch('/drive/status', { cache: 'no-store' });
     if (!response.ok) throw Error();
     const { configured, connected } = await response.json();
-    $('drive-status').textContent = connected ? 'Google Drive connected. Uploads create a new encrypted backup.' :
-      configured ? 'Google Drive is optional; connect to upload encrypted backups.' : 'Google Drive is not configured.';
+    if (request !== statusRequest) return;
+    $('drive-status').textContent = connected ? 'Google Drive connected. ' + (session
+      ? 'Lock to import changes from another browser. Backups never merge automatically.'
+      : 'Import a browser backup with its recovery key. Replacing local files requires confirmation.')
+      : configured ? 'Google Drive is optional; connect to import or upload browser backups.' : 'Google Drive is not configured.';
     $('drive-connect').hidden = !configured || connected;
-    $('drive-upload').hidden = $('drive-disconnect').hidden = !connected;
+    $('drive-option').hidden = $('drive-upload').hidden = !connected || !session;
+    if (!connected) $('drive-auto').checked = false;
+    $('drive-import').hidden = !connected || !!session;
+    $('drive-disconnect').hidden = !connected;
   } catch {
+    if (request !== statusRequest) return;
+    $('drive-auto').checked = false;
     $('drive-status').textContent = 'Google Drive backup unavailable offline.';
-    $('drive-connect').hidden = $('drive-upload').hidden = $('drive-disconnect').hidden = true;
   }
 }
 async function drivePost(path, body = '') {
   const response = await fetch('/drive/' + path, { method: 'POST', headers: { 'X-Cryptofile': '1', 'Content-Type': 'application/json' }, body });
   if (!response.ok) throw Error();
-  return response.json();
+  return path === 'download' ? response.blob() : response.json();
 }
+$('drive-import').onclick = () => run(async token => {
+  const list = $('drive-backups');
+  list.replaceChildren();
+  const { files } = await drivePost('list');
+  guard(token);
+  const choices = document.createDocumentFragment();
+  for (const { id, modifiedTime, size } of files) {
+    const button = document.createElement('button');
+    button.className = 'secondary';
+    button.textContent = `files.locker · ${new Date(modifiedTime).toLocaleString()} · ${size.toLocaleString()} B`;
+    button.onclick = () => run(async current => {
+      const file = await drivePost('download', id);
+      guard(current);
+      await prepareRestore(file, current);
+    }, 'Could not load this browser backup. Check your Drive connection and backup format.', 'backup_restore_failed');
+    choices.append(button);
+  }
+  list.append(choices);
+  message(files.length ? 'Choose a browser backup (up to 50, newest first).' : 'No browser backups found in this Drive account.');
+}, 'Could not list backups. Check your Drive connection.', 'backup_restore_failed');
 $('drive-connect').onclick = () => run(async token => {
   const { url } = await drivePost('start');
   guard(token);
   location.assign(url);
 }, 'Could not start Google Drive sign-in.', 'drive_authorization_failed');
-$('drive-disconnect').onclick = () => run(async () => {
+$('drive-disconnect').onclick = () => run(async token => {
+  $('drive-backups').replaceChildren();
+  $('drive-auto').checked = false;
   await drivePost('disconnect');
+  guard(token);
   await driveStatus();
+  guard(token);
   message('Google Drive disconnected. Existing backups remain in Drive.');
 }, 'Could not disconnect Google Drive.', 'drive_disconnect_failed');
-$('drive-upload').onclick = () => run(async token => {
-  const backup = JSON.stringify(record);
+async function upload(token) {
+  const snapshot = record;
+  message('Uploading encrypted backup…');
+  try {
+    const result = await drivePost('upload', JSON.stringify(snapshot));
+    if (result.uploaded !== true) throw Error();
+  } catch {
+    guard(token);
+    recordDiagnostic('drive_upload_failed');
+    $('drive-pending').hidden = false;
+    message('Drive upload failed. Your local locker is unchanged.', true);
+    await driveStatus();
+    return;
+  }
   guard(token);
-  await drivePost('upload', backup);
-  guard(token);
+  if (snapshot !== record) return;
+  $('drive-pending').hidden = true;
   message('Encrypted backup uploaded to Google Drive.');
-}, 'Google Drive upload failed or the connection expired.', 'drive_upload_failed');
+}
+$('drive-upload').onclick = () => run(upload, 'Google Drive upload failed.', 'drive_upload_failed');
 $('export').onclick = () => {
   try { download(new Blob([JSON.stringify(record)], { type: 'application/octet-stream' }), 'files.locker'); }
   catch { recordDiagnostic('backup_export_failed'); message('Could not export backup.', true); }
@@ -241,29 +299,39 @@ async function update(files, token) {
   guard(token);
   session.files = files;
   render('Saved locally. Export a new backup to keep this version.');
+  if ($('drive-auto').checked) {
+    busy(true);
+    await upload(token);
+  }
 }
 $('files').onchange = () => {
-  const added = Array.from($('files').files);
-  $('files').value = '';
-  const files = session.files.slice();
+  changeFiles($('files'));
+};
+function changeFiles(input, previous) {
+  const added = Array.from(input.files);
+  input.value = '';
+  if (!added.length || !session || (previous && !session.files.includes(previous))) return;
+  const files = session.files.filter(file => file !== previous);
   if (files.length + added.length > 100 || total(files) + total(added) > limit ||
       added.some(file => file.name.length > 255)) {
     recordDiagnostic('file_operation_failed');
     message('Limit: 100 files, 16 MiB combined, 255 characters per name.', true);
     return;
   }
+  if (previous && !confirm(`Replace “${previous.name}” with “${added[0].name}” in this locker?`)) return;
   run(async token => {
     for (const file of added) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       guard(token);
-      files.push({ name: file.name, size: file.size, data: encode(bytes) });
+      const index = previous ? session.files.indexOf(previous) : files.length;
+      files.splice(index, 0, { name: file.name, size: file.size, data: encode(bytes) });
     }
     await update(files, token);
   }, saveError, 'file_operation_failed');
-};
+}
 function render(text) {
+  if ($('open').hidden) driveStatus();
   show('open', text);
-  driveStatus();
   const { files } = session;
   $('usage').textContent = `${files.length} / 100 files · ${(total(files) / 1048576).toFixed(2)} / 16 MiB`;
   $('list').replaceChildren();
@@ -271,8 +339,12 @@ function render(text) {
     const row = document.createElement('li');
     const name = document.createElement('span');
     name.textContent = `${file.name} · ${file.size.toLocaleString()} B`;
-    row.append(name);
-    for (const label of ['Download', 'Delete']) {
+    const replacement = document.createElement('input');
+    replacement.type = 'file';
+    replacement.hidden = true;
+    replacement.onchange = () => changeFiles(replacement, file);
+    row.append(name, replacement);
+    for (const label of ['Download', 'Replace', 'Delete']) {
       const button = document.createElement('button');
       button.textContent = label;
       button.setAttribute('aria-label', label + ' ' + file.name);
@@ -281,6 +353,7 @@ function render(text) {
           try { download(new Blob([decode(file.data)], { type: 'application/octet-stream' }), file.name); }
           catch { recordDiagnostic('file_operation_failed'); message('Could not download file.', true); }
         }
+        else if (label === 'Replace') replacement.click();
         else if (confirm(`Delete “${file.name}” from this locker?`)) {
           run(token => update(files.filter(item => item !== file), token), saveError, 'file_operation_failed');
         }
