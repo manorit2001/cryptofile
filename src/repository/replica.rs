@@ -42,8 +42,8 @@ impl Repository {
         reviewed: Option<ObjectId>,
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<(&'static str, usize)> {
-        self.require_writer()?;
-        if self.checkpoint.is_none() || self.needs_drill()? {
+        self.require_local_edit()?;
+        if self.checkpoint.is_none() {
             return Err(invalid());
         }
         let _lock = self.store.lock("write.lock")?;
@@ -234,6 +234,209 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[derive(Default)]
+    struct Hardware(u8);
+    impl Authenticator for Hardware {
+        fn register(&mut self, _: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+            let id = if exclude.is_empty() { 1 } else { 2 };
+            Ok((vec![id], vec![id]))
+        }
+        fn select(&mut self, public: &[u8]) -> io::Result<()> {
+            self.0 = public[0];
+            Ok(())
+        }
+    }
+    impl crate::keys::VerifiedPrf for Hardware {
+        fn mode(&self) -> crate::keys::PrfMode {
+            crate::keys::PrfMode::Ctap2HmacSecret
+        }
+        fn evaluate(
+            &mut self,
+            _: &str,
+            id: &[u8],
+            salt: &[u8; 32],
+            _: &[u8; 32],
+        ) -> io::Result<Secret> {
+            if id != [self.0] {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let mut secret = Secret::new(*salt);
+            secret[0] ^= self.0;
+            Ok(secret)
+        }
+    }
+
+    #[test]
+    fn deferred_hardware_two_owner_sync_and_later_credentials() -> io::Result<()> {
+        let rp = crate::keys::CTAP2_RP_ID;
+        for recovery_first in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let a = tmp.path().join("a");
+            let b = tmp.path().join("b");
+            let pins = tmp.path().join("pins");
+            let mut hardware = Hardware::default();
+            Repository::setup_hardware(&a, rp, &mut hardware, false, true)?;
+            Repository::initialize_checkpoint(&a, &pins)?;
+            let open = |root: &Path, hardware: &mut Hardware| {
+                Repository::open_hardware(root, rp, hardware, false)?.checked(&pins)
+            };
+            let first = open(&a, &mut hardware)?;
+            let base = first.import("base", b"base")?;
+            first.backup(&b)?;
+            assert_eq!(fs::metadata(b.join("drill-v2"))?.len(), 32);
+            let drive_slot = first.drive_slot();
+            let header = ObjectId(*blake3::hash(&first.header).as_bytes());
+            let marker = fs::read(b.join("drill-v2"))?;
+            assert!(Repository::enroll_copy(
+                &b,
+                &pins,
+                rp,
+                &mut hardware,
+                ObjectId([0; 32]),
+                base,
+                || Ok(())
+            )
+            .is_err());
+            assert!(Repository::enroll_copy(
+                &b,
+                &pins,
+                rp,
+                &mut hardware,
+                header,
+                ObjectId([0; 32]),
+                || Ok(())
+            )
+            .is_err());
+            fs::remove_file(b.join("drill-v2"))?;
+            assert!(
+                Repository::enroll_copy(&b, &pins, rp, &mut hardware, header, base, || Ok(()))
+                    .is_err()
+            );
+            fs::write(b.join("drill-v2"), [0; 32])?;
+            assert!(
+                Repository::enroll_copy(&b, &pins, rp, &mut hardware, header, base, || Ok(()))
+                    .is_err()
+            );
+            fs::write(b.join("drill-v2"), [&marker[..], &[0]].concat())?;
+            assert!(
+                Repository::enroll_copy(&b, &pins, rp, &mut hardware, header, base, || Ok(()))
+                    .is_err()
+            );
+            fs::write(b.join("drill-v2"), &marker)?;
+            assert!(
+                Repository::enroll_copy(&b, &pins, rp, &mut hardware, header, base, || Err(
+                    io::ErrorKind::Interrupted.into()
+                ))
+                .is_err()
+            );
+            Repository::enroll_copy(&b, &pins, rp, &mut hardware, header, base, || Ok(()))?;
+            let second = open(&b, &mut hardware)?;
+            let drive = Drive::offline();
+            for repo in [&first, &second] {
+                Queue::open(&repo.store, &repo.key)?
+                    .bind_account("fixture")
+                    .map_err(sync_error)?;
+                assert!(repo.needs_backup_key()?);
+                assert!(repo.needs_drill()?);
+            }
+            let edited = first.import("first", b"first")?;
+            first.replication_pass(&drive, None, || Ok(()))?;
+            assert_eq!(
+                second.replication_pass(&drive, None, || Ok(()))?.0,
+                "changed"
+            );
+            assert_eq!(second.restore(edited, "first")?, b"first");
+            let next = second.import("second", b"second")?;
+            second.replication_pass(&drive, None, || Ok(()))?;
+            assert_eq!(
+                first.replication_pass(&drive, None, || Ok(()))?.0,
+                "changed"
+            );
+            assert_eq!(first.restore(next, "second")?, b"second");
+            fs::write(a.join(RECEIPT), [0; 64])?;
+            assert!(first.replication_pass(&drive, None, || Ok(())).is_err());
+            assert!(first.enqueue(next).is_err());
+            fs::remove_file(a.join(RECEIPT))?;
+            if !recovery_first {
+                Repository::add_backup_key(&a, &pins, rp, &mut hardware, || Ok(()))?;
+                let copy = tmp.path().join("verified");
+                open(&a, &mut hardware)?.backup(&copy)?;
+                Repository::drill(&a, &copy, rp, &mut hardware)?;
+                assert!(!open(&a, &mut hardware)?.needs_drill()?);
+            }
+            let (secret, old_header, proof) =
+                Repository::prepare_recovery(&a, &pins, rp, &mut hardware, || Ok(()))?;
+            let original = fs::read(a.join(HARDWARE))?;
+            assert!(Repository::confirm_recovery(
+                &a,
+                &pins,
+                rp,
+                &mut hardware,
+                &secret,
+                (old_header, &proof),
+                || Err(io::ErrorKind::Interrupted.into())
+            )
+            .is_err());
+            assert_eq!(fs::read(a.join(HARDWARE))?, original);
+            if !recovery_first {
+                assert!(!open(&a, &mut hardware)?.needs_drill()?);
+                let receipt = fs::read(a.join(RECEIPT))?;
+                fs::write(a.join(RECEIPT), [0; 64])?;
+                assert!(Repository::confirm_recovery(
+                    &a,
+                    &pins,
+                    rp,
+                    &mut hardware,
+                    &secret,
+                    (old_header, &proof),
+                    || Ok(())
+                )
+                .is_err());
+                assert_eq!(fs::read(a.join(HARDWARE))?, original);
+                fs::write(a.join(RECEIPT), receipt)?;
+            }
+            Repository::confirm_recovery(
+                &a,
+                &pins,
+                rp,
+                &mut hardware,
+                &secret,
+                (old_header, &proof),
+                || Ok(()),
+            )?;
+            let recovered = Repository::open(&a, &secret)?.checked(&pins)?;
+            assert!(recovered.recovery_only());
+            assert!(recovered.enqueue(next).is_err());
+            assert_eq!(recovered.restore(next, "second")?, b"second");
+            if recovery_first {
+                let current = open(&a, &mut hardware)?;
+                assert!(current.has_recovery_key()?);
+                current.require_local_edit()?;
+                Repository::add_backup_key(&a, &pins, rp, &mut hardware, || Ok(()))?;
+            }
+            let updated = open(&a, &mut hardware)?;
+            assert_eq!(updated.drive_slot(), drive_slot);
+            assert!(updated.needs_drill()?);
+            assert!(updated.require_local_edit().is_err());
+            assert!(updated.replication_pass(&drive, None, || Ok(())).is_err());
+            let fresh = tmp.path().join("fresh");
+            updated.backup(&fresh)?;
+            Repository::drill(&a, &fresh, rp, &mut hardware)?;
+            let current = open(&a, &mut hardware)?;
+            current.require_local_edit()?;
+            let new_epoch = current.import("after-enrollment", b"new header")?;
+            current.replication_pass(&drive, None, || Ok(()))?;
+            // Old owners stay on the old authenticated header; they cannot join the new namespace.
+            assert_ne!(second.header, updated.header);
+            assert_eq!(
+                second.replication_pass(&drive, None, || Ok(()))?.0,
+                "current"
+            );
+            assert!(second.restore(new_epoch, "after-enrollment").is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn offline_two_owner_replication() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;

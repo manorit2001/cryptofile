@@ -748,7 +748,7 @@ fn dispatch_configured(
         if req.hardware.is_none()
             || trusted.is_none()
             || repo.recovery_only()
-            || repo.needs_drill()?
+            || repo.require_local_edit().is_err()
             || req.header != Some(repo.peer_header().as_str())
             || drive_config.is_none()
         {
@@ -800,9 +800,7 @@ fn dispatch_configured(
             | "begin-drive"
             | "finish-drive"
     ) {
-        if repo.recovery_only() || repo.needs_drill()? {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        repo.require_local_edit()?;
         let client_id = drive_config.ok_or(io::ErrorKind::Unsupported)?;
         let slot = drive_slot(&repo, client_id);
         match req.op {
@@ -889,6 +887,7 @@ fn dispatch_configured(
             let needs_drill =
                 !req.offline_restore && !repo.recovery_only() && repo.needs_drill()?;
             let mut response = json!({"versions":history,"needsDrill":needs_drill,"recoveryOnly":repo.recovery_only()});
+            response["hasRecoveryKey"] = json!(repo.has_recovery_key()?);
             response["can_add_recovery"] = json!(
                 hardware_role == Some("primary")
                     && trusted.is_some()
@@ -909,7 +908,7 @@ fn dispatch_configured(
                         || req.offline_restore
                         || hardware_role.is_none()
                         || trusted.is_none()
-                        || needs_drill
+                        || repo.require_local_edit().is_err()
                         || req.header != Some(repo.peer_header().as_str())
                         || heads.next().is_some()
                     {
@@ -979,9 +978,7 @@ fn dispatch_configured(
             return Ok(response);
         }
         "inventory" => {
-            if repo.recovery_only() || repo.needs_drill()? {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
+            repo.require_local_edit()?;
             let pin = repo.write_inventory_guarded(snapshot()?, path()?, check)?;
             return Ok(json!({"ok":true,"pin":pin}));
         }
@@ -1407,5 +1404,177 @@ fn replica_header_change_revokes_handle_before_battery_return() -> io::Result<()
         tick().is_err(),
         "restoring the header must not revive a revoked handle"
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_owner_drive_routes_and_session_keep_safety_gates() -> io::Result<()> {
+    use crate::keys::Secret;
+    let _state = CLIENT_STATE_TEST.lock().unwrap();
+    #[derive(Default)]
+    struct Hardware(u8);
+    impl crate::repository::Authenticator for Hardware {
+        fn register(&mut self, _: &str, _: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+            Ok((vec![1], vec![1]))
+        }
+        fn select(&mut self, id: &[u8]) -> io::Result<()> {
+            self.0 = id[0];
+            Ok(())
+        }
+    }
+    impl crate::keys::VerifiedPrf for Hardware {
+        fn mode(&self) -> crate::keys::PrfMode {
+            crate::keys::PrfMode::Ctap2HmacSecret
+        }
+        fn evaluate(
+            &mut self,
+            _: &str,
+            id: &[u8],
+            salt: &[u8; 32],
+            _: &[u8; 32],
+        ) -> io::Result<Secret> {
+            assert_eq!(id, [self.0]);
+            let mut secret = Secret::new(*salt);
+            secret[0] ^= self.0;
+            Ok(secret)
+        }
+    }
+    struct Tokens;
+    impl Custody for Tokens {
+        fn load(&self, _: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn save(&self, _: &str, _: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+        fn remove(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let pins = tmp.path().join("pins");
+    let rp = crate::keys::CTAP2_RP_ID;
+    let mut hardware = Hardware::default();
+    dispatch(
+        &root,
+        br#"{"op":"init","hardware":"hardware-only","defer_backup":true}"#,
+        Some((rp, &mut hardware)),
+        Some(&pins),
+    )?;
+    let run = |hardware: &mut Hardware, value: Value, desktop: bool| {
+        let bytes = serde_json::to_vec(&value)?;
+        dispatch_configured(
+            &root,
+            parse_request(&root, &bytes)?,
+            Some((rp, hardware)),
+            Some(&pins),
+            None,
+            if desktop { Some(&Tokens) } else { None },
+            || Ok(()),
+            true,
+            Some("123-app.apps.googleusercontent.com"),
+        )
+    };
+    run(
+        &mut hardware,
+        json!({"op":"capture","hardware":"primary","name":"memo","data":"YQ=="}),
+        true,
+    )?;
+    let state = run(
+        &mut hardware,
+        json!({"op":"unlock","hardware":"primary"}),
+        true,
+    )?;
+    assert_eq!(state["needsBackupKey"], true);
+    assert_eq!(state["hasRecoveryKey"], false);
+    assert_eq!(state["needsDrill"], false);
+    let header = state["header"].clone();
+    let snapshot = state["versions"][0]["snapshot"].clone();
+    let session = state["session"].clone();
+    assert!(run(&mut hardware, json!({"op":"inventory","session":session,"snapshot":snapshot,"path":tmp.path().join("inventory")}), true).is_err());
+    run(
+        &mut hardware,
+        json!({"op":"inventory","hardware":"primary","snapshot":snapshot,"path":tmp.path().join("inventory")}),
+        true,
+    )?;
+    assert_eq!(
+        run(&mut hardware, json!({"op":"list","session":session}), true)?["hasRecoveryKey"],
+        false
+    );
+    for desktop in [false, true] {
+        run(
+            &mut hardware,
+            json!({"op":"disconnect-drive","hardware":"primary"}),
+            desktop,
+        )?;
+        let error = run(
+            &mut hardware,
+            json!({"op":"sync-drive","hardware":"primary","snapshot":snapshot}),
+            desktop,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            if desktop {
+                io::ErrorKind::NotFound
+            } else {
+                io::ErrorKind::PermissionDenied
+            }
+        );
+        let error = run(
+            &mut hardware,
+            json!({"op":"check-drive","hardware":"primary","snapshot":snapshot}),
+            desktop,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            if desktop {
+                io::ErrorKind::NotFound
+            } else {
+                io::ErrorKind::PermissionDenied
+            }
+        );
+    }
+    let mobile = run(
+        &mut hardware,
+        json!({"op":"begin-drive","hardware":"primary"}),
+        false,
+    )?;
+    assert!(mobile["url"].as_str().unwrap().starts_with("https://"));
+    run(
+        &mut hardware,
+        json!({"op":"disconnect-drive","hardware":"primary"}),
+        false,
+    )?;
+    let maintained = run(
+        &mut hardware,
+        json!({"op":"list","hardware":"primary","auto_upload":true,"header":header}),
+        true,
+    )?;
+    assert_eq!(maintained["maintenance"], "failed"); // Missing tokens, not an eligibility block.
+    let error = run(
+        &mut hardware,
+        json!({"op":"start-replica","hardware":"primary","header":header}),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(run(
+        &mut hardware,
+        json!({"op":"start-replica","hardware":"primary","header":"00".repeat(32)}),
+        true
+    )
+    .is_err());
+    assert!(run(
+        &mut hardware,
+        json!({"op":"disconnect-drive","hardware":"primary","offline_restore":true}),
+        true
+    )
+    .is_err());
+    lock_session();
+    assert!(run(&mut hardware, json!({"op":"list","session":session}), true).is_err());
     Ok(())
 }

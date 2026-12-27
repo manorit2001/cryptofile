@@ -20,10 +20,7 @@ impl Repository {
         snapshot: ObjectId,
         require_head: bool,
     ) -> io::Result<Vec<ObjectId>> {
-        self.require_writer()?;
-        if self.needs_drill()? {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        self.require_local_edit()?;
         let history = self.history(&[snapshot])?;
         if history.iter().filter(|r| r.head).count() != 1 {
             return Err(io::Error::other(
@@ -52,7 +49,7 @@ impl Repository {
         token: &str,
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<(usize, usize)> {
-        self.require_writer()?;
+        self.require_local_edit()?;
         let _lock = self.store.lock("write.lock")?;
         let ids = self.verify(snapshot)?.into_iter().collect::<BTreeSet<_>>();
         let mut queue = Queue::open(&self.store, &self.key)?;

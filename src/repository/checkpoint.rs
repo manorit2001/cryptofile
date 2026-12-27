@@ -92,7 +92,18 @@ impl Repository {
         let repo = Self::open_hardware(root, rp, adapter, false)?;
         repo.require_writer()?;
         let _lock = repo.store.lock("write.lock")?;
-        if repo.header != bytes || repo.needs_backup_key()? {
+        repo.needs_drill()?;
+        if repo.header != bytes {
+            return Err(invalid());
+        }
+        let mut marker_file = File::open(root.join("drill-v2"))?;
+        if marker_file.metadata()?.len() != 32 {
+            return Err(invalid());
+        }
+        let mut marker = [0; 32];
+        marker_file.read_exact(&mut marker)?;
+        let (key, version) = repo.probe();
+        if repo.store.restore_file(&key, version, ObjectId(marker))? != PROBE {
             return Err(invalid());
         }
         let history = repo.history(&[head])?;
@@ -204,6 +215,7 @@ impl Repository {
         check()?;
         let proof = repo.signing.sign(&message).to_bytes();
         if confirmation.is_some() {
+            repo.needs_drill()?;
             adapter.select(&h.primary.public)?;
             let admin = h
                 .primary
@@ -218,6 +230,11 @@ impl Repository {
             let digest = ObjectId(*blake3::hash(&updated).as_bytes());
             pin.enrollment = Some(digest);
             pin.save(&path)?;
+            match fs::remove_file(root.join(RECEIPT)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
             replace(&root.join(HARDWARE), &updated)?;
             pin.header = digest;
             pin.enrollment = None;

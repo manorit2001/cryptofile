@@ -647,12 +647,15 @@ impl Repository {
     pub(crate) fn needs_backup_key(&self) -> io::Result<bool> {
         Ok(self.is_hardware() && HardwareHeader::decode(&self.header)?.backup.is_none())
     }
-    fn require_local_edit(&self) -> io::Result<()> {
+    pub(crate) fn require_local_edit(&self) -> io::Result<()> {
         self.require_writer()?;
         if self.needs_drill()? && !self.needs_backup_key()? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(())
+    }
+    pub(crate) fn has_recovery_key(&self) -> io::Result<bool> {
+        Ok(self.is_hardware() && HardwareHeader::decode(&self.header)?.recovery.is_some())
     }
     pub fn needs_drill(&self) -> io::Result<bool> {
         if self.header_name != HARDWARE {

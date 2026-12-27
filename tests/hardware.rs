@@ -594,6 +594,7 @@ fn deferred_backup_preserves_files_recovery_and_checkpoint() -> io::Result<()> {
     assert!(run(&mut f, backup).is_err());
     let state = run(&mut f, list)?;
     assert_eq!(state["needsBackupKey"], true);
+    assert_eq!(state["hasRecoveryKey"], true);
     assert_eq!(state["needsDrill"], false);
     run(&mut f, capture)?;
     let versions = run(&mut f, list)?["versions"].clone();
@@ -653,6 +654,7 @@ fn later_recovery_requires_confirmation_and_preserves_vault() -> io::Result<()> 
     let list = br#"{"op":"list","hardware":"primary"}"#;
     let state = run(&mut f, list)?;
     assert_eq!(state["can_add_recovery"], true);
+    assert_eq!(state["hasRecoveryKey"], false);
     let versions = state["versions"].clone();
     let original = std::fs::read(root.join("header-v2"))?;
     let prepare = br#"{"op":"add-recovery-key","hardware":"primary"}"#;
@@ -700,6 +702,7 @@ fn later_recovery_requires_confirmation_and_preserves_vault() -> io::Result<()> 
     assert!(run(&mut f, prepare).is_err());
     let state = run(&mut f, list)?;
     assert_eq!(state["can_add_recovery"], false);
+    assert_eq!(state["hasRecoveryKey"], true);
     assert_eq!(state["versions"], versions);
     assert_eq!(state["needsBackupKey"], true);
     let secret = vault_core::client::key(next["secret"].as_str().unwrap())?;
