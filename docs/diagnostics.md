@@ -13,6 +13,13 @@ The same request number can recur after a restart or in another process. Use the
 timestamp and the start and finish events together. CLI and desktop FFI use the
 same per-user storage. Concurrent processes can overwrite records.
 
+During Windows vault creation, Cryptofile waits for **Verify** after registration
+and before each assertion. Use the same key for both checks: the first protects
+the vault key and the second checks it can be reopened. Offline recovery adds a
+third check with the primary key. Each button waits up to two minutes. Cancelling
+or timing out leaves the vault unsaved, but the provider may keep the credential.
+The folder is the destination; a folder name cannot resume a cancelled registration.
+
 For Windows security keys, look for `webauthn.windows.registration`:
 
 * `requested_hmac_secret` and `requested_prf` show what Cryptofile passed to Windows.

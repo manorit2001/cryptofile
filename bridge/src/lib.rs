@@ -95,6 +95,10 @@ fn client(
     #[cfg(windows)]
     let mut raw = prf::WindowsAuth::ctap2();
     #[cfg(windows)]
+    if let Some(provider) = &provider {
+        raw.setup_prompts(provider, generation);
+    }
+    #[cfg(windows)]
     {
         if prf::WindowsAuth::available() {
             host.webauthn = Some(&mut usb);
@@ -135,6 +139,7 @@ fn client(
     #[cfg(windows)]
     if let Some(ref provider) = provider {
         let mut picker = prf::WindowsAuth::passkey();
+        picker.setup_prompts(provider, generation);
         let passkeys = host.direct.is_some().then_some((
             provider.rp.as_str(),
             &mut picker as &mut dyn vault_core::repository::Authenticator,

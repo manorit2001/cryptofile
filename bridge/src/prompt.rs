@@ -13,6 +13,7 @@ type Notify = extern "C" fn(u64, *mut c_char);
 type Reply = Zeroizing<String>;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static PENDING: Mutex<Option<(u64, mpsc::Sender<Reply>)>> = Mutex::new(None);
+#[derive(Clone)]
 pub(super) struct Provider {
     pub rp: String,
     pub origin: String,
@@ -42,6 +43,14 @@ pub(super) fn cancel() {
     }
 }
 impl Provider {
+    #[cfg(test)]
+    pub(super) fn mock(notify: Notify) -> Self {
+        Self {
+            rp: String::new(),
+            origin: String::new(),
+            notify,
+        }
+    }
     pub fn exchange(&self, method: &str, options: &str, generation: u64) -> io::Result<Reply> {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
@@ -103,7 +112,8 @@ pub unsafe extern "C" fn vault_passkey_request(
     ) else {
         return std::ptr::null_mut();
     };
-    if !valid(rp, origin) {
+    // A Windows direct-key build can send setup confirmations without a passkey RP.
+    if !(valid(rp, origin) || (cfg!(windows) && rp.is_empty() && origin.is_empty())) {
         return std::ptr::null_mut();
     }
     super::request(

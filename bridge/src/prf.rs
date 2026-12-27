@@ -255,8 +255,33 @@ mod windows {
     pub struct WindowsAuth {
         mode: PrfMode,
         public: Vec<u8>,
+        prompts: Option<(crate::prompt::Provider, u64)>,
+        registered_backup: Option<bool>,
     }
     impl WindowsAuth {
+        pub(crate) fn setup_prompts(
+            &mut self,
+            provider: &crate::prompt::Provider,
+            generation: u64,
+        ) {
+            self.prompts = Some((provider.clone(), generation));
+        }
+        fn confirm(&self, step: &str) -> io::Result<()> {
+            if let Some((provider, generation)) = &self.prompts {
+                let reply = provider.exchange("setup", step, *generation)?;
+                if reply.as_str() != "continue" || crate::vault_generation() != *generation {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            }
+            Ok(())
+        }
+        fn confirm_assertion(&self) -> io::Result<()> {
+            match self.registered_backup {
+                None => Ok(()),
+                Some(true) => self.confirm("verify-backup"),
+                Some(false) => self.confirm("verify-primary"),
+            }
+        }
         pub fn passkey() -> Self {
             Self {
                 mode: PrfMode::Passkey,
@@ -281,6 +306,52 @@ mod windows {
                 _ => Err(reject()),
             }
         }
+    }
+    #[test]
+    fn setup_assertion_requires_current_explicit_confirmation() {
+        use crate::prompt::{vault_passkey_reply, Provider};
+        use std::ffi::{c_char, CString};
+
+        extern "C" fn notify(id: u64, message: *mut c_char) {
+            // SAFETY: exchange transfers ownership to the listener.
+            let message = unsafe { CString::from_raw(message) };
+            // The listener runs while exchange still holds the pending slot.
+            std::thread::spawn(move || {
+                let reply = match message.as_bytes() {
+                    b"setup\nverify-backup" => c"continue".as_ptr(),
+                    b"setup\nverify-primary" => {
+                        // A late reply to the previous prompt must not override cancellation.
+                        unsafe { vault_passkey_reply(id - 1, c"continue".as_ptr()) };
+                        std::ptr::null()
+                    }
+                    _ => c"cancel".as_ptr(),
+                };
+                // SAFETY: responses are null or static C strings.
+                unsafe { vault_passkey_reply(id, reply) };
+            });
+        }
+        extern "C" fn stale(id: u64, message: *mut c_char) {
+            // Model a lock advancing the generation while its cancellation waits on the slot.
+            crate::GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            notify(id, message);
+        }
+
+        let mut auth = WindowsAuth::ctap2();
+        let provider = Provider::mock(notify);
+        auth.setup_prompts(&provider, 0);
+        auth.confirm_assertion().unwrap(); // Ordinary unlock never consults the setup listener.
+        auth.setup_prompts(&provider, crate::vault_generation());
+        auth.registered_backup = Some(true);
+        auth.confirm_assertion().unwrap();
+        let interrupted = |result: io::Result<()>| {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted)
+        };
+        interrupted(auth.confirm("register-primary"));
+        auth.registered_backup = Some(false);
+        interrupted(auth.confirm_assertion());
+        auth.registered_backup = Some(true);
+        auth.setup_prompts(&Provider::mock(stale), crate::vault_generation());
+        interrupted(auth.confirm_assertion());
     }
     #[test]
     fn salt_transform_depends_on_vault_mode_even_for_identical_rps() {
@@ -357,6 +428,9 @@ mod windows {
             exclude: &[u8],
             backup: bool,
         ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+            if self.registered_backup == Some(true) {
+                self.confirm("register-primary")?;
+            }
             mode_event(self.mode);
             let mut nonce = [0; 32];
             verified(
@@ -373,10 +447,15 @@ mod windows {
                 self.mode == PrfMode::Passkey,
                 raw_salt,
             )?;
-            verified(
+            let registration = verified(
                 "webauthn.windows.registration.validate",
                 response.registration(rp, self.mode),
-            )
+            )?;
+            // Only initial vault setup starts registration without an excluded credential.
+            if exclude.is_empty() || self.registered_backup.is_some() {
+                self.registered_backup = Some(backup);
+            }
+            Ok(registration)
         }
         fn select(&mut self, public: &[u8]) -> io::Result<()> {
             if public.len() != 65 || public[0] != 4 {
@@ -403,6 +482,7 @@ mod windows {
             salt: &[u8; 32],
             challenge: &[u8; 32],
         ) -> io::Result<Secret> {
+            self.confirm_assertion()?;
             mode_event(self.mode);
             let raw_salt = verified("webauthn.windows.salt_mode", self.raw_salt(rp))?;
             let response = call(

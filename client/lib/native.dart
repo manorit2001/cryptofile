@@ -91,7 +91,20 @@ void lockNative() {
   }
 }
 
-Future<void> _prompt(int id, Pointer<Utf8> data, int generation) async {
+typedef SetupConfirmation = Future<bool> Function(String step);
+typedef SetupTransport =
+    Future<Map<String, dynamic>> Function(
+      String root,
+      Map<String, Object> request, {
+      SetupConfirmation? confirmSetup,
+    });
+
+Future<void> _prompt(
+  int id,
+  Pointer<Utf8> data,
+  int generation,
+  SetupConfirmation? confirmSetup,
+) async {
   final lib = _library();
   final reply = lib
       .lookupFunction<
@@ -103,11 +116,13 @@ Future<void> _prompt(int id, Pointer<Utf8> data, int generation) async {
     final text = data.toDartString();
     final split = text.indexOf('\n');
     final method = text.substring(0, split);
-    if (_generation() != generation ||
-        (method != 'create' && method != 'get')) {
+    if (_generation() != generation) return;
+    final options = text.substring(split + 1);
+    if (method == 'setup' && Platform.isWindows && confirmSetup != null) {
+      if (await confirmSetup(options)) result = 'continue';
       return;
     }
-    final options = text.substring(split + 1);
+    if (method != 'create' && method != 'get') return;
     result = Platform.isLinux
         ? await _browser.exchange(method, options)
         : await _channel.invokeMethod<String>(method, options);
@@ -143,12 +158,18 @@ int _generation() => _library()
     .lookupFunction<Uint64 Function(), int Function()>('vault_generation')();
 Future<Map<String, dynamic>> nativeRequest(
   String root,
-  Map<String, Object> request,
-) => traceTransport(true, request, () => _nativeRequest(root, request));
+  Map<String, Object> request, {
+  SetupConfirmation? confirmSetup,
+}) => traceTransport(
+  true,
+  request,
+  () => _nativeRequest(root, request, confirmSetup),
+);
 
 Future<Map<String, dynamic>> _nativeRequest(
   String root,
   Map<String, Object> request,
+  SetupConfirmation? confirmSetup,
 ) async {
   final generation = _generation();
   final origin =
@@ -156,17 +177,19 @@ Future<Map<String, dynamic>> _nativeRequest(
           (request.containsKey('hardware') || request['op'] == 'get-config')
       ? await _origin()
       : null;
-  if (origin == null) return _worker(root, request, generation, null);
+  if (origin == null && !(Platform.isWindows && confirmSetup != null)) {
+    return _worker(root, request, generation, null);
+  }
   final listener = NativeCallable<_Notify>.listener((
     int id,
     Pointer<Utf8> data,
   ) {
-    unawaited(_prompt(id, data, generation));
+    unawaited(_prompt(id, data, generation, confirmSetup));
   });
   try {
     return await _worker(root, request, generation, (
       _rp,
-      origin,
+      origin ?? '',
       listener.nativeFunction.address,
     ));
   } finally {

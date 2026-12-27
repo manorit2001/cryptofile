@@ -350,6 +350,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   void dispose() {
     epoch++;
     cancelDriveAuthorization();
+    finishSetupStep(false);
     if (widget.transport == nativeRequest) lockNative();
     if (widget.hardware || widget.runtimeConfig) {
       lifecycle.setMethodCallHandler(null);
@@ -403,6 +404,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   void lock() => setState(() {
     cancelDriveAuthorization();
+    finishSetupStep(false);
     if (widget.transport == nativeRequest) lockNative();
     epoch++;
     clearDocuments();
@@ -493,13 +495,50 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   bool get passkeys =>
       passkeyAvailable && (usePasskeys || enrollmentAvailable != true);
 
-  String get windowsSetupHint {
-    final steps = deferBackup
-        ? 'Register your key once, then choose the same key twice. The third prompt checks that the key can reopen the vault.'
-        : 'Register the backup key, then choose it twice. Repeat these three steps with the primary key.';
-    return offlineRecovery
-        ? '$steps Choose the primary key once more to add offline recovery.'
-        : steps;
+  Completer<bool>? setupDecision;
+  String setupButton = 'Verify';
+
+  void finishSetupStep(bool approved) {
+    setupDecision?.complete(approved);
+    setupDecision = null;
+  }
+
+  Vault setupVault(int token) {
+    final transport = widget.transport;
+    if (defaultTargetPlatform != TargetPlatform.windows ||
+        transport is! SetupTransport) {
+      return vault;
+    }
+    var check = 0;
+    Future<bool> confirm(String step) async {
+      if (!mounted || token != epoch || !busy || setupDecision != null) {
+        return false;
+      }
+      final register = step == 'register-primary';
+      final backup = step == 'verify-backup';
+      if (!register && !backup && step != 'verify-primary') return false;
+      final keyName = backup ? 'backup' : 'primary';
+      final count = !backup && offlineRecovery ? 3 : 2;
+      check = register ? 0 : check + 1;
+      final decision = Completer<bool>();
+      setState(() {
+        setupDecision = decision;
+        setupButton = register ? 'Register primary key' : 'Verify';
+        message = register
+            ? 'Backup key verified. Switch to your primary key to register it.'
+            : check == 1
+            ? 'Your $keyName key is registered. Verify 1 of $count: choose the same key to protect this vault.'
+            : check == 2
+            ? 'Verify 2 of $count: choose the same $keyName key to confirm it can reopen the vault.'
+            : 'Verify 3 of 3: choose your primary key to add offline recovery.';
+      });
+      return decision.future;
+    }
+
+    return Vault(
+      repo.text,
+      (root, request) => transport(root, request, confirmSetup: confirm),
+    );
   }
 
   String credentialError(bool picker) {
@@ -535,7 +574,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   creationPicker != null &&
                   defaultTargetPlatform == TargetPlatform.windows &&
                   e.detail.startsWith('init: Interrupted')
-            ? 'Windows verification was cancelled. Setup stopped before saving the vault. A credential may already be registered.'
+            ? 'Windows verification was cancelled or timed out. Setup stopped before saving the vault. A credential may already be registered.'
             : e is VaultError && e.detail.contains('Unsupported')
             ? creationPicker != null
                   ? credentialError(creationPicker)
@@ -555,6 +594,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     } finally {
       if (mounted) {
         setState(() {
+          finishSetupStep(false);
           unlockingHardware = busy = false;
         });
       }
@@ -1070,13 +1110,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             onChanged: (v) => setState(() => offlineRecovery = v),
           ),
           if (defaultTargetPlatform == TargetPlatform.windows)
-            Text(windowsSetupHint),
+            const Text(
+              'After registration, select Verify before each Windows prompt. Each key needs two checks. Offline recovery adds one more.',
+            ),
           FilledButton(
             onPressed: () => withLocation((token) async {
-              if (defaultTargetPlatform == TargetPlatform.windows) {
-                setState(() => message = windowsSetupHint);
-              }
-              final result = await vault.createHardware(
+              final result = await setupVault(token).createHardware(
                 recovery: offlineRecovery,
                 passkey: passkeys,
                 deferBackup: deferBackup,
@@ -2151,7 +2190,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   children: [
                     if (message.isNotEmpty)
                       Semantics(liveRegion: true, child: Text(message)),
-                    if (busy || choosingDocument)
+                    if (setupDecision != null) ...[
+                      Text(repo.text),
+                      FilledButton(
+                        onPressed: () => setState(() {
+                          finishSetupStep(true);
+                          message = 'Follow the Windows Security prompt.';
+                        }),
+                        child: Text(setupButton),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() => finishSetupStep(false)),
+                        child: const Text('Cancel setup'),
+                      ),
+                    ] else if (busy || choosingDocument)
                       const LinearProgressIndicator()
                     else if (secret == null)
                       ...onboarding()
