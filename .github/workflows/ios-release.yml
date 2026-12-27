@@ -1,0 +1,143 @@
+name: iOS signed release
+on:
+  push:
+    branches: [release/ios, preview/windows-desktop]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test distribution profile validation without signing credentials
+        run: python3 -B -m unittest discover -s scripts -p test_ios_release_validate.py -v
+  build:
+    needs: validate
+    if: >-
+      github.repository == 'manorit2001/cryptofile' &&
+      ((github.ref == 'refs/heads/release/ios' && github.ref_protected) ||
+       github.ref == 'refs/heads/preview/windows-desktop')
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare toolchain
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+          cargo fetch --locked
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Build unsigned app
+        working-directory: client
+        env:
+          CRYPTOFILE_GOOGLE_IOS_CLIENT_ID: ${{ github.ref == 'refs/heads/preview/windows-desktop' && '123-test.apps.googleusercontent.com' || vars.CRYPTOFILE_GOOGLE_IOS_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          id="$CRYPTOFILE_GOOGLE_IOS_CLIENT_ID"
+          [[ $id =~ ^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$ ]]
+          flutter pub get --enforce-lockfile
+          flutter build ios --release --config-only --no-codesign --no-pub --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+          xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            "CRYPTOFILE_GOOGLE_IOS_CLIENT_ID=$id" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app"
+          LC_ALL=C grep -aFq -- "$id" "$app/Runner"
+          LC_ALL=C grep -aFq -- 'com.googleusercontent.apps.' "$app/Runner"
+          if codesign -v "$app" 2>/dev/null; then echo 'App unexpectedly signed' >&2; exit 1; fi
+          ditto -c -k --sequesterRsrc "$app" "$RUNNER_TEMP/unsigned.zip"
+      - if: github.ref == 'refs/heads/release/ios' && github.ref_protected
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: unsigned-ios
+          path: ${{ runner.temp }}/unsigned.zip
+          if-no-files-found: error
+          retention-days: 1
+  sign:
+    needs: build
+    if: github.repository == 'manorit2001/cryptofile' && github.ref == 'refs/heads/release/ios' && github.ref_protected
+    runs-on: macos-latest
+    environment: ios-release
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: unsigned-ios
+          path: ${{ runner.temp }}/unsigned
+      - name: Sign and verify
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_CERT_SHA256: ${{ vars.APPLE_DISTRIBUTION_CERT_SHA256 }}
+          GOOGLE_IOS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_IOS_CLIENT_ID }}
+          P12_BASE64: ${{ secrets.APPLE_DISTRIBUTION_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_P12_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${APPLE_TEAM_ID:?}" "${APPLE_CERT_SHA256:?}" "${GOOGLE_IOS_CLIENT_ID:?}" "${P12_BASE64:?}" "${P12_PASSWORD:?}" "${PROFILE_BASE64:?}"
+          work="$RUNNER_TEMP/ios-sign"
+          mkdir -p "$work/Payload"
+          keychain="$work/signing.keychain-db"
+          cleanup() { security delete-keychain "$keychain" || true; rm -rf "$work"; }
+          trap cleanup EXIT
+          printf '%s' "$P12_BASE64" | base64 -D > "$work/cert.p12"
+          printf '%s' "$PROFILE_BASE64" | base64 -D > "$work/profile.mobileprovision"
+          security cms -D -i "$work/profile.mobileprovision" -o "$work/profile.plist"
+          ditto -x -k "$RUNNER_TEMP/unsigned/unsigned.zip" "$work/Payload/Runner.app"
+          app="$work/Payload/Runner.app"
+          LC_ALL=C grep -aFq -- "$GOOGLE_IOS_CLIENT_ID" "$app/Runner"
+          LC_ALL=C grep -aFq -- "com.googleusercontent.apps." "$app/Runner"
+          python3 scripts/ios_release_validate.py "$work/profile.plist" "$app/Info.plist" "$work/entitlements.plist"
+          unset P12_BASE64 PROFILE_BASE64
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$work/cert.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          unset P12_PASSWORD
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          identities=$(security find-identity -v -p codesigning "$keychain")
+          identity=$(printf '%s\n' "$identities" | python3 -c 'import re,sys; x=re.findall(r"\b([0-9A-F]{40}) \"Apple Distribution: [^\"]+\"",sys.stdin.read()); print(x[0] if len(x)==1 else "")')
+          [[ -n $identity ]]
+          security find-certificate -c 'Apple Distribution:' -p "$keychain" > "$work/cert.pem"
+          openssl x509 -in "$work/cert.pem" -checkend 0 -noout
+          fingerprint=$(openssl x509 -in "$work/cert.pem" -outform der | shasum -a 256 | cut -d ' ' -f 1 | tr '[:lower:]' '[:upper:]')
+          [[ $fingerprint == "$(printf '%s' "$APPLE_CERT_SHA256" | tr -d ':' | tr '[:lower:]' '[:upper:]')" ]]
+          openssl x509 -in "$work/cert.pem" -noout -subject -nameopt RFC2253 | grep -Eq "(^|,)OU=$APPLE_TEAM_ID(,|$)"
+          cp "$work/profile.mobileprovision" "$app/embedded.mobileprovision"
+          while IFS= read -r -d '' file; do
+            if file "$file" | grep -q 'Mach-O'; then codesign --force --sign "$identity" --keychain "$keychain" --timestamp=none "$file"; fi
+          done < <(find "$app/Frameworks" -type f -print0)
+          while IFS= read -r -d '' framework; do
+            codesign --force --sign "$identity" --keychain "$keychain" --timestamp=none "$framework"
+          done < <(find "$app/Frameworks" -depth -type d -name '*.framework' -print0)
+          codesign --force --sign "$identity" --keychain "$keychain" --timestamp=none --entitlements "$work/entitlements.plist" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          (cd "$work" && codesign -d --extract-certificates "$app")
+          signed_fingerprint=$(shasum -a 256 "$work/codesign0" | cut -d ' ' -f 1 | tr '[:lower:]' '[:upper:]')
+          [[ $signed_fingerprint == "$fingerprint" ]]
+          codesign -d --entitlements :- "$app" > "$work/signed-entitlements.plist"
+          python3 - "$work/entitlements.plist" "$work/signed-entitlements.plist" <<'PYCODE'
+          import plistlib, sys
+          with open(sys.argv[1], 'rb') as a, open(sys.argv[2], 'rb') as b:
+              if plistlib.load(a) != plistlib.load(b):
+                  sys.exit("Signed entitlements mismatch")
+          PYCODE
+          (cd "$work" && zip -qry "$RUNNER_TEMP/cryptofile-ios.ipa" Payload)
+          unzip -t "$RUNNER_TEMP/cryptofile-ios.ipa"
+          mkdir "$work/verify"
+          ditto -x -k "$RUNNER_TEMP/cryptofile-ios.ipa" "$work/verify"
+          codesign --verify --deep --strict --verbose=2 "$work/verify/Payload/Runner.app"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cryptofile-ios
+          path: ${{ runner.temp }}/cryptofile-ios.ipa
+          if-no-files-found: error
+          retention-days: 7

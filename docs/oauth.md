@@ -37,6 +37,11 @@ and pass `CRYPTOFILE_GOOGLE_IOS_CLIENT_ID` as an Xcode build setting to the
 Rust build phase. The unsigned device workflow takes the same name as an
 Actions repository variable and checks that the built executable contains
 the configured public ID. Leaving it empty keeps Drive disabled on iOS.
+The [signed iOS release](ios-release.md) requires the public ID and a matching
+Apple signing identity and provisioning profile. Keep Apple signing secrets in
+the protected `ios-release` environment. Google’s iOS client ID is public and
+belongs in the repository variable, never in the signing certificate.
+
 Use an iOS client, never a Desktop or Web client. The system
 `ASWebAuthenticationSession` owns the callback for the reversed client ID,
 `com.googleusercontent.apps.<prefix>:/oauth2redirect`. The app checks the exact
