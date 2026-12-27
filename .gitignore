@@ -1,1 +1,11 @@
 /target
+
+# Local OAuth downloads and publisher signing material
+Private-Credentials/
+client_secret*.json
+*.p12
+*.pfx
+*.mobileprovision
+*.jks
+*.keystore
+__pycache__/
