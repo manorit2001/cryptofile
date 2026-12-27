@@ -310,7 +310,8 @@ class Vault {
   Future<Map<String, dynamic>> replicaTick(
     String handle, {
     bool manual = false,
-  }) => _request('replica-tick', 'session:$handle', {if (manual) 'manual': true});
+  }) =>
+      _request('replica-tick', 'session:$handle', {if (manual) 'manual': true});
 
   Future<void> connectDrive(String secret) async {
     await _request('connect-drive', secret, {});

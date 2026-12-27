@@ -395,8 +395,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       lifecycle.setMethodCallHandler((call) async {
         if (call.method != 'deviceRemoved') return;
         diagnostics.event(DiagnosticEvent.deviceRemoved);
-        if (mounted &&
-            (unlockingHardware || hardwareRole != null)) {
+        if (mounted && (unlockingHardware || hardwareRole != null)) {
           lock();
         }
       });
@@ -1558,7 +1557,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   bool alreadyStored(String filename) {
-    if (!versions.any((v) => v.head && v.files.any((f) => f.name == filename))) {
+    if (!versions.any(
+      (v) => v.head && v.files.any((f) => f.name == filename),
+    )) {
       return false;
     }
     message = 'This name already exists. Open its file actions to replace it.';
@@ -2040,7 +2041,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 ),
               ],
             ),
-          if (Platform.isWindows && writable && !needsBackupKey && ownerPin != null)
+          if (Platform.isWindows &&
+              writable &&
+              !needsBackupKey &&
+              ownerPin != null)
             pairing(owner: true),
         ],
       ),
@@ -2263,7 +2267,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 OutlinedButton(
                   onPressed: () => run((token) async {
                     final file = await pickFile(save: false);
-                    if (file != null && canChangeEntry(version, target, token)) {
+                    if (file != null &&
+                        canChangeEntry(version, target, token)) {
                       replacement.text = file;
                     }
                   }),
