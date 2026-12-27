@@ -1,0 +1,227 @@
+"""Serve the local Cryptofile PWA on a stable, loopback-only origin."""
+import base64
+import hashlib
+import json
+import os
+import secrets
+import threading
+import time
+from http.cookies import CookieError, SimpleCookie
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.parse import parse_qs, urlencode
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+WEB = Path(__file__).resolve().parents[1] / "client/web"
+PORT = 8787
+TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css",
+         ".mjs": "text/javascript", ".js": "text/javascript",
+         ".webmanifest": "application/manifest+json", ".png": "image/png",
+         ".svg": "image/svg+xml", ".ico": "image/x-icon"}
+
+
+ORIGIN = f"http://localhost:{PORT}"
+REDIRECT = ORIGIN + "/oauth/callback"
+SCOPE = "https://www.googleapis.com/auth/drive.file"
+SESSIONS = {}
+LOCK = threading.RLock()
+
+
+def credentials():
+    path = os.environ.get("CRYPTOFILE_GOOGLE_OAUTH_CLIENT")
+    if not path:
+        return None
+    try:
+        path = Path(path).resolve(strict=True)
+        if path.is_relative_to(Path(__file__).resolve().parents[1]):
+            return None
+        data = json.loads(path.read_text())["web"]
+        if not isinstance(data["client_id"], str) or not data["client_id"] or not isinstance(data["client_secret"], str) or not data["client_secret"]:
+            return None
+        return data
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def google_request(url, data, headers):
+    with build_opener(NoRedirect()).open(Request(url, data=data, headers=headers, method="POST"), timeout=30) as response:
+        return json.loads(response.read(65537))
+
+
+class App(BaseHTTPRequestHandler):
+    def session(self):
+        try:
+            cookie = SimpleCookie()
+            cookie.load(self.headers.get("Cookie", ""))
+            key = cookie["cryptofile_session"].value
+        except (CookieError, KeyError, ValueError):
+            return None
+        return SESSIONS.get(key)
+
+    def json_response(self, status, data, cookie=None):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if cookie:
+            self.send_header("Set-Cookie", f"cryptofile_session={cookie}; HttpOnly; SameSite=Lax; Path=/")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authorized_host(self):
+        return self.headers.get_all("Host") == [f"localhost:{PORT}"]
+
+    def do_POST(self):
+        if not self.authorized_host() or self.headers.get_all("Origin") != [ORIGIN] or self.headers.get_all("X-Cryptofile") != ["1"]:
+            return self.send_error(403)
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+            return self.send_error(400)
+        try:
+            length = int(self.headers["Content-Length"])
+            if length < 0 or length > 32 * 1024 * 1024:
+                return self.send_error(413)
+        except ValueError:
+            return self.send_error(400)
+        body = self.rfile.read(length)
+        with LOCK:
+            session = self.session()
+            if session is None:
+                return self.send_error(403)
+            path = urlsplit(self.path).path
+            if path == "/drive/disconnect":
+                session.clear()
+                return self.json_response(200, {"connected": False})
+            if path == "/drive/start":
+                config = credentials()
+                if not config:
+                    return self.json_response(503, {"error": "Drive is not configured"})
+                verifier = secrets.token_urlsafe(64)
+                state = secrets.token_urlsafe(32)
+                session.clear()
+                session.update(state=state, verifier=verifier, started=time.time())
+                challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+                url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+                    "client_id": config["client_id"], "redirect_uri": REDIRECT,
+                    "response_type": "code", "scope": SCOPE, "state": state,
+                    "code_challenge": challenge, "code_challenge_method": "S256",
+                })
+                return self.json_response(200, {"url": url})
+            if path == "/drive/upload":
+                if session.get("expires", 0) <= time.time():
+                    session.clear()
+                    return self.json_response(401, {"error": "Drive session expired"})
+                try:
+                    data = json.loads(body)
+                    if not isinstance(data, dict) or not isinstance(data.get("payload"), dict):
+                        raise ValueError()
+                    boundary = secrets.token_hex(24)
+                    metadata = json.dumps({"name": "files.locker", "mimeType": "application/octet-stream"}).encode()
+                    payload = (b"--" + boundary.encode() + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + metadata +
+                               b"\r\n--" + boundary.encode() + b"\r\nContent-Type: application/octet-stream\r\n\r\n" + body +
+                               b"\r\n--" + boundary.encode() + b"--\r\n")
+                    result = google_request("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id", payload,
+                                   {"Authorization": "Bearer " + session["token"], "Content-Type": "multipart/related; boundary=" + boundary})
+                    if not isinstance(result, dict) or not isinstance(result.get("id"), str) or not result["id"]:
+                        raise ValueError()
+                    return self.json_response(200, {"uploaded": True})
+                except (ValueError, KeyError, HTTPError, URLError, OSError):
+                    return self.json_response(502, {"error": "Upload failed"})
+            return self.send_error(404)
+
+
+    def do_GET(self):
+        if not self.authorized_host():
+            return self.send_error(403)
+        path = urlsplit(self.path).path
+        if path == "/drive/status":
+            if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                return self.send_error(403)
+            with LOCK:
+                session = self.session()
+                key = None
+                if session is None:
+                    key = secrets.token_urlsafe(32)
+                    session = SESSIONS[key] = {}
+                if session.get("token") and session.get("expires", 0) <= time.time():
+                    session.clear()
+                return self.json_response(200, {"configured": bool(credentials()), "connected": bool(session.get("token"))}, key)
+        if path == "/oauth/callback":
+            with LOCK:
+                session = self.session()
+                params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                valid = (session and session.get("state") and 0 <= time.time() - session["started"] < 300
+                         and len(params.get("state", [])) == 1 and params["state"][0].isascii()
+                         and secrets.compare_digest(params["state"][0], session["state"]))
+                if not valid:
+                    return self.send_error(400)
+                verifier = session.get("verifier")
+                session.clear()
+                config = credentials()
+                if config and len(params.get("code", [])) == 1 and params["code"][0] and "error" not in params:
+                    try:
+                        result = google_request("https://oauth2.googleapis.com/token", urlencode({"code": params["code"][0], "client_id": config["client_id"], "client_secret": config["client_secret"], "redirect_uri": REDIRECT, "grant_type": "authorization_code", "code_verifier": verifier}).encode(), {"Content-Type": "application/x-www-form-urlencoded"})
+                        token, expires = result["access_token"], int(result["expires_in"])
+                        if (not isinstance(token, str) or not token or not 0 < expires <= 86400
+                                or result.get("token_type", "").lower() != "bearer"
+                                or result.get("scope", "").split() != [SCOPE]):
+                            raise ValueError()
+                        generation = secrets.token_urlsafe(16)
+                        session.update(token=token, expires=time.time() + expires, generation=generation)
+                        def expire():
+                            with LOCK:
+                                if session.get("generation") == generation:
+                                    session.clear()
+                        timer = threading.Timer(expires, expire)
+                        timer.daemon = True
+                        timer.start()
+                    except (ValueError, KeyError, TypeError, AttributeError, HTTPError, URLError, OSError):
+                        pass
+                self.send_response(303)
+                self.send_header("Location", "/preview/")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.end_headers()
+                return
+        if path in ("/", "/preview"):
+            self.send_response(302)
+            self.send_header("Location", "/preview/")
+            self.end_headers()
+            return
+        if path == "/preview/":
+            path += "index.html"
+        file = (WEB / path.lstrip("/")).resolve()
+        if (file != WEB / "passkeys.mjs" and not file.is_relative_to(WEB / "preview")) or \
+                file.suffix not in TYPES or not file.is_file():
+            return self.send_error(404)
+        body = file.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", TYPES[file.suffix])
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; "
+                         "style-src 'self'; img-src 'self'; manifest-src 'self'; "
+                         "worker-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
+                         "base-uri 'none'; form-action 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        # Avoid keeping request URLs in terminal logs.
+        pass
+
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1", PORT), App) as server:
+        print(f"Cryptofile: http://localhost:{PORT}/preview/", flush=True)
+        server.serve_forever()

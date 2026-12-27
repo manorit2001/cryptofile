@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="theme-color" content="#103937">
+  <title>Local File Locker</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="icon-192.png">
+  <script type="module" src="locker.mjs"></script>
+</head>
+<body>
+  <header><img width="44" height="44" alt="" src="icon-192.png"> File Locker <small>LOCALHOST</small></header>
+  <main>
+    <p id="status" role="status" tabindex="-1">Opening local storage…</p>
+    <section id="home" hidden>
+      <h1>Keep files private.</h1>
+      <p>Encrypt files in this browser with a passkey. Keep a recovery key and an encrypted backup separately. Clearing site data removes your local copy.</p>
+      <button id="create">Create locker</button>
+      <label>Restore encrypted backup<input id="backup" type="file" accept=".locker"></label>
+    </section>
+    <section id="setup" hidden>
+      <h1>Protect your locker</h1>
+      <p>Save this recovery key outside this browser. Anyone with the key and a backup can read the files.</p>
+      <code id="key"></code>
+      <button id="saved">I saved the key</button>
+      <form id="confirm" hidden>
+        <label>Re-enter recovery key<input id="check" type="password" required autocomplete="off"></label>
+        <button>Confirm and create passkey</button>
+      </form>
+    </section>
+    <section id="enroll" hidden><h1>Verify your passkey</h1><p>Verify once to finish encrypting your locker.</p><button id="finish">Verify and save</button></section>
+    <section id="locked" hidden>
+      <h1>Locker locked</h1>
+      <button id="unlock">Unlock with passkey</button>
+    </section>
+    <section id="recover" hidden>
+      <form id="recovery">
+        <label id="prompt" for="secret">Recovery key</label><input id="secret" type="password" autocomplete="off" required>
+        <button id="restore">Unlock with recovery key</button>
+      </form>
+    </section>
+    <section id="open" hidden>
+      <button class="secondary" id="lock">Lock</button>
+      <h1>Your files</h1><p id="usage"></p>
+      <label>Add files<input id="files" multiple type="file"></label>
+      <ul id="list"></ul>
+      <button id="export">Export encrypted backup</button>
+      <div id="drive">
+        <p id="drive-status">Google Drive backup unavailable offline.</p>
+        <button id="drive-connect" hidden>Connect Google Drive</button>
+        <button id="drive-upload" hidden>Upload encrypted backup to Google Drive</button>
+        <button id="drive-disconnect" hidden>Disconnect Google Drive</button>
+      </div>
+      <p>Downloads are unencrypted. Original files remain on your device.</p>
+    </section>
+    <button class="secondary" id="cancel" hidden>Cancel</button>
+    <noscript>JavaScript is required.</noscript>
+  </main>
+  <footer>Local browser storage · 16 MiB total · Locks when hidden or idle for 5 minutes. Separate from native vaults. <span id="offline"></span></footer>
+</body>
+</html>
