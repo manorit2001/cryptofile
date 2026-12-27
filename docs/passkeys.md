@@ -5,9 +5,10 @@ leave existing transports unchanged. Set it to the lowercase DNS name controlled
 by the publisher, without a scheme or path. Keep the name stable for the life
 of the vault. No server receives vault contents or PRF outputs in this flow.
 
-A passkey vault has separate backup and primary credentials. Both must return
-32-byte WebAuthn PRF results on successive assertions before the vault is
-published. Use independent providers where possible: two passkeys synced to
+By default a passkey vault has separate backup and primary credentials.
+[Deferred setup](client.md#workflow) registers only the primary at creation.
+Each credential must return consistent 32-byte WebAuthn PRF results on
+successive assertions before its slot is saved. Use independent providers where possible: two passkeys synced to
 the same account share a failure mode. Save the optional offline recovery key.
 An interrupted enrollment can leave credentials in the provider. The app
 cannot delete them. Older raw CTAP2 and WebAuthn slots retain their original

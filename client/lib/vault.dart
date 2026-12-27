@@ -73,9 +73,11 @@ class Vault {
   Future<String?> createHardware({
     required bool recovery,
     bool passkey = false,
+    bool deferBackup = false,
   }) async {
     final result = await transport(repo, {
       'op': 'init',
+      if (deferBackup) 'defer_backup': true,
       'hardware': passkey
           ? (recovery ? 'passkey-with-recovery' : 'passkey-only')
           : recovery
@@ -123,6 +125,11 @@ class Vault {
     return result;
   }
 
+  Future<void> addBackupKey() async {
+    await _request('add-backup-key', 'primary', {});
+  }
+
+  bool needsBackupKey = false;
   bool needsDrill = false, recoveryOnly = false, driveConfigured = false;
   Future<void> backup(String secret, String path) async {
     await _request('backup', secret, {'path': path});
@@ -158,6 +165,7 @@ class Vault {
     scrubDue = result['scrubDue'] == true;
     header = result['header'] as String?;
     driveConfigured = result['driveConfigured'] == true;
+    needsBackupKey = result['needsBackupKey'] == true;
     needsDrill = result['needsDrill'] == true;
     recoveryOnly = result['recoveryOnly'] == true;
     return [for (final v in result['versions'] as List) _version(v)];

@@ -5,6 +5,8 @@ use std::{io::Write, path::PathBuf};
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
     header: ObjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enrollment: Option<ObjectId>,
     heads: Vec<ObjectId>,
     #[serde(default)]
     generation: Option<u64>,
@@ -62,6 +64,7 @@ impl Repository {
             header: ObjectId(*blake3::hash(bytes).as_bytes()),
             heads: first.into_iter().collect(),
             generation: Some(u64::from(first.is_some())),
+            enrollment: None,
             pending: false,
             replica: None,
         };
@@ -89,7 +92,7 @@ impl Repository {
         let repo = Self::open_hardware(root, rp, adapter, false)?;
         repo.require_writer()?;
         let _lock = repo.store.lock("write.lock")?;
-        if repo.header != bytes {
+        if repo.header != bytes || repo.needs_backup_key()? {
             return Err(invalid());
         }
         let history = repo.history(&[head])?;
@@ -102,10 +105,56 @@ impl Repository {
             header,
             heads: vec![head],
             generation: Some(history[0].generation),
+            enrollment: None,
             pending: false,
             replica: None,
         };
         crate::publish_guarded(&pin, |f| f.write_all(&serde_json::to_vec(&value)?), check)
+    }
+    pub(crate) fn add_backup_key(
+        root: &Path,
+        base: &Path,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let path = path(root, base)?;
+        let store = Store::open(root)?;
+        let _lock = store.lock("write.lock")?;
+        let (kind, bytes) = read_header(root)?;
+        let mut pin = Self::read_pin(&path, &bytes)?;
+        if kind != HARDWARE
+            || pin.pending
+            || pin.replica.is_some()
+            || root.join("pinned-snapshot").try_exists()?
+        {
+            return Err(invalid());
+        }
+        let mut h = HardwareHeader::decode(&bytes)?;
+        if h.backup.is_some() || adapter.mode() != h.primary.slot.prf_mode()? {
+            return Err(invalid());
+        }
+        let admin_id = h.header.state.admin;
+        adapter.select(&h.primary.public)?;
+        let admin = h.primary.slot.unlock_prf(admin_id, rp, adapter)?;
+        check()?;
+        let backup = h.primary.second(admin, rp, adapter, true)?;
+        let admin = backup.slot.unlock_prf(admin_id, rp, adapter)?;
+        let mut repo = Self::unlocked(root, kind, bytes, &h.header, admin)?;
+        repo.require_writer()?;
+        repo.checkpoint = Some(path.clone());
+        repo.history(&pin.heads)?;
+        h.backup = Some(backup);
+        let updated = h.encode(&repo.signing)?;
+        check()?;
+        // A crash during the atomic rename can leave either exact header on disk.
+        let digest = ObjectId(*blake3::hash(&updated).as_bytes());
+        pin.enrollment = Some(digest);
+        pin.save(&path)?;
+        replace(&root.join(HARDWARE), &updated)?;
+        pin.header = digest;
+        pin.enrollment = None;
+        pin.save(&path)
     }
     pub fn checked(mut self, base: &Path) -> io::Result<Self> {
         let path = path(&self.store.0, base)?;
@@ -115,6 +164,10 @@ impl Repository {
             Some(self.store.lock("write.lock")?)
         };
         let mut pin = self.current_pin(&path)?;
+        if pin.enrollment.take().is_some() && !self.recovery_only() {
+            pin.header = ObjectId(*blake3::hash(&self.header).as_bytes());
+            pin.save(&path)?;
+        }
         if !pin.pending && pin.replica.is_some() {
             return Err(invalid());
         }
@@ -188,7 +241,8 @@ impl Repository {
             return Err(invalid());
         }
         let pin: Checkpoint = serde_json::from_reader(file.take(1024 * 1024))?;
-        if pin.header.0 != *blake3::hash(header).as_bytes() {
+        let digest = ObjectId(*blake3::hash(header).as_bytes());
+        if pin.header != digest && pin.enrollment != Some(digest) {
             return Err(invalid());
         }
         Ok(pin)
@@ -289,13 +343,16 @@ fn validate_heads(
 
 impl Checkpoint {
     fn save(&self, path: &Path) -> io::Result<()> {
-        let base = path.parent().ok_or_else(invalid)?;
-        let mut temp = tempfile::NamedTempFile::new_in(base)?;
-        temp.write_all(&serde_json::to_vec(self)?)?;
-        temp.as_file().sync_all()?;
-        temp.persist(path).map_err(|e| e.error)?;
-        #[cfg(unix)]
-        File::open(base)?.sync_all()?;
-        Ok(())
+        replace(path, &serde_json::to_vec(self)?)
     }
+}
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let base = path.parent().ok_or_else(invalid)?;
+    let mut temp = tempfile::NamedTempFile::new_in(base)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(base)?.sync_all()?;
+    Ok(())
 }

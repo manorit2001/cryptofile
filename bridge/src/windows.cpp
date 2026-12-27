@@ -69,8 +69,8 @@ extern "C" DWORD vault_webauthn(const wchar_t* rp, BYTE* json, DWORD json_len,
   const DWORD required = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED;
   DWORD status = ERROR_INVALID_DATA;
   if (user) {
-    if (MessageBoxW(owner, id_len ? L"Remove the backup key. Insert a different primary USB key."
-                                  : L"Insert the backup USB key first. Registration will be followed by verification.",
+    if (id_len &&
+        MessageBoxW(owner, L"Switch to a different USB security key for registration.",
                     L"Cryptofile security key", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
       return ERROR_CANCELLED;
     WEBAUTHN_RP_ENTITY_INFORMATION site{1, rp, L"Cryptofile", nullptr};

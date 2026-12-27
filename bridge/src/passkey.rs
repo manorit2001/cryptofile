@@ -169,6 +169,14 @@ impl<'a> Passkey<'a> {
 }
 impl Authenticator for Passkey<'_> {
     fn register(&mut self, rp: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        self.register_for(rp, exclude, exclude.is_empty())
+    }
+    fn register_for(
+        &mut self,
+        rp: &str,
+        exclude: &[u8],
+        backup: bool,
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
         self.check_rp(rp)?;
         if exclude.len() > 1023 {
             return Err(reject());
@@ -178,7 +186,7 @@ impl Authenticator for Passkey<'_> {
         let rng = SystemRandom::new();
         rng.fill(&mut challenge).map_err(|_| reject())?;
         rng.fill(&mut user).map_err(|_| reject())?;
-        let name = if exclude.is_empty() {
+        let name = if backup {
             "Cryptofile backup"
         } else {
             "Cryptofile primary"

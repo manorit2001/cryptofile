@@ -510,6 +510,26 @@ fn passkey_dispatch_is_explicit_and_mode_bound() -> io::Result<()> {
         false,
         Some(("localhost", &mut passkey)),
     )?;
+    let deferred = tmp.path().join("deferred");
+    let mut send = |request: &[u8]| {
+        dispatch_with_passkeys(
+            &deferred,
+            request,
+            host(Some(&mut direct)),
+            &pins,
+            || Ok(()),
+            false,
+            Some((RP, &mut passkey)),
+        )
+    };
+    send(br#"{"op":"init","hardware":"passkey-only","defer_backup":true}"#)?;
+    assert_eq!(send(list)?["needsBackupKey"], true);
+    send(br#"{"op":"add-backup-key","hardware":"primary"}"#)?;
+    assert_eq!(
+        send(br#"{"op":"list","hardware":"backup"}"#)?["needsDrill"],
+        true
+    );
+    assert!(direct.challenges.is_empty());
     let old = tmp.path().join("direct");
     let oldpins = tmp.path().join("oldpins");
     dispatch_with_passkeys(
@@ -540,5 +560,64 @@ fn passkey_dispatch_is_explicit_and_mode_bound() -> io::Result<()> {
         Some((RP, &mut passkey))
     )
     .is_err());
+    Ok(())
+}
+
+#[test]
+fn deferred_backup_preserves_files_recovery_and_checkpoint() -> io::Result<()> {
+    use vault_core::client::dispatch;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("vault");
+    let base = tmp.path().join("trusted");
+    let copy = tmp.path().join("copy");
+    let mut f = Fixture {
+        direct: true,
+        ..Default::default()
+    };
+    let run =
+        |f: &mut Fixture, input: &[u8]| dispatch(&root, input, Some((CTAP2_RP_ID, f)), Some(&base));
+    let init = br#"{"op":"init","hardware":"with-recovery","defer_backup":true}"#;
+    let result = run(&mut f, init)?;
+    let recovery = vault_core::client::key(result["secret"].as_str().unwrap())?;
+    let list = br#"{"op":"list","hardware":"primary"}"#;
+    let backup = br#"{"op":"list","hardware":"backup"}"#;
+    let add = br#"{"op":"add-backup-key","hardware":"primary"}"#;
+    let capture = br#"{"op":"capture","name":"x","data":"YQ==","hardware":"primary"}"#;
+    assert!(run(&mut f, backup).is_err());
+    let state = run(&mut f, list)?;
+    assert_eq!(state["needsBackupKey"], true);
+    assert_eq!(state["needsDrill"], false);
+    run(&mut f, capture)?;
+    let versions = run(&mut f, list)?["versions"].clone();
+    let header = root.join("header-v2");
+    let before = std::fs::read(&header)?;
+    let pin = std::fs::read_dir(&base)?.next().unwrap()?.path();
+    let mut intent: serde_json::Value = serde_json::from_slice(&std::fs::read(&pin)?)?;
+    f.duplicate = true;
+    assert!(run(&mut f, add).is_err());
+    f.duplicate = false;
+    assert_eq!(std::fs::read(&header)?, before);
+    assert!(run(&mut f, br#"{"op":"add-backup-key","hardware":"backup"}"#).is_err());
+    run(&mut f, add)?;
+    assert!(run(&mut f, add).is_err());
+    // Simulate a crash after replacing the header but before finalizing its pin.
+    let committed: serde_json::Value = serde_json::from_slice(&std::fs::read(&pin)?)?;
+    intent["enrollment"] = committed["header"].clone();
+    std::fs::write(&pin, serde_json::to_vec(&intent)?)?;
+    let state = run(&mut f, backup)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&pin)?)?,
+        committed
+    );
+    assert_eq!(state["versions"], versions);
+    assert_eq!(state["needsDrill"], true);
+    assert!(run(&mut f, capture).is_err());
+    let id = vault_core::repository::parse_id(versions[0]["snapshot"].as_str().unwrap())?;
+    assert_eq!(Repository::open(&root, &recovery)?.restore(id, "x")?, b"a");
+    Repository::open_hardware(&root, CTAP2_RP_ID, &mut f, false)?.backup(&copy)?;
+    Repository::drill(&root, &copy, CTAP2_RP_ID, &mut f)?;
+    run(&mut f, capture)?;
+    std::fs::write(header, before)?;
+    assert!(run(&mut f, list).is_err());
     Ok(())
 }

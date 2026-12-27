@@ -79,7 +79,17 @@ Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Rel
   independent recovery key must be saved offline immediately. Its confirmation
   checks the slot, then returns to primary unlock. Copies may remain in clipboard
   history. Hardware-only vaults have no software recovery slot.
-- Create an offline backup before import. The app locks before the key swap.
+- **Set up backup key later** is optional for new security-key and passkey
+  vaults. It allows local imports and edits immediately with one credential.
+  **Losing that credential without an offline recovery key permanently locks
+  you out of your files.** Keep a separate copy of the encrypted vault too.
+  Drive sync and peer enrollment stay unavailable until verification.
+- To finish later, unlock the original vault with the primary credential and
+  choose **Add backup key**. Verify the primary again, then register a different
+  key or a passkey from a separate provider. This preserves file history and
+  any offline recovery key. Existing copies still require the original
+  credential or offline recovery key. Make a fresh copy for verification.
+- With two keys, verify an offline backup before importing or editing. The app locks before the key swap.
   Verify the copy with the backup key, then unlock the original again. If
   interrupted, use **Verify an existing backup**. Use separate physical media;
   the check establishes distinct directories and cannot prove physical separation.

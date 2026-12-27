@@ -182,13 +182,21 @@ impl Authenticator for Direct<'_> {
         Ok(())
     }
     fn register(&mut self, rp: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        self.register_for(rp, exclude, exclude.is_empty())
+    }
+    fn register_for(
+        &mut self,
+        rp: &str,
+        exclude: &[u8],
+        backup: bool,
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let rp = scope(rp)?;
         self.public = None;
         self.device = None;
-        let d = self.device(if exclude.is_empty() {
+        let d = self.device(if backup {
             "Cryptofile: use only the backup key and enter its PIN"
         } else {
-            "Cryptofile: replace the backup with the primary key and enter its PIN"
+            "Cryptofile: use only the primary key and enter its PIN"
         })?;
         let c = Owned::new(fido_cred_new, fido_cred_free)?;
         let mut random = [0; 64];

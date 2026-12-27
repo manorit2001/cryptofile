@@ -113,6 +113,8 @@ struct Request<'a> {
     #[serde(default)]
     offline_restore: bool,
     #[serde(default)]
+    defer_backup: bool,
+    #[serde(default)]
     auto_upload: bool,
     #[serde(default)]
     auto_scrub: bool,
@@ -345,6 +347,9 @@ fn dispatch_configured(
     on_ac: bool,
     drive_config: Option<&str>,
 ) -> io::Result<Value> {
+    if req.defer_backup && (req.op != "init" || req.hardware.is_none() || trusted.is_none()) {
+        return Err(invalid());
+    }
     if req.offline_restore
         && !matches!(
             req.op,
@@ -483,6 +488,14 @@ fn dispatch_configured(
             .take()
             .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))
     };
+    if req.op == "add-backup-key" {
+        if req.hardware != Some("primary") {
+            return Err(invalid());
+        }
+        let (rp, adapter) = platform()?;
+        Repository::add_backup_key(root, trusted.ok_or_else(invalid)?, rp, adapter, check)?;
+        return Ok(json!({"ok":true}));
+    }
     if req.op == "drill" {
         if req.hardware != Some("backup") {
             return Err(invalid());
@@ -506,7 +519,7 @@ fn dispatch_configured(
             {
                 return Err(invalid());
             }
-            let secret = Repository::create_hardware(root, rp, adapter, offline)?;
+            let secret = Repository::setup_hardware(root, rp, adapter, offline, req.defer_backup)?;
             if let Some(base) = trusted {
                 Repository::initialize_checkpoint(root, base)?;
             }
@@ -708,6 +721,10 @@ fn dispatch_configured(
             let needs_drill =
                 !req.offline_restore && !repo.recovery_only() && repo.needs_drill()?;
             let mut response = json!({"versions":history,"needsDrill":needs_drill,"recoveryOnly":repo.recovery_only()});
+            if needs_drill && repo.needs_backup_key()? {
+                response["needsBackupKey"] = json!(true);
+                response["needsDrill"] = json!(false);
+            }
             if req.auto_scrub || req.auto_upload {
                 let maintain = || -> io::Result<(&str, Option<usize>)> {
                     let mut heads = history.iter().filter(|r| r.head);

@@ -59,10 +59,7 @@ impl Repository {
         reviewed: &[ObjectId],
         edit: impl FnOnce(&mut Directory) -> io::Result<()>,
     ) -> io::Result<ObjectId> {
-        self.require_writer()?;
-        if self.needs_drill()? {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        self.require_local_edit()?;
         let _lock = self.store.lock("write.lock")?;
         let (history, remaining) = self.scan(reviewed)?;
         let heads = history

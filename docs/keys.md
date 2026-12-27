@@ -9,6 +9,16 @@ own keys and do not acquire these controls.
 
 ## Provision and recover
 
+The default flow below verifies a backup before import. With explicit
+[deferred setup](client.md#workflow), the signed hardware header initially
+contains a primary slot and no backup. Local edits are allowed in this state.
+Adding a backup requires the primary credential, a distinct credential that
+reopens the same vault, and the trusted checkpoint. The checkpoint temporarily
+accepts the two exact header hashes across the atomic header replacement;
+the next checked unlock finalizes an interrupted transition. After enrollment,
+verify a fresh backup before further edits. Older clients cannot read a vault
+while its backup slot is absent.
+
 1. Start with the **backup**. `Admin::provision_recovery` returns a `Slot` and
    a random 32-byte `Secret`. Keep the secret offline, separate from the slot.
    Never use a password. For hardware-only policy use `Admin::provision_prf`

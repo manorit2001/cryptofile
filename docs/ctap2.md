@@ -25,9 +25,11 @@ platform or synced passkey, or to an app-managed PIN prompt.
 
 Android and iOS use NFC; mobile USB is unsupported. Linux does not provide Drive custody.
 
-During enrollment insert only the backup key, then replace it with the primary
-when prompted. Both require a PIN, ES256 and the HMAC extension. Registration
-excludes the backup credential on the second key. The repository reopens each
+By default insert only the backup key, then replace it with the primary
+when prompted. With [deferred setup](client.md#workflow), register the primary
+first and use it again to authorize adding a backup later. Both require a PIN,
+ES256 and the HMAC extension. Registration excludes the first credential on
+the second key. The repository reopens each
 slot before publishing. Save optional offline recovery separately.
 
 The offline tests exercise libfido2 verification using generated ES256 signatures
@@ -39,7 +41,7 @@ approved hardware run. No configuration value or signature replaces the secret.
 ## NFC on Android and iPhone
 
 Use two PIN-enabled, NFC-capable CTAP2 keys with `hmac-secret`. Enable NFC
-before starting the app. Enter the backup PIN in the native prompt and keep
+before starting the app. For default setup, enter the backup PIN in the native prompt and keep
 the backup key in the field through registration and repeat assertions. Move
 it away before presenting the primary key. The new vault uses exactly the
 same RP and slot format as the direct desktop adapter. Native code exchanges

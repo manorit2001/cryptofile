@@ -71,7 +71,7 @@ impl Repository {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let h = HardwareHeader::decode(&self.header)?;
-        let token = if backup { h.backup } else { h.primary };
+        let token = h.token(backup)?;
         adapter.select(&token.public)?;
         let admin = token.slot.unlock_prf(header.state.admin, rp, adapter)?;
         // Recheck the checkpoint after waiting for the user and hardware.

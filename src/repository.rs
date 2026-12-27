@@ -101,6 +101,14 @@ pub struct Revision {
 /// Platform boundary: select a registered ES256 key before verifying each assertion.
 pub trait Authenticator: VerifiedPrf {
     fn register(&mut self, rp: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)>;
+    fn register_for(
+        &mut self,
+        rp: &str,
+        exclude: &[u8],
+        _backup: bool,
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        self.register(rp, exclude)
+    }
     fn select(&mut self, public: &[u8]) -> io::Result<()>;
 }
 #[derive(Serialize, Deserialize)]
@@ -114,12 +122,37 @@ struct Token {
 struct HardwareHeader {
     header: Header,
     primary: Token,
-    backup: Token,
+    backup: Option<Token>,
     recovery: Option<Slot>,
 }
 const PROBE: &[u8] = b"Cryptofile offline recovery check v2";
 const RECEIPT: &str = "recovery-verified-v2";
+impl Token {
+    fn second(
+        &self,
+        admin: Admin,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        backup: bool,
+    ) -> io::Result<Self> {
+        let exclude = self.slot.credential_id()?;
+        let (id, public) = adapter.register_for(rp, exclude, backup)?;
+        if id == exclude || public == self.public {
+            return Err(invalid());
+        }
+        adapter.select(&public)?;
+        let slot = admin.add_prf(rp, id, adapter)?;
+        Ok(Self { slot, public })
+    }
+}
 impl HardwareHeader {
+    fn token(&self, backup: bool) -> io::Result<&Token> {
+        if backup {
+            self.backup.as_ref().ok_or_else(invalid)
+        } else {
+            Ok(&self.primary)
+        }
+    }
     fn encode(&self, signer: &SigningKey) -> io::Result<Vec<u8>> {
         let body = serde_json::to_vec(self)?;
         let sig = signer.sign(&[&b"cryptofile hardware header v2\0"[..], &body].concat());
@@ -208,7 +241,7 @@ impl Repository {
             (h.recovery.ok_or(io::ErrorKind::PermissionDenied)?, h.header)
         };
         let admin = slot.recover(header.state.admin, &Zeroizing::new(*secret))?;
-        let mut repo = Self::unlocked(root, name, bytes, header, admin)?;
+        let mut repo = Self::unlocked(root, name, bytes, &header, admin)?;
         repo.recovery_only |= name == HARDWARE;
         Ok(repo)
     }
@@ -219,24 +252,30 @@ impl Repository {
         adapter: &mut dyn Authenticator,
         offline: bool,
     ) -> io::Result<Option<Secret>> {
+        Self::setup_hardware(root, rp, adapter, offline, false)
+    }
+    pub(crate) fn setup_hardware(
+        root: &Path,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        offline: bool,
+        defer_backup: bool,
+    ) -> io::Result<Option<Secret>> {
         adapter.mode().validate(rp)?;
         if root.try_exists()? {
             return Err(invalid());
         }
-        let (id, public) = adapter.register(rp, &[])?;
+        let (id, public) = adapter.register_for(rp, &[], !defer_backup)?;
         adapter.select(&public)?;
         let slot = Admin::provision_prf(rp, id, adapter)?;
         let admin_id = slot.admin_id();
-        let backup = Token { slot, public };
-        let unlock_backup = |a: &mut _| backup.slot.unlock_prf(admin_id, rp, a);
-        let admin = unlock_backup(adapter)?;
-        let (id, public) = adapter.register(rp, backup.slot.credential_id()?)?;
-        if id == backup.slot.credential_id()? || public == backup.public {
-            return Err(invalid());
-        }
-        adapter.select(&public)?;
-        let slot = admin.add_prf(rp, id, adapter)?;
-        let primary = Token { slot, public };
+        let first = Token { slot, public };
+        let (primary, backup) = if defer_backup {
+            (first, None)
+        } else {
+            let admin = first.slot.unlock_prf(admin_id, rp, adapter)?;
+            (first.second(admin, rp, adapter, false)?, Some(first))
+        };
         let unlock = |a: &mut _| primary.slot.unlock_prf(admin_id, rp, a);
         let (header, signer) = unlock(adapter)?.initialize()?;
         let (recovery, secret) = if offline {
@@ -265,8 +304,10 @@ impl Repository {
         }
         let h = HardwareHeader::decode(&bytes)?;
         let mode = h.primary.slot.prf_mode()?;
-        if mode != h.backup.slot.prf_mode()? {
-            return Err(invalid());
+        if let Some(backup) = &h.backup {
+            if mode != backup.slot.prf_mode()? {
+                return Err(invalid());
+            }
         }
         Ok(mode)
     }
@@ -281,19 +322,19 @@ impl Repository {
             return Err(invalid());
         }
         let h = HardwareHeader::decode(&bytes)?;
-        let token = if backup { h.backup } else { h.primary };
+        let token = h.token(backup)?;
         adapter.select(&token.public)?;
         let admin = token.slot.unlock_prf(h.header.state.admin, rp, adapter)?;
-        Self::unlocked(root, name, bytes, h.header, admin)
+        Self::unlocked(root, name, bytes, &h.header, admin)
     }
     fn unlocked(
         root: &Path,
         name: &'static str,
         bytes: Vec<u8>,
-        header: Header,
+        header: &Header,
         admin: Admin,
     ) -> io::Result<Self> {
-        let (key, signing) = admin.repository_keys(&header, header.state)?;
+        let (key, signing) = admin.repository_keys(header, header.state)?;
         Ok(Self {
             store: Store::open(root)?,
             vault: header.state.id,
@@ -530,6 +571,16 @@ impl Repository {
         ]
         .concat()
     }
+    pub(crate) fn needs_backup_key(&self) -> io::Result<bool> {
+        Ok(self.is_hardware() && HardwareHeader::decode(&self.header)?.backup.is_none())
+    }
+    fn require_local_edit(&self) -> io::Result<()> {
+        self.require_writer()?;
+        if self.needs_drill()? && !self.needs_backup_key()? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
     pub fn needs_drill(&self) -> io::Result<bool> {
         if self.header_name != HARDWARE {
             return Ok(false);
@@ -706,12 +757,9 @@ impl Repository {
         self.change(name, None)
     }
     fn change(&self, name: &str, data: Option<(&mut dyn Read, u64)>) -> io::Result<ObjectId> {
-        self.require_writer()?;
+        self.require_local_edit()?;
         if !safe_name(name) {
             return Err(invalid());
-        }
-        if self.needs_drill()? {
-            return Err(io::ErrorKind::PermissionDenied.into());
         }
         let _lock = self.store.lock("write.lock")?;
         let (history, remaining) = self.scan(&[])?;

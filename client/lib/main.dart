@@ -184,6 +184,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
   }
 
+  bool deferBackup = false, needsBackupKey = false;
   bool needsDrill = false, offlineRestore = false, recoveryOnly = false;
   final backupPath = TextEditingController();
   String message = '';
@@ -388,6 +389,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     replicaStatus = null;
     timer?.cancel();
     pending = secret = verified = null;
+    deferBackup = needsBackupKey = false;
     awaitingDrill = recoveryOnly = needsDrill = false;
     verifiedBytes = null;
     parity = 0;
@@ -584,6 +586,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     pairingOpen = false;
     scrubDue = session.scrubDue;
     driveConfigured = session.driveConfigured;
+    needsBackupKey = session.needsBackupKey;
     needsDrill = session.needsDrill;
     recoveryOnly = session.recoveryOnly;
     secret = session.handle ?? candidate;
@@ -863,7 +866,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             selected: {creating},
             onSelectionChanged: (choice) => setState(() {
               creating = choice.single;
-              recovering = offlineRestore = offlineRecovery = false;
+              recovering = offlineRestore = offlineRecovery = deferBackup =
+                  false;
               key.clear();
               message = '';
             }),
@@ -898,7 +902,22 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               value: usePasskeys,
               onChanged: (v) => setState(() => usePasskeys = v),
             ),
-          if (passkeys) ...[
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Set up backup key later'),
+            subtitle: const Text(
+              'Use files with one key. If you lose it without an offline recovery key, your files are permanently lost.',
+            ),
+            value: deferBackup,
+            onChanged: (v) => setState(() => deferBackup = v),
+          ),
+          if (deferBackup) ...[
+            Text(
+              passkeys
+                  ? 'Create your primary passkey now. Use a separate provider for your backup passkey later.'
+                  : 'Register your primary key now. Keep it safe: you’ll need it to add a different backup key later.',
+            ),
+          ] else if (passkeys) ...[
             const Text(
               'Create the backup passkey first, then your primary passkey. Choose separate providers so losing one account won’t lock you out. You’ll be asked to verify each one.',
             ),
@@ -929,8 +948,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Add an offline recovery key'),
-            subtitle: const Text(
-              'Optional. Without it, losing both security keys means losing access.',
+            subtitle: Text(
+              deferBackup
+                  ? 'Without it, losing your only key means losing access.'
+                  : 'Optional. Without it, losing both security keys means losing access.',
             ),
             value: offlineRecovery,
             onChanged: (v) => setState(() => offlineRecovery = v),
@@ -940,6 +961,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               final result = await vault.createHardware(
                 recovery: offlineRecovery,
                 passkey: passkeys,
+                deferBackup: deferBackup,
               );
               if (!mounted || token != epoch) return;
               key.clear();
@@ -948,13 +970,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               creating = false;
               justCreated = true;
               if (result == null) {
-                message =
-                    'Both keys registered. Unlock to make and verify your backup.';
+                message = deferBackup
+                    ? 'Primary key registered. Unlock to use your vault or add a backup key.'
+                    : 'Both keys registered. Unlock to make and verify your backup.';
               }
               arm();
             }),
             child: Text(
-              passkeys
+              deferBackup
+                  ? (passkeys
+                        ? 'Create with one passkey'
+                        : 'Create with one security key')
+                  : passkeys
                   ? 'Create with two passkeys'
                   : 'Create with two security keys',
             ),
@@ -1206,7 +1233,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         heading('Make a backup'),
         const LinearProgressIndicator(value: 0.75),
         const Text(
-          'Your vault is ready. Before adding files, check that your second key works.',
+          'Verify a fresh backup with your second key before adding or editing files.',
         ),
         ...backup,
       ];
@@ -1217,6 +1244,34 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         widget.root == null ? repo.text : 'On this device',
         style: Theme.of(context).textTheme.bodySmall,
       ),
+      if (needsBackupKey &&
+          writable &&
+          target == null &&
+          adding == null &&
+          incoming == null) ...[
+        const Text(
+          'No backup key. If you lose your primary key without an offline recovery key, your files are permanently lost.',
+        ),
+        const Text(
+          'To add a backup key, verify your primary key again, then register a different key. For passkeys, use a separate provider. You’ll need to verify a new backup before editing again.',
+        ),
+        OutlinedButton(
+          onPressed: () {
+            // Lock before the key swap so device removal cannot cancel enrollment.
+            final root = repo.text;
+            lock();
+            repo.text = root;
+            run((t) async {
+              await vault.addBackupKey();
+              if (mounted && t == epoch) {
+                message =
+                    'Backup key registered. Unlock with the primary key to make and verify a backup.';
+              }
+            });
+          },
+          child: const Text('Add backup key'),
+        ),
+      ],
       if (maintenanceMessage != null) Text(maintenanceMessage!),
       if (recoveryOnly)
         const Text(
@@ -1598,7 +1653,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         onPressed: () => run(refresh),
         child: const Text('Refresh history'),
       ),
-      if (writable && driveReady)
+      if (writable && !needsBackupKey && driveReady)
         ExpansionTile(
           initiallyExpanded: inventoryPin != null,
           title: const Text('Google Drive'),
@@ -1773,7 +1828,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               initiallyExpanded: review != null,
               title: const Text('Maintenance and retention'),
               children: [
-                if (Platform.isWindows)
+                if (Platform.isWindows && !needsBackupKey)
                   SwitchListTile(
                     title: const Text('Automatic weekly integrity check'),
                     subtitle: const Text(
@@ -1833,6 +1888,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ),
           if (Platform.isWindows &&
               writable &&
+              !needsBackupKey &&
               ownerPin != null &&
               !conflict &&
               versions.where((v) => v.head).length == 1 &&
@@ -1892,7 +1948,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 ),
               ],
             ),
-          if (writable && ownerPin != null) pairing(owner: true),
+          if (writable && !needsBackupKey && ownerPin != null)
+            pairing(owner: true),
         ],
       ),
     ];

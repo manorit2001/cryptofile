@@ -41,7 +41,7 @@ impl Repository {
         check()?;
         let (rp, adapter, backup) = hardware;
         let mut h = HardwareHeader::decode(&self.header)?;
-        let token = if backup { &h.backup } else { &h.primary };
+        let token = h.token(backup)?;
         adapter.select(&token.public)?;
         let admin = token.slot.unlock_prf(h.header.state.admin, rp, adapter)?;
         h.header = admin.rotated_header(&h.header, h.header.state)?;
@@ -49,7 +49,7 @@ impl Repository {
         let mut directory = self.load(expected)?;
         check()?;
         private_root(destination)?;
-        let target = Self::unlocked(destination, HARDWARE, bytes, h.header, admin)?;
+        let target = Self::unlocked(destination, HARDWARE, bytes, &h.header, admin)?;
         directory.files = self.rekey_files(&directory, &target, &check)?;
         directory.parents.clear();
         directory.tombstones.clear();
