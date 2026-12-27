@@ -39,6 +39,63 @@ mode. Configured builds default to passkeys. Direct security keys remain a separ
 - OS availability alone does not guarantee PRF support. An unsupported provider,
   origin mismatch, cancellation or failed assertion stops the operation.
 
+## Publishing associations for cryptofile-app.github.io
+
+The publisher must control `cryptofile-app.github.io` and use that exact RP ID
+in the app build. From the repository root, generate only the associations for
+platforms you actually release. Substitute real values; the tool contains no
+production signing identities and does not deploy anything:
+
+```sh
+python3 scripts/passkey_associations.py generate --output /path/to/site \
+  --android-sha256 'AA:BB:...:FF' --apple-prefix 'ABCDEFGHIJ'
+```
+
+Omit either option if that platform is not being published. The Android value
+must be all 32 colon-separated hexadecimal bytes of the **installed app's**
+signing certificate SHA-256 fingerprint. For Play App Signing use the app
+signing certificate, not the upload certificate. Obtain it from the Play
+Console or inspect the actual signed APK with `apksigner verify --print-certs`.
+The Apple prefix must be the actual App Identifier Prefix in the signed app's
+`application-identifier` entitlement or provisioning profile; it is not
+necessarily the Team ID. The bundle ID must be `org.cryptofile.cryptofile`.
+Confirm the signed app also has the Associated Domains entitlement above. Never
+provide private keys or credentials to this tool. Replace the illustrative
+values above with real ones: the abbreviated fingerprint is deliberately invalid.
+
+Empty allowlists are currently live; they grant no app access. Generate into a
+fresh directory: the tool creates files under `.well-known` and refuses to
+overwrite existing files. Review the generated files, then replace the live
+site files through your normal publication process. After publication, run the
+same inputs against the live site:
+
+```sh
+python3 scripts/passkey_associations.py verify \
+  --android-sha256 'AA:BB:...:FF' --apple-prefix 'ABCDEFGHIJ'
+```
+
+Verification requires HTTPS 200 without redirects and exact parsed JSON
+matching the generated associations. Android requires `application/json`.
+For Apple, the origin may serve `application/json` or
+`application/octet-stream`, but the tool also checks Apple's CDN at
+`https://app-site-association.cdn-apple.com/a/v1/cryptofile-app.github.io`:
+it must return `application/json` and the same exact association. A stale CDN
+response fails verification even when the origin is correct. MIME parameters
+such as charset are allowed. Verification does not check the signed app,
+entitlements, provider behavior, or the Android origin build define. Run
+`python3 -m unittest discover -s scripts -p 'test_passkey_associations.py'`
+for the local tests.
+
+GitHub Pages does not provide custom response header configuration. On 2026-12-27,
+the extensionless Apple origin file returned `application/octet-stream`, while
+the Apple CDN returned HTTP 200 `application/json` with
+`Apple-Origin-Format: json`; both contained empty `webcredentials.apps` lists.
+This is evidence for the current empty file, not a guarantee for future
+publishes. Check both endpoints after replacing it, and allow for CDN caching;
+do not claim Apple association support until verification succeeds. If the CDN
+cannot serve the correct association, use hosting that serves the exact origin
+path appropriately over HTTPS without a redirect.
+
 ## Linux browser development
 
 Run from the repository root with a desktop browser and `xdg-open`:
