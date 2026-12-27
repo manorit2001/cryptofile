@@ -14,6 +14,23 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    val releaseKeystore = System.getenv("CRYPTOFILE_ANDROID_KEYSTORE")
+    signingConfigs {
+        if (!releaseKeystore.isNullOrBlank()) {
+            create("publisher") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("CRYPTOFILE_ANDROID_STORE_PASSWORD")
+                keyAlias = System.getenv("CRYPTOFILE_ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("CRYPTOFILE_ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            signingConfig = signingConfigs.findByName("publisher")
+        }
+    }
+
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "org.cryptofile.cryptofile"

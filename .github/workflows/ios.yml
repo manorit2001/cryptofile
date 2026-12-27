@@ -30,7 +30,7 @@ jobs:
             exit 1
           fi
           flutter pub get --enforce-lockfile
-          flutter build ios --release --config-only --no-codesign --no-pub
+          flutter build ios --release --config-only --no-codesign --no-pub --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
           xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             "CRYPTOFILE_GOOGLE_IOS_CLIENT_ID=$id" \

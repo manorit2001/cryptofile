@@ -26,7 +26,31 @@ Rebuild the shared libraries after Rust changes. Android opens one app-private
 vault. Uninstalling or clearing app data can destroy this copy. OS backup is
 disabled in the manifest. The note workflow needs no storage permissions.
 File paths must be accessible to the app; a document picker is still required
-for general user files. Release signing is deliberately unconfigured.
+for general user files.
+
+For a directly distributed release APK, build both native libraries above, then
+set these environment variables and run `scripts/android.sh release` from the
+project root (requires `keytool`, OpenSSL and Flutter):
+
+- `CRYPTOFILE_ANDROID_KEYSTORE`: path to the publisher's release keystore.
+- `CRYPTOFILE_ANDROID_KEY_ALIAS`: release key alias.
+- `CRYPTOFILE_ANDROID_STORE_PASSWORD` and `CRYPTOFILE_ANDROID_KEY_PASSWORD`:
+  keystore and key passwords. Keep these out of shell history and source control.
+- `CRYPTOFILE_ANDROID_PUBLISHER_SHA256`: SHA-256 certificate fingerprint of
+  the key that signs the APK installed on devices, as hex, with or without
+  colons. Obtain it independently from the publisher's signing records.
+
+The release command packages only arm64-v8a and/or x86_64, according to which
+native bridge libraries are present. It checks the keystore certificate against this fingerprint,
+rejects standard Android debug signing, and sets the RP and Android origin build
+defines. It signs an APK; it does not support Play App Signing where the upload
+key differs from the installed app signing key. Without these defines, Android
+keeps the existing non-passkey fallback. Ordinary Flutter builds are not made
+publisher releases by this script's checks. The publisher must host a valid
+`/.well-known/assetlinks.json` on `cryptofile-app.github.io`, authorizing package
+`org.cryptofile.cryptofile` and the same installed signing certificate; this
+repository does not publish that file. Verify the final APK signature and test
+credential registration and login on a real device before distribution.
 
 ## Desktop
 

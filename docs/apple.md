@@ -24,6 +24,14 @@ with `scripts/mobile-fido.sh`. Their initial download requires network access.
 Enable the Near Field Communication Tag Reading capability in the Apple
 App ID and signing profile. Runner uses the TAG entitlement and lists FIDO
 AID `A0000006472F0001`; no WebAuthn associated domain is required for NFC.
+For passkeys, Runner also requests `webcredentials:cryptofile-app.github.io`.
+Enable Associated Domains in the Apple App ID and signing profile, and publish
+an Apple App Site Association file authorizing the actual team ID and bundle ID
+`org.cryptofile.cryptofile` at that domain. This repository does not publish it.
+For signed builds, configure the signing team/profile in Xcode and pass
+`--dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io` to Flutter. The
+unsigned CI build remains available without signing credentials; it cannot
+validate associated domains or passkeys. Test on a signed physical device.
 The Rust build uses `cargo rustc --lib --crate-type staticlib --frozen` (locked and offline), combines the resulting
 static archives with `lipo`, and links the archive into the app. Cargo build
 outputs stay in Xcode's target temporary directory. The linker retains the FFI
