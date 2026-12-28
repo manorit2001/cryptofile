@@ -395,7 +395,10 @@ mod tests {
         let alg = &ECDSA_P256_SHA256_ASN1_SIGNING;
         let doc = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
         let key = EcdsaKeyPair::from_pkcs8(alg, doc.as_ref(), &rng).unwrap();
-        let challenge = [7; 32];
+        let salt = ring::rand::generate::<[u8; 32]>(&rng).unwrap().expose();
+        let challenge = ring::rand::generate::<[u8; 32]>(&rng).unwrap().expose();
+        let mut wrong_challenge = challenge;
+        wrong_challenge[0] ^= 1;
         let client = json!({"type":"webauthn.get","origin":"https://vault.example","challenge":URL_SAFE_NO_PAD.encode(challenge)}).to_string();
         let mut auth = vec![0; 37];
         auth[..32].copy_from_slice(hash(b"vault.example").as_ref());
@@ -417,7 +420,7 @@ mod tests {
             );
             assert_eq!(
                 options["extensions"]["prf"]["eval"]["first"],
-                URL_SAFE_NO_PAD.encode([3; 32])
+                URL_SAFE_NO_PAD.encode(salt)
             );
             Ok(Zeroizing::new(current.borrow().to_string()))
         };
@@ -425,12 +428,12 @@ mod tests {
         passkey.select(key.public_key().as_ref()).unwrap();
         assert_eq!(
             *passkey
-                .evaluate("vault.example", &[9], &[3; 32], &challenge)
+                .evaluate("vault.example", &[9], &salt, &challenge)
                 .unwrap(),
             [42; 32]
         );
         assert!(passkey
-            .evaluate("vault.example", &[9], &[3; 32], &[8; 32])
+            .evaluate("vault.example", &[9], &salt, &wrong_challenge)
             .is_err());
         drop(passkey);
         current.borrow_mut()["response"]["authenticatorData"] =
@@ -438,7 +441,7 @@ mod tests {
         let mut passkey = Passkey::new("vault.example", "https://vault.example", &mut exchange);
         passkey.select(key.public_key().as_ref()).unwrap();
         assert!(passkey
-            .evaluate("vault.example", &[9], &[3; 32], &challenge)
+            .evaluate("vault.example", &[9], &salt, &challenge)
             .is_err());
     }
 }

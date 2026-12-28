@@ -5,7 +5,8 @@ use vault_core::{publish, repository::hex, FileVersion, Store};
 fn authenticated_manifest_mutations() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Store::open(dir.path())?;
-    let key = [42; 32];
+    let mut key = [0; 32];
+    getrandom::getrandom(&mut key).map_err(|_| io::Error::other("entropy unavailable"))?;
     let version = FileVersion {
         vault_id: [1; 16],
         file_id: [2; 16],
@@ -66,7 +67,8 @@ fn concurrent_publish_keeps_one_complete_write() -> io::Result<()> {
 #[test]
 fn truncated_then_missing_object_fails_after_reopen() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let key = [7; 32];
+    let mut key = [0; 32];
+    getrandom::getrandom(&mut key).map_err(|_| io::Error::other("entropy unavailable"))?;
     let store = Store::open(dir.path())?;
     let old = store.put(&key, b"previous")?;
     let new = store.put(&key, b"replacement")?;

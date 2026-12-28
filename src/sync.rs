@@ -1157,7 +1157,8 @@ mod tests {
     fn protected_queue_rejects_changes_and_rechecks_remote() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let id = store.put(&[1; 32], b"test").unwrap();
+        let key = crate::keys::random().unwrap();
+        let id = store.put(&key, b"test").unwrap();
         let mut q = bound(&store);
         q.state.completed.insert(name(id), "remote".into());
         q.save().unwrap();
@@ -1181,8 +1182,9 @@ mod tests {
     fn restart_probe_and_snapshot_last() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let id = store.put(&[1; 32], b"payload").unwrap();
-        let head = store.put(&[1; 32], b"snapshot").unwrap();
+        let key = crate::keys::random().unwrap();
+        let id = store.put(&key, b"payload").unwrap();
+        let head = store.put(&key, b"snapshot").unwrap();
         let data = read(&store, id).unwrap();
         let (drive, server) = mock(vec![
             (429, "", vec![]),
@@ -1225,7 +1227,7 @@ mod tests {
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
         let store = Store::open(src.path()).unwrap();
-        let key = [7; 32];
+        let key = crate::keys::random().unwrap();
         let id = store.put(&key, b"hello").unwrap();
         let head = store.put(&key, b"head").unwrap();
         let bytes = read(&store, id).unwrap();
@@ -1268,8 +1270,10 @@ mod tests {
         assert!(c.pending.is_empty());
         assert_eq!(coverage(&replica, head, &[id], |_| None).pending.len(), 2);
         std::fs::remove_file(replica.path(id)).unwrap();
+        let mut wrong_key = key;
+        wrong_key[0] ^= 1;
         assert_eq!(
-            coverage(&replica, head, &[id], |_| Some([9; 32]))
+            coverage(&replica, head, &[id], |_| Some(wrong_key))
                 .pending
                 .len(),
             2
@@ -1315,7 +1319,8 @@ mod tests {
     fn expired_session_verifies_existing_file_before_acknowledging() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let id = store.put(&[1; 32], b"snapshot").unwrap();
+        let key = crate::keys::random().unwrap();
+        let id = store.put(&key, b"snapshot").unwrap();
         let mut queue = bound(&store);
         queue.publish(&[], id).unwrap();
         let (drive, server) = mock(vec![
@@ -1342,7 +1347,8 @@ mod tests {
     fn wrong_account_cannot_resume_or_invalidate() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let id = store.put(&[1; 32], b"payload").unwrap();
+        let key = crate::keys::random().unwrap();
+        let id = store.put(&key, b"payload").unwrap();
         let mut q = Queue::open(&store, &[8; 32]).unwrap();
         q.publish(&[], id).unwrap();
         let (drive, server) = mock(vec![]);
@@ -1427,8 +1433,9 @@ mod tests {
     fn reconcile_repairs_missing_dependency_before_pending_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let id = store.put(&[1; 32], b"payload").unwrap();
-        let head = store.put(&[1; 32], b"snapshot").unwrap();
+        let key = crate::keys::random().unwrap();
+        let id = store.put(&key, b"payload").unwrap();
+        let head = store.put(&key, b"snapshot").unwrap();
         let mut q = bound(&store);
         q.state.completed.insert(name(id), "old".into());
         q.publish(&[id], head).unwrap();
@@ -1445,7 +1452,7 @@ mod tests {
         let mut q = bound(&store);
         assert_eq!(q.remote_id(id), None);
         // A newer batch may already have queued this repair after the older snapshot.
-        let next = store.put(&[1; 32], b"next").unwrap();
+        let next = store.put(&key, b"next").unwrap();
         q.publish(&[id], next).unwrap();
         q.publish(&[id], head).unwrap();
         assert_eq!(q.step(&drive, |_| None).unwrap(), Some(id));

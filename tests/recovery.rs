@@ -63,7 +63,8 @@ fn raw_manifest_cli() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("store");
     let store = Store::open(&root)?;
-    let key = [42; 32];
+    let mut key = [0; 32];
+    getrandom::getrandom(&mut key).map_err(|_| io::Error::other("entropy unavailable"))?;
     let version = FileVersion {
         vault_id: [1; 16],
         file_id: [2; 16],

@@ -312,18 +312,18 @@ mod tests {
     use super::*;
     use crate::FileVersion;
     use std::io::Write;
-    const KEY: [u8; 32] = [7; 32];
 
     #[test]
     fn two_erasures_and_no_clobber() -> io::Result<()> {
+        let key = crate::keys::random()?;
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path().join("primary"))?;
         let ids = (0..10)
-            .map(|i| store.put(&KEY, &vec![42; i]))
+            .map(|i| store.put(&key, &vec![42; i]))
             .collect::<io::Result<Vec<_>>>()?;
-        assert_eq!(protect(&store, &KEY, &ids, 0)?, None);
-        let stripe = protect(&store, &KEY, &ids, 20)?.unwrap();
-        let all = inventory(&store, &KEY, stripe)?;
+        assert_eq!(protect(&store, &key, &ids, 0)?, None);
+        let stripe = protect(&store, &key, &ids, 20)?.unwrap();
+        let all = inventory(&store, &key, stripe)?;
         assert_eq!(all.len(), 13);
         assert!(inventory(&store, &[0; 32], stripe).is_err());
         for (name, lost) in [
@@ -347,13 +347,13 @@ mod tests {
             assert_eq!(report.damaged.len(), lost.len());
             assert!(mirror(&store, &damaged, &[all[lost[0]]]).is_err());
             if lost.len() > 2 {
-                assert!(repair(&damaged, &target, &KEY, stripe).is_err());
+                assert!(repair(&damaged, &target, &key, stripe).is_err());
                 assert_eq!(scrub(&target, &all), all);
             } else {
-                repair(&damaged, &target, &KEY, stripe)?;
+                repair(&damaged, &target, &key, stripe)?;
                 assert!(scrub(&target, &all).is_empty());
                 for (i, &id) in ids.iter().enumerate() {
-                    assert_eq!(target.get(&KEY, id)?, vec![42; i]);
+                    assert_eq!(target.get(&key, id)?, vec![42; i]);
                 }
             }
             assert_eq!(std::fs::read(damaged.path(all[lost[0]]))?, b"bad");
@@ -363,6 +363,7 @@ mod tests {
 
     #[test]
     fn offline_history_survives_primary_loss() -> io::Result<()> {
+        let key = crate::keys::random()?;
         let disk = tempfile::tempdir()?;
         let backup = Store::open(disk.path())?;
         let version = FileVersion {
@@ -377,27 +378,28 @@ mod tests {
         let (old, new, stripe) = {
             let primary = tempfile::tempdir()?;
             let store = Store::open(primary.path())?;
-            let old = store.put_file(&KEY, version, b"old")?;
-            let new = store.put_file(&KEY, next, b"new")?;
-            let mut ids = store.visit_file(&KEY, version, old, |_| Ok(()))?.1;
-            ids.extend(store.visit_file(&KEY, next, new, |_| Ok(()))?.1);
+            let old = store.put_file(&key, version, b"old")?;
+            let new = store.put_file(&key, next, b"new")?;
+            let mut ids = store.visit_file(&key, version, old, |_| Ok(()))?.1;
+            ids.extend(store.visit_file(&key, next, new, |_| Ok(()))?.1);
             ids.extend([old, new]);
             ids.sort();
             ids.dedup();
-            let stripe = protect(&store, &KEY, &ids, 50)?.unwrap();
-            mirror(&store, &backup, &inventory(&store, &KEY, stripe)?)?;
+            let stripe = protect(&store, &key, &ids, 50)?.unwrap();
+            mirror(&store, &backup, &inventory(&store, &key, stripe)?)?;
             (old, new, stripe)
         };
         let reopened = Store::open(disk.path())?;
-        assert!(scrub(&reopened, &inventory(&reopened, &KEY, stripe)?).is_empty());
-        assert_eq!(reopened.restore_file(&KEY, version, old)?, b"old");
-        assert_eq!(reopened.restore_file(&KEY, next, new)?, b"new");
-        assert!(reopened.restore_file(&KEY, next, old).is_err());
+        assert!(scrub(&reopened, &inventory(&reopened, &key, stripe)?).is_empty());
+        assert_eq!(reopened.restore_file(&key, version, old)?, b"old");
+        assert_eq!(reopened.restore_file(&key, next, new)?, b"new");
+        assert!(reopened.restore_file(&key, next, old).is_err());
         Ok(())
     }
 
     #[test]
     fn independent_layout_restores_large_file_and_manifest() -> io::Result<()> {
+        let key = crate::keys::random()?;
         let dir = tempfile::tempdir()?;
         let source = Store::open(dir.path().join("source"))?;
         let layouts = Store::open(dir.path().join("layouts"))?;
@@ -408,12 +410,12 @@ mod tests {
             generation: 1,
         };
         let data = vec![42; MAX_CHUNK + 1];
-        let manifest = source.put_file(&KEY, version, &data)?;
-        let mut ids = source.visit_file(&KEY, version, manifest, |_| Ok(()))?.1;
+        let manifest = source.put_file(&key, version, &data)?;
+        let mut ids = source.visit_file(&key, version, manifest, |_| Ok(()))?.1;
         ids.push(manifest);
         let bound = protection_bytes(&source, &ids, 50)?;
-        let id = protect(&source, &KEY, &ids, 50)?.unwrap();
-        let all = inventory(&source, &KEY, id)?;
+        let id = protect(&source, &key, &ids, 50)?.unwrap();
+        let all = inventory(&source, &key, id)?;
         let actual: u64 = all[ids.len()..]
             .iter()
             .map(|&id| source.path(id).metadata().unwrap().len())
@@ -423,13 +425,13 @@ mod tests {
         std::fs::write(source.path(id), b"bad")?;
         std::fs::remove_file(source.path(ids[0]))?;
         std::fs::remove_file(source.path(manifest))?;
-        assert!(repair(&source, &stage, &KEY, id).is_err());
-        assert!(repair_with_layout(&source, &layouts, &layouts, &KEY, id).is_err());
+        assert!(repair(&source, &stage, &key, id).is_err());
+        assert!(repair_with_layout(&source, &layouts, &layouts, &key, id).is_err());
         assert!(repair_with_layout(&source, &layouts, &stage, &[0; 32], id).is_err());
         assert_eq!(scrub(&stage, &all), all);
-        repair_with_layout(&source, &layouts, &stage, &KEY, id)?;
+        repair_with_layout(&source, &layouts, &stage, &key, id)?;
         assert!(scrub(&stage, &all).is_empty());
-        assert_eq!(stage.restore_file(&KEY, version, manifest)?, data);
+        assert_eq!(stage.restore_file(&key, version, manifest)?, data);
         assert_eq!(std::fs::read(source.path(id))?, b"bad");
         assert_eq!(scrub(&source, &all), [ids[0], manifest, id]);
         Ok(())
@@ -437,9 +439,10 @@ mod tests {
 
     #[test]
     fn capacity_includes_rounding_and_rejects_invalid_groups() -> io::Result<()> {
+        let key = crate::keys::random()?;
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path())?;
-        let id = store.put(&KEY, &[1])?;
+        let id = store.put(&key, &[1])?;
         assert_eq!(protection_bytes(&store, &[], 0)?, 0);
         assert!(protection_bytes(&store, &[], 10).is_err());
         assert!(protection_bytes(&store, &[id, id], 10).is_err());
@@ -450,8 +453,8 @@ mod tests {
         assert_eq!(parity_bytes(u64::MAX, 1), None);
         assert_eq!(parity_bytes(u64::MAX / 2, 2), None);
         let bound = protection_bytes(&store, &[id], 1)?;
-        let layout = protect(&store, &KEY, &[id], 1)?.unwrap();
-        let all = inventory(&store, &KEY, layout)?;
+        let layout = protect(&store, &key, &[id], 1)?.unwrap();
+        let all = inventory(&store, &key, layout)?;
         let parity = store.path(all[1]).metadata()?.len();
         assert_eq!(
             Some(parity),
