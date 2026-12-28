@@ -54,6 +54,10 @@ fn valid(s: &str) -> bool {
     !s.is_empty() && s.len() <= 8192 && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
+pub(crate) fn valid_refresh_token(token: &[u8]) -> bool {
+    std::str::from_utf8(token).is_ok_and(valid)
+}
+
 impl Config<'_> {
     pub(crate) fn validate(self) -> Result<(), Error> {
         if self
@@ -132,7 +136,8 @@ fn io_error(error: Error) -> io::Error {
     let kind = match error {
         Error::Configuration => ErrorKind::InvalidInput,
         Error::Timeout => ErrorKind::TimedOut,
-        Error::Denied | Error::Rejected => ErrorKind::PermissionDenied,
+        Error::Denied => ErrorKind::PermissionDenied,
+        Error::Rejected => ErrorKind::ConnectionRefused,
         Error::InvalidCallback | Error::InvalidResponse => ErrorKind::InvalidData,
         _ => ErrorKind::Other,
     };
@@ -192,6 +197,10 @@ fn authorize_tokens(client_id: &str, check: impl Fn() -> io::Result<()>) -> io::
         Err(Error::Cancelled) => Err(cancelled
             .into_inner()
             .unwrap_or_else(|| io_error(Error::Cancelled))),
+        Err(Error::Denied) => Err(io::Error::new(
+            ErrorKind::ConnectionRefused,
+            io_error(Error::Denied),
+        )),
         Err(error) => Err(io_error(error)),
     }
 }
@@ -342,6 +351,21 @@ fn callback_query(query: &str, expected: &str) -> Result<Zeroizing<String>, Erro
     }
 }
 
+fn rejection_reason(body: &[u8]) -> &'static str {
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        error: &'a str,
+    }
+    match serde_json::from_slice::<Reply<'_>>(body).map(|reply| reply.error) {
+        Ok("invalid_client") => "invalid_client",
+        Ok("invalid_grant") => "invalid_grant",
+        Ok("invalid_request") => "invalid_request",
+        Ok("unauthorized_client") => "unauthorized_client",
+        Ok("invalid_scope") => "invalid_scope",
+        _ => "failure",
+    }
+}
+
 fn post(endpoint: &str, fields: &[(&str, &str)]) -> Result<ureq::Body, Error> {
     let body = Zeroizing::new(
         form_urlencoded::Serializer::new(String::new())
@@ -362,11 +386,16 @@ fn post(endpoint: &str, fields: &[(&str, &str)]) -> Result<ureq::Body, Error> {
         .send(body.as_bytes())
         .map_err(|_| Error::Transport)?;
     if response.status() != 200 {
-        crate::diagnostics::event(
-            "drive.token_http",
-            "failure",
-            Some(i64::from(response.status().as_u16())),
-        );
+        let status = i64::from(response.status().as_u16());
+        let body = response
+            .into_body()
+            .into_with_config()
+            .limit(4096)
+            .read_to_vec();
+        let reason = body
+            .map(Zeroizing::new)
+            .map_or("failure", |bytes| rejection_reason(&bytes));
+        crate::diagnostics::event("drive.token_http", reason, Some(status));
         return Err(Error::Rejected);
     }
     Ok(response.into_body())
@@ -378,10 +407,31 @@ enum Grant<'a> {
     Session,
     Refresh(&'a str),
 }
+fn token_fields<'a>(
+    client_id: &'a str,
+    client_secret: Option<&'a str>,
+    grant: &[(&'a str, &'a str)],
+    kind: Grant<'_>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut fields = vec![("client_id", client_id)];
+    if !matches!(kind, Grant::Session) {
+        if let Some(secret) = client_secret.filter(|secret| !secret.is_empty()) {
+            fields.push(("client_secret", secret));
+        }
+    }
+    fields.extend_from_slice(grant);
+    fields
+}
+
 fn exchange(config: Config<'_>, grant: &[(&str, &str)], kind: Grant<'_>) -> Result<Tokens, Error> {
     let start = Instant::now();
-    let mut fields = vec![("client_id", config.client_id)];
-    fields.extend_from_slice(grant);
+    // Use the build-time credential only with its matching Windows registration.
+    let secret = if cfg!(windows) && desktop_client() == Some(config.client_id) {
+        option_env!("CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET")
+    } else {
+        None
+    };
+    let fields = token_fields(config.client_id, secret, grant, kind);
     let bytes = Zeroizing::new(
         post(TOKEN, &fields)?
             .into_with_config()
@@ -496,6 +546,48 @@ mod tests {
         );
         assert!(!fields.contains_key("client_secret"));
     }
+    #[test]
+    fn desktop_token_requests_send_configured_secret_for_both_grants() {
+        let secret = Some("test-desktop-secret");
+        let code = [
+            ("grant_type", "authorization_code"),
+            ("code_verifier", "verifier"),
+        ];
+        let refresh = [("grant_type", "refresh_token"), ("refresh_token", "token")];
+        for (grant, kind) in [
+            (&code[..], Grant::Desktop),
+            (&refresh[..], Grant::Refresh("token")),
+        ] {
+            let fields = token_fields("desktop", secret, grant, kind);
+            assert!(fields.contains(&("client_secret", "test-desktop-secret")));
+            assert_eq!(&fields[2..], grant);
+        }
+        assert_eq!(
+            token_fields("mobile", secret, &code, Grant::Session).len(),
+            3
+        );
+        assert_eq!(
+            token_fields("desktop", Some(""), &code, Grant::Desktop).len(),
+            3
+        );
+    }
+
+    #[test]
+    fn token_rejection_only_reports_known_error_codes() {
+        assert_eq!(
+            rejection_reason(br#"{"error":"invalid_client","error_description":"sensitive"}"#),
+            "invalid_client"
+        );
+        assert_eq!(
+            rejection_reason(br#"{"error":"unexpected sensitive text"}"#),
+            "failure"
+        );
+        assert_eq!(
+            io_error(Error::Rejected).kind(),
+            ErrorKind::ConnectionRefused
+        );
+    }
+
     #[test]
     fn callback_requires_matching_state_and_host() {
         let request = "GET /?code=abc&state=secret HTTP/1.1\r\nHost: 127.0.0.1:1234\r\n\r\n";

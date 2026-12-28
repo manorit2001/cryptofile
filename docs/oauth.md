@@ -11,21 +11,28 @@ need protected token storage. Mobile never uses the desktop loopback callback.
 
 Connect Google Drive opens the system browser on request. Authorization uses
 PKCE S256, random state, an IPv4 loopback callback and only `drive.file`.
-Neither code exchange nor refresh sends a client secret. Google documents the
-secret as optional for desktop token requests; verify exchange and refresh with
-the publisher registration before release. See [Google's installed-app OAuth
-documentation](https://developers.google.com/identity/protocols/oauth2/native-app).
+The Windows registration requires its matching desktop client secret for
+both code exchange and refresh. Set `CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET`
+as a GitHub Actions repository secret for the Windows preview build. The
+credential is embedded in the desktop app and cannot be kept confidential;
+use the secret from the **Desktop app** registration, never one from a web
+client. PKCE is still required. See [Google's installed-app OAuth documentation](https://developers.google.com/identity/protocols/oauth2/native-app).
 
 Windows uses current-user DPAPI. Linux uses libsecret and the default Secret
 Service collection; macOS uses the default Keychain. Unlock the store before
 connecting. An unavailable or locked store disables Drive. No refresh token is
 written to the vault or a plaintext fallback file. Linux and macOS expose this
 store only to Drive; it grants no peer or hardware enrollment capabilities.
+For token rejections, Diagnostics records the HTTP status and a recognized
+OAuth error code, without Google’s error description or credentials.
 The sandboxed macOS app needs network client access for Google and network
 server access for the local OAuth callback.
 
 Each vault and client registration has a
-separate token slot. Reconnect after switching clients. Previous preview
+separate token slot. On desktop, the Google Drive page shows whether a
+connection was saved for the unlocked vault. A saved connection does not mean
+Google still accepts the grant. If it expires or is revoked, disconnect locally
+and connect again. Reconnect after switching clients. Previous preview
 tokens remain in their old slots; revoke obsolete grants through Google.
 Disconnect removes the current local token. It leaves the account binding,
 local files and remote files intact. Refresh token rotation may require reconnecting.

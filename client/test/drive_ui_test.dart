@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:cryptofile/main.dart';
+import 'package:cryptofile/vault.dart';
 import 'package:flutter/foundation.dart'
     show debugDefaultTargetPlatformOverride, TargetPlatform;
 import 'package:flutter_test/flutter_test.dart';
@@ -123,6 +124,58 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('Read-only recovery is on.'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Drive rejection keeps the vault open and saved sign-in survives locking',
+    (tester) async {
+      var connected = false;
+      var attempts = 0;
+      await tester.pumpWidget(
+        VaultApp(
+          hardware: true,
+          root: p.absolute('vault'),
+          transport: (_, request) async {
+            if (request['op'] == 'connect-drive') {
+              if (++attempts == 1) {
+                throw const VaultError('connect-drive: ConnectionRefused (0)');
+              }
+              connected = true;
+              return {'ok': true};
+            }
+            expect(request['op'], 'unlock');
+            return {
+              'session': 'de' * 32,
+              'versions': [],
+              'driveConfigured': true,
+              'driveConnected': connected,
+            };
+          },
+        ),
+      );
+      await tap(tester, 'Unlock with primary key');
+      await tap(tester, 'Google Drive');
+      await tap(tester, 'Connect Google Drive');
+      expect(
+        find.textContaining('Could not connect to Google Drive'),
+        findsOneWidget,
+      );
+      expect(find.text('Unlock with primary key'), findsNothing);
+      await tap(tester, 'Connect Google Drive');
+      expect(
+        find.text('Google Drive connection saved for this vault.'),
+        findsOneWidget,
+      );
+      final dynamic state = tester.state(find.byType(Home));
+      state.lock();
+      await tester.pumpAndSettle();
+      await tap(tester, 'Unlock with primary key');
+      await tap(tester, 'Google Drive');
+      expect(
+        find.text('Google Drive connection saved for this vault.'),
+        findsOneWidget,
+      );
     },
   );
 

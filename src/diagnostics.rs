@@ -113,6 +113,7 @@ impl Request {
                 match e.kind() {
                     io::ErrorKind::Interrupted => "cancelled",
                     io::ErrorKind::PermissionDenied => "permission_denied",
+                    io::ErrorKind::ConnectionRefused => "connection_refused",
                     io::ErrorKind::InvalidInput => "invalid_input",
                     io::ErrorKind::InvalidData => "invalid_data",
                     io::ErrorKind::NotFound => "not_found",
@@ -370,6 +371,11 @@ mod tests {
             "hresult",
             "prf_disabled",
             "drive.authorization",
+            "invalid_client",
+            "invalid_grant",
+            "invalid_request",
+            "invalid_scope",
+            "unauthorized_client",
             "op.init",
             "invalid_signature",
         ] {

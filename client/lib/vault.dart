@@ -174,6 +174,7 @@ class Vault {
   }
 
   bool scrubDue = false;
+  bool? driveConnected;
   String? handle, header, maintenance;
   int? maintenancePending;
   Future<List<Version>> list(
@@ -199,6 +200,7 @@ class Vault {
     scrubDue = result['scrubDue'] == true;
     header = result['header'] as String?;
     driveConfigured = result['driveConfigured'] == true;
+    driveConnected = result['driveConnected'] as bool?;
     canAddRecovery = result['can_add_recovery'] == true;
     hasRecoveryKey = result['hasRecoveryKey'] == true;
     needsBackupKey = result['needsBackupKey'] == true;

@@ -11,6 +11,7 @@ cancelled
 cli
 client
 configuration
+connection_refused
 create
 credential.recovery
 credential.register
@@ -37,12 +38,16 @@ hresult
 import
 init
 invalid_callback
+invalid_client
 invalid_data
+invalid_grant
 invalid_input
 invalid_prf
 invalid_public_key
 invalid_reply
+invalid_request
 invalid_response
+invalid_scope
 invalid_signature
 layouts
 legacy_webauthn
@@ -97,6 +102,7 @@ sync.transport
 timed_out
 timeout
 transport
+unauthorized_client
 unexpected_eof
 unknown
 unsupported

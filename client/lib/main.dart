@@ -255,6 +255,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   int parity = 0;
   Timer? timer, replicaTimer;
   String? replicaStatus;
+  bool? driveConnected;
   Future<void> Function(int, {bool manual})? syncNow;
   String? syncHeader;
   bool get replicaSupported => syncHeader != null && hardwareRole != null;
@@ -491,6 +492,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     pairingOpen = false;
     peerFiles = [];
     driveConfigured = autoScrub = autoUpload = false;
+    driveConnected = null;
     maintenanceMessage = null;
     replicaTimer?.cancel();
     replicaTimer = null;
@@ -662,7 +664,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           message = 'Vault access denied. Unlock again to continue.';
           return;
         }
-        message = e is VaultError && e.detail.startsWith('restore-drive:')
+        message =
+            e is VaultError &&
+                (e.detail.startsWith('connect-drive:') ||
+                    e.detail.startsWith('finish-drive:'))
+            ? 'Could not connect to Google Drive. Try again. If Google keeps rejecting sign-in, check Diagnostics from the locked screen.'
+            : e is VaultError &&
+                  e.detail.contains(': ConnectionRefused') &&
+                  (e.detail.startsWith('start-replica:') ||
+                      e.detail.startsWith('sync-drive:') ||
+                      e.detail.startsWith('check-drive:'))
+            ? 'Google Drive rejected access. Disconnect locally and reconnect with the Google account used for this vault.'
+            : e is VaultError && e.detail.startsWith('restore-drive:')
             ? 'Drive recovery failed. Check the Google client, account, inventory fingerprint and a new destination directory.'
             : e is VaultError &&
                   creationPicker != null &&
@@ -812,6 +825,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     pairingOpen = false;
     scrubDue = session.scrubDue;
     driveConfigured = session.driveConfigured;
+    if (secret == null) driveConnected = session.driveConnected;
     hasRecoveryKey = session.hasRecoveryKey;
     needsBackupKey = session.needsBackupKey;
     canAddRecovery = session.canAddRecovery;
@@ -1325,6 +1339,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         heading('Drive sync & backup'),
         if (replicaStatus != null) _notice(replicaStatus!),
         _panel([
+          if (driveConnected == true)
+            Text(
+              mobileOAuth
+                  ? 'Google Drive connected for this session.'
+                  : 'Google Drive connection saved for this vault.',
+            ),
+          if (driveConnected == false)
+            const Text('Google Drive is not connected for this vault.'),
           Text(
             playServices
                 ? 'Google Play services handles consent. If the vault locks during consent, unlock and connect again. Access clears on lock.'
@@ -1333,34 +1355,40 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 : 'Connect in your browser. Upload keeps local data. Disconnect removes this vault’s saved token on this PC. Manage Google permissions separately.',
           ),
           OutlinedButton(
-            onPressed: () => run((t) async {
-              if (mobileOAuth) {
-                final url = await vault.beginDrive(privilegedCredential);
-                if (!mounted || t != epoch) return;
-                authorizingDrive = true;
-                String? callbackUrl;
-                try {
-                  callbackUrl = await oauth.invokeMethod<String>(
-                    'authorize',
-                    url,
-                  );
-                } finally {
-                  if (t == epoch) authorizingDrive = false;
-                }
-                if (!mounted ||
-                    t != epoch ||
-                    callbackUrl == null ||
-                    callbackUrl.isEmpty) {
-                  return;
-                }
-                await vault.finishDrive(privilegedCredential, callbackUrl);
-              } else {
-                await vault.connectDrive(privilegedCredential);
-              }
-              if (mounted && t == epoch) {
-                message = 'Google Drive connected. No upload started.';
-              }
-            }),
+            onPressed: driveConnected == true
+                ? null
+                : () => run((t) async {
+                    if (mobileOAuth) {
+                      final url = await vault.beginDrive(privilegedCredential);
+                      if (!mounted || t != epoch) return;
+                      authorizingDrive = true;
+                      String? callbackUrl;
+                      try {
+                        callbackUrl = await oauth.invokeMethod<String>(
+                          'authorize',
+                          url,
+                        );
+                      } finally {
+                        if (t == epoch) authorizingDrive = false;
+                      }
+                      if (!mounted ||
+                          t != epoch ||
+                          callbackUrl == null ||
+                          callbackUrl.isEmpty) {
+                        return;
+                      }
+                      await vault.finishDrive(
+                        privilegedCredential,
+                        callbackUrl,
+                      );
+                    } else {
+                      await vault.connectDrive(privilegedCredential);
+                    }
+                    if (mounted && t == epoch) {
+                      driveConnected = true;
+                      message = 'Google Drive connected. No upload started.';
+                    }
+                  }),
             child: const Text('Connect Google Drive'),
           ),
           TextButton(
@@ -1372,6 +1400,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               }
               if (mounted && t == epoch) {
                 autoUpload = false;
+                driveConnected = false;
                 message = 'Drive disconnected locally.';
               }
             }),
@@ -1421,7 +1450,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               SelectableText(version.snapshot),
             ],
             FilledButton(
-              onPressed: syncBlocked ? null : () => run(startReplica),
+              onPressed: syncBlocked || driveConnected == false
+                  ? null
+                  : () => run(startReplica),
               child: const Text('Start two-way sync while unlocked'),
             ),
             const Text(
@@ -1436,7 +1467,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   'Upload only: bind your account with a manual upload first. Up to 64 objects per edit on AC power. Starting two-way sync turns this off.',
                 ),
                 value: autoUpload,
-                onChanged: (value) => setState(() => autoUpload = value),
+                onChanged: driveConnected == false
+                    ? null
+                    : (value) => setState(() => autoUpload = value),
               ),
           ],
         ]),

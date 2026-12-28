@@ -952,6 +952,23 @@ fn dispatch_configured(
             }
             response["driveConfigured"] = json!(drive_config.is_some());
             if req.op == "unlock" {
+                if !req.offline_restore
+                    && !repo.recovery_only()
+                    && repo.require_local_edit().is_ok()
+                {
+                    if let (Some(client_id), Some(store)) = (drive_config, drive_custody) {
+                        let slot = drive_slot(&repo, client_id);
+                        match store.load(&slot) {
+                            Ok(token) if crate::oauth::valid_refresh_token(&token) => {
+                                response["driveConnected"] = json!(true);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                response["driveConnected"] = json!(false);
+                            }
+                            _ => (),
+                        }
+                    }
+                }
                 let handle = Zeroizing::new(crate::keys::random()?);
                 check()?;
                 let mut state = SESSION.lock().map_err(|_| invalid())?;
@@ -1242,6 +1259,41 @@ fn drive_custody_is_separate_from_peer_custody() -> io::Result<()> {
         &*tokens.0.borrow(),
         &[format!("google-{}", hash.finalize().to_hex())]
     );
+    struct SavedToken(String);
+    impl Custody for SavedToken {
+        fn load(&self, name: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+            if name == self.0 {
+                Ok(Zeroizing::new(b"private-refresh-token".to_vec()))
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            }
+        }
+        fn save(&self, _: &str, _: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+        fn remove(&self, _: &str) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+    let saved = SavedToken(tokens.0.borrow()[0].clone());
+    let input = serde_json::to_vec(&json!({"op":"unlock", "secret":hex(ObjectId(*secret))}))?;
+    for (id, connected) in [("app", true), ("other", false), ("app", true)] {
+        lock_session();
+        let result = dispatch_configured(
+            &root,
+            parse_request(&root, &input)?,
+            None,
+            None,
+            None,
+            Some(&saved),
+            || Ok(()),
+            false,
+            Some(&format!("{id}.apps.googleusercontent.com")),
+        )?;
+        assert_eq!(result["driveConnected"], connected);
+        assert!(!result.to_string().contains("private-refresh-token"));
+    }
+    lock_session();
     let input = br#"{"op":"peer-list"}"#;
     let error = dispatch_configured(
         &root,

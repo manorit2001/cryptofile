@@ -101,7 +101,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Build with Windows WebAuthn
-        run: cargo build --release --workspace --locked
+        env:
+          CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET: ${{ github.event_name == 'push' && github.ref == 'refs/heads/preview/windows-desktop' && secrets.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET || '' }}
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -eq 'refs/heads/preview/windows-desktop' -and $env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID -and -not $env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET) {
+            throw 'Missing CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET'
+          }
+          cargo build --release --workspace --locked
       - name: Install Flutter
         run: |
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$env:RUNNER_TEMP\flutter"
