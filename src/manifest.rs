@@ -185,33 +185,35 @@ mod tests {
         let source = Store::open(source_dir.path())?;
         let target = Store::open(target_dir.path())?;
         let data = vec![42; MAX_CHUNK + 1];
-        let old = source.put_file(&[1; 32], VERSION, &data)?;
+        let source_key = crate::keys::random()?;
+        let target_key = crate::keys::random()?;
+        let old = source.put_file(&source_key, VERSION, &data)?;
         let next = FileVersion {
             generation: 1,
             file_id: [3; 16],
             ..VERSION
         };
         let new = source.rekey_file(
-            (&[1; 32], VERSION, old),
+            (&source_key, VERSION, old),
             data.len() as u64,
-            (&target, &[2; 32], next),
+            (&target, &target_key, next),
             &|| Ok(()),
         )?;
-        assert_eq!(target.restore_file(&[2; 32], next, new)?, data);
+        assert_eq!(target.restore_file(&target_key, next, new)?, data);
         assert!(source
             .rekey_file(
-                (&[1; 32], VERSION, old),
+                (&source_key, VERSION, old),
                 1,
-                (&target, &[2; 32], next),
+                (&target, &target_key, next),
                 &|| Ok(())
             )
             .is_err());
         let calls = std::cell::Cell::new(0);
         assert!(source
             .rekey_file(
-                (&[1; 32], VERSION, old),
+                (&source_key, VERSION, old),
                 data.len() as u64,
-                (&target, &[2; 32], next),
+                (&target, &target_key, next),
                 &|| {
                     calls.set(calls.get() + 1);
                     if calls.get() == 2 {

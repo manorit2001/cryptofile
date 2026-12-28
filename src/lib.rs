@@ -137,35 +137,38 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const KEY: [u8; 32] = [7; 32];
     #[test]
     fn reopen_and_recover_versions() -> io::Result<()> {
+        let key = crate::keys::random()?;
         let dir = tempfile::tempdir()?;
         let s = Store::open(dir.path())?;
-        let old = s.put(&KEY, b"first")?;
-        let new = s.put(&KEY, b"second")?;
-        assert_ne!(old, s.put(&KEY, b"first")?);
+        let old = s.put(&key, b"first")?;
+        let new = s.put(&key, b"second")?;
+        assert_ne!(old, s.put(&key, b"first")?);
         let reopened = Store::open(dir.path())?;
-        assert_eq!(reopened.get(&KEY, old)?, b"first");
-        assert_eq!(reopened.get(&KEY, new)?, b"second");
+        assert_eq!(reopened.get(&key, old)?, b"first");
+        assert_eq!(reopened.get(&key, new)?, b"second");
         Ok(())
     }
     #[test]
     fn reject_wrong_key_and_corruption() -> io::Result<()> {
+        let key = crate::keys::random()?;
         let dir = tempfile::tempdir()?;
         let s = Store::open(dir.path())?;
-        let id = s.put(&KEY, b"secret")?;
-        assert!(s.get(&[8; 32], id).is_err());
+        let id = s.put(&key, b"secret")?;
+        let mut wrong_key = key;
+        wrong_key[0] ^= 1;
+        assert!(s.get(&wrong_key, id).is_err());
         let mut bytes = fs::read(s.path(id))?;
         bytes[HEADER] ^= 1;
         fs::write(s.path(id), &bytes)?;
-        assert!(s.get(&KEY, id).is_err());
+        assert!(s.get(&key, id).is_err());
         // Even if storage also replaces the digest, authentication must fail.
         let forged = ObjectId(*blake3::hash(&bytes).as_bytes());
         fs::write(s.path(forged), bytes)?;
-        assert!(s.get(&KEY, forged).is_err());
+        assert!(s.get(&key, forged).is_err());
         fs::write(s.path(id), PREFIX)?;
-        assert!(s.get(&KEY, id).is_err());
+        assert!(s.get(&key, id).is_err());
         Ok(())
     }
     #[test]
@@ -180,13 +183,14 @@ mod tests {
     }
     #[test]
     fn enforce_limits() -> io::Result<()> {
+        let key = crate::keys::random()?;
         let dir = tempfile::tempdir()?;
         let s = Store::open(dir.path())?;
-        assert!(s.put(&KEY, &vec![0; MAX_CHUNK + 1]).is_err());
+        assert!(s.put(&key, &vec![0; MAX_CHUNK + 1]).is_err());
         assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         for size in [0, MAX_CHUNK] {
             let plain = vec![1; size];
-            assert_eq!(s.get(&KEY, s.put(&KEY, &plain)?)?, plain);
+            assert_eq!(s.get(&key, s.put(&key, &plain)?)?, plain);
         }
         Ok(())
     }

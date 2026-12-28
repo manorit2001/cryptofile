@@ -389,8 +389,11 @@ mod tests {
         let mut direct = Direct::new(&mut select);
         assert!(direct.register("wrong.example", &[]).is_err());
         assert!(direct.select(&[0; 63]).is_err());
+        let rng = SystemRandom::new();
+        let salt = ring::rand::generate::<[u8; 32]>(&rng).unwrap().expose();
+        let challenge = ring::rand::generate::<[u8; 32]>(&rng).unwrap().expose();
         assert!(direct
-            .evaluate(CTAP2_RP_ID, &[1], &[2; 32], &[3; 32])
+            .evaluate(CTAP2_RP_ID, &[1], &salt, &challenge)
             .is_err());
     }
     #[test]
@@ -400,51 +403,61 @@ mod tests {
         let bytes = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
         let key = EcdsaKeyPair::from_pkcs8(alg, bytes.as_ref(), &rng).unwrap();
         let public: &[u8; 64] = key.public_key().as_ref()[1..].try_into().unwrap();
-        let run =
-            |rp: &str, flags: u8, nonce: u8, corrupt: bool, len: usize| -> io::Result<Secret> {
-                let a = request(CTAP2_RP_ID, &[1], &[2; 32], &[3; 32])?;
-                let mut data = digest(&SHA256, rp.as_bytes()).as_ref().to_vec();
-                data.extend([flags, 0, 0, 0, 1]);
-                data.extend(b"\xa1\x6bhmac-secret\x58\x20");
-                data.extend([4; 32]);
-                let sig = key.sign(&rng, &[&data[..], &[nonce; 32]].concat()).unwrap();
-                if corrupt {
-                    data[36] ^= 1;
+        let salt = ring::rand::generate::<[u8; 32]>(&rng).unwrap().expose();
+        let challenge = ring::rand::generate::<[u8; 32]>(&rng).unwrap().expose();
+        let mut wrong_challenge = challenge;
+        wrong_challenge[0] ^= 1;
+        let run = |rp: &str,
+                   flags: u8,
+                   signed_challenge: &[u8; 32],
+                   corrupt: bool,
+                   len: usize|
+         -> io::Result<Secret> {
+            let a = request(CTAP2_RP_ID, &[1], &salt, &challenge)?;
+            let mut data = digest(&SHA256, rp.as_bytes()).as_ref().to_vec();
+            data.extend([flags, 0, 0, 0, 1]);
+            data.extend(b"\xa1\x6bhmac-secret\x58\x20");
+            data.extend([4; 32]);
+            let sig = key
+                .sign(&rng, &[&data[..], signed_challenge].concat())
+                .unwrap();
+            if corrupt {
+                data[36] ^= 1;
+            }
+            // Populate the same native result object as get_assert, without USB I/O.
+            unsafe {
+                ok(fido_assert_set_count(a.0, 1))?;
+                ok(fido_assert_set_authdata_raw(
+                    a.0,
+                    0,
+                    data.as_ptr(),
+                    data.len(),
+                ))?;
+                ok(fido_assert_set_sig(
+                    a.0,
+                    0,
+                    sig.as_ref().as_ptr(),
+                    sig.as_ref().len(),
+                ))?;
+                if len > 0 {
+                    ok(fido_assert_set_hmac_secret(a.0, 0, [9u8; 64].as_ptr(), len))?;
                 }
-                // Populate the same native result object as get_assert, without USB I/O.
-                unsafe {
-                    ok(fido_assert_set_count(a.0, 1))?;
-                    ok(fido_assert_set_authdata_raw(
-                        a.0,
-                        0,
-                        data.as_ptr(),
-                        data.len(),
-                    ))?;
-                    ok(fido_assert_set_sig(
-                        a.0,
-                        0,
-                        sig.as_ref().as_ptr(),
-                        sig.as_ref().len(),
-                    ))?;
-                    if len > 0 {
-                        ok(fido_assert_set_hmac_secret(a.0, 0, [9u8; 64].as_ptr(), len))?;
-                    }
-                }
-                verified(&a, public)
-            };
-        assert_eq!(*run(CTAP2_RP_ID, 0x85, 3, false, 32)?, [9; 32]);
-        for (rp, flags, nonce, bad, len) in [
-            ("other.example", 0x85, 3, false, 32),
-            (CTAP2_RP_ID, 0x81, 3, false, 32),
-            (CTAP2_RP_ID, 0x84, 3, false, 32),
-            (CTAP2_RP_ID, 0x85, 4, false, 32),
-            (CTAP2_RP_ID, 0x85, 3, true, 32),
-            (CTAP2_RP_ID, 0x85, 3, false, 0),
-            (CTAP2_RP_ID, 0x85, 3, false, 64),
+            }
+            verified(&a, public)
+        };
+        assert_eq!(*run(CTAP2_RP_ID, 0x85, &challenge, false, 32)?, [9; 32]);
+        for (rp, flags, signed_challenge, bad, len) in [
+            ("other.example", 0x85, &challenge, false, 32),
+            (CTAP2_RP_ID, 0x81, &challenge, false, 32),
+            (CTAP2_RP_ID, 0x84, &challenge, false, 32),
+            (CTAP2_RP_ID, 0x85, &wrong_challenge, false, 32),
+            (CTAP2_RP_ID, 0x85, &challenge, true, 32),
+            (CTAP2_RP_ID, 0x85, &challenge, false, 0),
+            (CTAP2_RP_ID, 0x85, &challenge, false, 64),
         ] {
             assert!(
-                run(rp, flags, nonce, bad, len).is_err(),
-                "{rp} {flags} {nonce} {bad} {len}"
+                run(rp, flags, signed_challenge, bad, len).is_err(),
+                "{rp} {flags} {bad} {len}"
             )
         }
         Ok(())
