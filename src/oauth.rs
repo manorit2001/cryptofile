@@ -366,6 +366,14 @@ fn rejection_reason(body: &[u8]) -> &'static str {
     }
 }
 
+fn token_http_error(status: u16) -> Error {
+    if status == 429 || (500..600).contains(&status) {
+        Error::Transport
+    } else {
+        Error::Rejected
+    }
+}
+
 fn post(endpoint: &str, fields: &[(&str, &str)]) -> Result<ureq::Body, Error> {
     let body = Zeroizing::new(
         form_urlencoded::Serializer::new(String::new())
@@ -396,7 +404,7 @@ fn post(endpoint: &str, fields: &[(&str, &str)]) -> Result<ureq::Body, Error> {
             .map(Zeroizing::new)
             .map_or("failure", |bytes| rejection_reason(&bytes));
         crate::diagnostics::event("drive.token_http", reason, Some(status));
-        return Err(Error::Rejected);
+        return Err(token_http_error(status as u16));
     }
     Ok(response.into_body())
 }
@@ -586,6 +594,24 @@ mod tests {
             io_error(Error::Rejected).kind(),
             ErrorKind::ConnectionRefused
         );
+    }
+
+    #[test]
+    fn token_outages_are_not_grant_rejections() {
+        for status in [429, 500, 503, 599] {
+            assert_eq!(token_http_error(status), Error::Transport);
+            assert_ne!(
+                io_error(token_http_error(status)).kind(),
+                ErrorKind::ConnectionRefused
+            );
+        }
+        for status in [400, 401, 403] {
+            assert_eq!(token_http_error(status), Error::Rejected);
+            assert_eq!(
+                io_error(token_http_error(status)).kind(),
+                ErrorKind::ConnectionRefused
+            );
+        }
     }
 
     #[test]

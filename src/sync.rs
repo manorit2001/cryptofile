@@ -743,7 +743,11 @@ impl Drive {
             ));
         }
 
-        let folder = self.vault_folder(true)?.ok_or(Error::InvalidResponse)?;
+        let mut metadata = serde_json::json!({"id":remote,"name":filename});
+        if self.vault.get().is_some() {
+            let folder = self.vault_folder(true)?.ok_or(Error::InvalidResponse)?;
+            metadata["parents"] = serde_json::json!([folder]);
+        }
         let res = check(
             self.agent
                 .post(format!(
@@ -753,7 +757,7 @@ impl Drive {
                 .header("Authorization", self.auth.as_str())
                 .header("X-Upload-Content-Type", "application/octet-stream")
                 .header("X-Upload-Content-Length", len.to_string())
-                .send_json(serde_json::json!({"id":remote,"name":filename,"parents":[folder]}))?,
+                .send_json(metadata)?,
         )?;
         if res.status() != 200 {
             return Err(Error::InvalidResponse);
@@ -985,6 +989,26 @@ mod tests {
         });
         (drive, handle)
     }
+    #[test]
+    fn unscoped_queue_upload_omits_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let id = store.put(&[1; 32], b"payload").unwrap();
+        let (mut drive, server) = mock(vec![
+            (200, "", br#"{"ids":["remote"]}"#.to_vec()),
+            (200, LOCATION, vec![]),
+            (200, "", br#"{"id":"remote"}"#.to_vec()),
+        ]);
+        drive.folder.take();
+        let mut queue = bound(&store);
+        queue.publish(&[id], id).unwrap();
+        assert_eq!(queue.step(&drive, |_| None).unwrap(), Some(id));
+        let requests = server.join().unwrap();
+        let metadata: serde_json::Value = serde_json::from_slice(&requests[1].1).unwrap();
+        assert_eq!(metadata["id"], "remote");
+        assert!(metadata.get("parents").is_none());
+    }
+
     #[test]
     fn folder_creation_sets_parent_and_reuses_folder() {
         let (mut drive, server) = mock(vec![

@@ -108,6 +108,11 @@ jobs:
             throw 'Missing CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET'
           }
           cargo build --release --workspace --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET) {
+            $dll = [System.IO.File]::ReadAllBytes("$env:GITHUB_WORKSPACE\target\release\vault_bridge.dll")
+            if (-not [System.Text.Encoding]::ASCII.GetString($dll).Contains($env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET)) { throw 'OAuth client secret missing from release DLL' }
+          }
       - name: Install Flutter
         run: |
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$env:RUNNER_TEMP\flutter"
