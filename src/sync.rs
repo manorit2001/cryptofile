@@ -530,6 +530,9 @@ pub struct Drive {
     agent: ureq::Agent,
     auth: Zeroizing<String>,
     permission: OnceLock<String>,
+    vault: OnceLock<String>,
+    folder: OnceLock<String>,
+    folder_lock: std::sync::Mutex<()>,
     base: String,
 }
 impl Drive {
@@ -552,10 +555,108 @@ impl Drive {
             agent,
             auth: Zeroizing::new(format!("Bearer {access_token}")),
             permission: OnceLock::new(),
+            vault: OnceLock::new(),
+            folder: OnceLock::new(),
+            folder_lock: std::sync::Mutex::new(()),
             base: BASE.into(),
             #[cfg(test)]
             fixture: None,
         }
+    }
+    pub fn for_vault(self, vault: &[u8; 16]) -> Self {
+        self.set_vault(vault)
+            .expect("new Drive client has no vault");
+        self
+    }
+    fn set_vault(&self, vault: &[u8; 16]) -> Result<()> {
+        let id: String = vault.iter().map(|b| format!("{b:02x}")).collect();
+        if self.vault.get_or_init(|| id.clone()) != &id {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(())
+    }
+
+    fn vault_folder(&self, create: bool) -> Result<Option<&str>> {
+        if let Some(folder) = self.folder.get() {
+            return Ok(Some(folder));
+        }
+        let _guard = self
+            .folder_lock
+            .lock()
+            .map_err(|_| Error::InvalidResponse)?;
+        if let Some(folder) = self.folder.get() {
+            return Ok(Some(folder));
+        }
+        #[cfg(test)]
+        if self.fixture.is_some() {
+            return Ok(Some(self.folder.get_or_init(|| "fixture-folder".into())));
+        }
+        let vault = self.vault.get().ok_or(Error::InvalidResponse)?;
+        let folders = self.vault_folders()?;
+        let id = match folders.first() {
+            Some(id) => id.clone(),
+            None if !create => return Ok(None),
+            None => {
+                let mut response = check(self.agent.post(format!("{}/drive/v3/files?fields=id", self.base))
+                    .header("Authorization", self.auth.as_str())
+                    .send_json(serde_json::json!({"name":"Cryptofile", "mimeType":"application/vnd.google-apps.folder", "appProperties":{"cryptofileVault":vault}}))?)?;
+                if response.status() != 200 && response.status() != 201 {
+                    return Err(Error::InvalidResponse);
+                }
+                json(&mut response)?
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or(Error::InvalidResponse)?
+                    .to_owned()
+            }
+        };
+        validate_id(&id)?;
+        Ok(Some(self.folder.get_or_init(|| id)))
+    }
+    fn vault_folders(&self) -> Result<Vec<String>> {
+        let vault = self.vault.get().ok_or(Error::InvalidResponse)?;
+        let mut url = Url::parse(&format!("{}/drive/v3/files", self.base))
+            .map_err(|_| Error::InvalidResponse)?;
+        url.query_pairs_mut()
+            .append_pair("q", &format!("trashed = false and mimeType = 'application/vnd.google-apps.folder' and appProperties has {{ key='cryptofileVault' and value='{vault}' }}"))
+            .append_pair("spaces", "drive")
+            .append_pair("pageSize", "100")
+            .append_pair("fields", "nextPageToken,incompleteSearch,files(id)");
+        let mut response = check(
+            self.agent
+                .get(url.as_str())
+                .header("Authorization", self.auth.as_str())
+                .call()?,
+        )?;
+        if response.status() != 200 {
+            return Err(Error::InvalidResponse);
+        }
+        let data = json(&mut response)?;
+        if data.get("error").is_some()
+            || data.get("nextPageToken").is_some()
+            || data.get("incompleteSearch").is_some_and(|v| v != false)
+        {
+            return Err(Error::InvalidResponse);
+        }
+        let files = data
+            .get("files")
+            .and_then(|v| v.as_array())
+            .ok_or(Error::InvalidResponse)?;
+        if files.len() > 100 {
+            return Err(Error::InvalidResponse);
+        }
+        let mut folders = BTreeSet::new();
+        for file in files {
+            let id = file
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or(Error::InvalidResponse)?;
+            validate_id(id)?;
+            if !folders.insert(id.to_owned()) {
+                return Err(Error::InvalidResponse);
+            }
+        }
+        Ok(folders.into_iter().collect())
     }
     /// The token is immutable for this client. Verify every replacement token afresh.
     pub fn permission_id(&self) -> Result<&str> {
@@ -642,6 +743,7 @@ impl Drive {
             ));
         }
 
+        let folder = self.vault_folder(true)?.ok_or(Error::InvalidResponse)?;
         let res = check(
             self.agent
                 .post(format!(
@@ -651,7 +753,7 @@ impl Drive {
                 .header("Authorization", self.auth.as_str())
                 .header("X-Upload-Content-Type", "application/octet-stream")
                 .header("X-Upload-Content-Length", len.to_string())
-                .send_json(serde_json::json!({"id":remote,"name":filename}))?,
+                .send_json(serde_json::json!({"id":remote,"name":filename,"parents":[folder]}))?,
         )?;
         if res.status() != 200 {
             return Err(Error::InvalidResponse);
@@ -828,11 +930,28 @@ mod tests {
             .build()
             .into();
         drive.base = format!("http://{}", listener.local_addr().unwrap());
+        drive.folder.set("mock-folder".into()).unwrap();
         let base = drive.base.clone();
+        listener.set_nonblocking(true).unwrap();
         let handle = thread::spawn(move || {
             let mut requests = vec![];
             for (status, extra, body) in replies {
-                let (mut socket, _) = listener.accept().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let (mut socket, _) = loop {
+                    match listener.accept() {
+                        Ok(socket) => break socket,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("mock accept: {e}"),
+                    }
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
                 let mut reader = BufReader::new(&socket);
                 let mut header = String::new();
                 while !header.ends_with("\r\n\r\n") {
@@ -866,6 +985,148 @@ mod tests {
         });
         (drive, handle)
     }
+    #[test]
+    fn folder_creation_sets_parent_and_reuses_folder() {
+        let (mut drive, server) = mock(vec![
+            (200, "", br#"{"files":[]}"#.to_vec()),
+            (200, "", br#"{"id":"folder123"}"#.to_vec()),
+            (200, LOCATION, vec![]),
+            (200, LOCATION, vec![]),
+        ]);
+        drive.folder.take();
+        drive.set_vault(&[7; 16]).unwrap();
+        drive.permission_id().unwrap();
+        drive.start_named("remote1", "first", 1).unwrap();
+        drive.start_named("remote2", "second", 1).unwrap();
+        let requests = server.join().unwrap();
+        let url = Url::parse(&format!(
+            "http://localhost{}",
+            requests[0].0.split_whitespace().nth(1).unwrap()
+        ))
+        .unwrap();
+        let q = url.query_pairs().find(|(key, _)| key == "q").unwrap().1;
+        assert!(q.contains("cryptofilevault"));
+        assert!(q.contains("07070707070707070707070707070707"));
+        let folder: serde_json::Value = serde_json::from_slice(&requests[1].1).unwrap();
+        assert_eq!(
+            folder["appProperties"]["cryptofileVault"],
+            "07070707070707070707070707070707"
+        );
+        for request in &requests[2..] {
+            let body: serde_json::Value = serde_json::from_slice(&request.1).unwrap();
+            assert_eq!(body["parents"], serde_json::json!(["folder123"]));
+        }
+    }
+
+    #[test]
+    fn multiple_folders_choose_lowest_id_for_upload() {
+        let (mut drive, server) = mock(vec![
+            (
+                200,
+                "",
+                br#"{"files":[{"id":"zfolder"},{"id":"afolder"}]}"#.to_vec(),
+            ),
+            (200, LOCATION, vec![]),
+        ]);
+        drive.folder.take();
+        drive.set_vault(&[1; 16]).unwrap();
+        drive.permission_id().unwrap();
+        drive.start_named("remote", "file", 1).unwrap();
+        let requests = server.join().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[1].1).unwrap();
+        assert_eq!(body["parents"], serde_json::json!(["afolder"]));
+    }
+
+    #[test]
+    fn folder_lookup_rejects_incomplete_results() {
+        let (mut drive, server) = mock(vec![(
+            200,
+            "",
+            br#"{"files":[],"nextPageToken":"more"}"#.to_vec(),
+        )]);
+        drive.folder.take();
+        drive.set_vault(&[1; 16]).unwrap();
+        drive.permission_id().unwrap();
+        assert!(drive.start_named("remote", "file", 1).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn recovery_searches_all_folders_then_unscoped_only_for_missing() {
+        let a = ObjectId([3; 32]);
+        let b = ObjectId([4; 32]);
+        let (mut drive, server) = mock(vec![
+            (200, "", br#"{"files":[{"id":"zfolder"},{"id":"afolder"}]}"#.to_vec()),
+            (200, "", serde_json::json!({"files":[{"id":"first","name":name(a)}]}).to_string().into_bytes()),
+            (200, "", serde_json::json!({"files":[{"id":"duplicate","name":name(a)},{"id":"legacy","name":name(b)}]}).to_string().into_bytes()),
+        ]);
+        drive.folder.take();
+        drive.permission_id().unwrap();
+        let found = drive
+            .discover_in_vault(&[2; 16], &BTreeSet::from([a, b]), || Ok(()))
+            .unwrap();
+        assert_eq!(found.get(&a).unwrap(), "first");
+        assert_eq!(found.get(&b).unwrap(), "legacy");
+        let requests = server.join().unwrap();
+        let query = |request: &(String, Vec<u8>)| {
+            let url = Url::parse(&format!(
+                "http://localhost{}",
+                request.0.split_whitespace().nth(1).unwrap()
+            ))
+            .unwrap();
+            url.query_pairs()
+                .find(|(key, _)| key == "q")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        let scoped = query(&requests[1]);
+        assert!(scoped.contains("'afolder' in parents"));
+        assert!(scoped.contains("'zfolder' in parents"));
+        assert!(scoped.contains("'root' in parents"));
+        assert_eq!(query(&requests[2]), "trashed = false");
+    }
+
+    #[test]
+    fn discovery_scopes_vault_but_preserves_unscoped_queries() {
+        let (mut drive, server) = mock(vec![
+            (200, "", br#"{"files":[{"id":"folder123"}]}"#.to_vec()),
+            (200, "", br#"{"files":[]}"#.to_vec()),
+            (200, "", br#"{"files":[]}"#.to_vec()),
+        ]);
+        drive.folder.take();
+        drive.permission_id().unwrap();
+        drive
+            .discover_in_vault(&[2; 16], &BTreeSet::from([ObjectId([3; 32])]), || Ok(()))
+            .unwrap();
+        let requests = server.join().unwrap();
+        let url = Url::parse(&format!(
+            "http://localhost{}",
+            requests[1].0.split_whitespace().nth(1).unwrap()
+        ))
+        .unwrap();
+        let q = url.query_pairs().find(|(key, _)| key == "q").unwrap().1;
+        assert!(q.contains("'folder123' in parents"));
+        assert!(q.contains("'root' in parents"));
+
+        let (mut drive, server) = mock(vec![(200, "", br#"{"files":[]}"#.to_vec())]);
+        drive.folder.take();
+        drive.permission_id().unwrap();
+        drive
+            .discover(&BTreeSet::from([ObjectId([3; 32])]), || Ok(()))
+            .unwrap();
+        let requests = server.join().unwrap();
+        let url = Url::parse(&format!(
+            "http://localhost{}",
+            requests[0].0.split_whitespace().nth(1).unwrap()
+        ))
+        .unwrap();
+        assert_eq!(
+            url.query_pairs().find(|(key, _)| key == "q").unwrap().1,
+            "trashed = false"
+        );
+    }
+
     const LOCATION: &str = "Location: $base/upload/drive/v3/files?upload_id=abc\r\n";
     #[test]
     fn protected_queue_rejects_changes_and_rechecks_remote() {

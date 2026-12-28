@@ -13,8 +13,17 @@ pub(crate) fn restore_drive(
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     check()?;
+    let vault = if inventory.header_name == super::HARDWARE {
+        super::HardwareHeader::decode(&inventory.header)?
+            .header
+            .state
+            .id
+    } else {
+        let (_, header): (super::Slot, super::Header) = serde_json::from_slice(&inventory.header)?;
+        header.state.id
+    };
     let found = drive
-        .discover(&inventory.objects, &check)
+        .discover_in_vault(&vault, &inventory.objects, &check)
         .map_err(sync_error)?;
     restore(
         root,

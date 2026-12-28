@@ -69,11 +69,27 @@ impl Drive {
         prefix: &str,
         check_cancelled: &impl Fn() -> io::Result<()>,
     ) -> Result<BTreeMap<ObjectId, String>> {
-        self.list_pages(check_cancelled, |value, found| {
+        self.list_pages(check_cancelled, true, |value, found| {
             page_matching(value, found, true, |filename| {
                 announcement_id(filename, prefix)
             })
         })
+    }
+    pub(crate) fn discover_in_vault(
+        &self,
+        vault: &[u8; 16],
+        wanted: &BTreeSet<ObjectId>,
+        check_cancelled: impl Fn() -> io::Result<()>,
+    ) -> Result<BTreeMap<ObjectId, String>> {
+        self.set_vault(vault)?;
+        let mut found = self.discover(wanted, &check_cancelled)?;
+        let missing = wanted
+            .iter()
+            .filter(|id| !found.contains_key(id))
+            .copied()
+            .collect();
+        found.extend(self.discover_unscoped(&missing, &check_cancelled)?);
+        Ok(found)
     }
     pub fn discover(
         &self,
@@ -84,11 +100,27 @@ impl Drive {
         if wanted.is_empty() {
             return Ok(BTreeMap::new());
         }
-        self.list_pages(&check_cancelled, |value, found| page(value, &names, found))
+        self.list_pages(&check_cancelled, true, |value, found| {
+            page(value, &names, found)
+        })
+    }
+    pub(crate) fn discover_unscoped(
+        &self,
+        wanted: &BTreeSet<ObjectId>,
+        check_cancelled: impl Fn() -> io::Result<()>,
+    ) -> Result<BTreeMap<ObjectId, String>> {
+        if wanted.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let names: BTreeMap<_, _> = wanted.iter().map(|id| (name(*id), *id)).collect();
+        self.list_pages(&check_cancelled, false, |value, found| {
+            page(value, &names, found)
+        })
     }
     fn list_pages(
         &self,
         check_cancelled: &impl Fn() -> io::Result<()>,
+        scoped: bool,
         parse_page: impl Fn(
             &serde_json::Value,
             &mut BTreeMap<ObjectId, String>,
@@ -110,6 +142,20 @@ impl Drive {
             }
             return Ok(found);
         }
+        check_cancelled()?;
+        let scope = if scoped && self.vault.get().is_some() {
+            let folders = self.vault_folders()?;
+            check_cancelled()?;
+            let mut parents = vec!["'root' in parents".to_owned()];
+            parents.extend(
+                folders
+                    .iter()
+                    .map(|folder| format!("'{folder}' in parents")),
+            );
+            format!("trashed = false and ({})", parents.join(" or "))
+        } else {
+            "trashed = false".to_owned()
+        };
         let mut token: Option<String> = None;
         let mut seen = BTreeSet::new();
         for _ in 0..MAX_PAGES {
@@ -118,7 +164,7 @@ impl Drive {
                 .map_err(|_| Error::InvalidResponse)?;
             {
                 let mut query = url.query_pairs_mut();
-                query.append_pair("q", "trashed = false");
+                query.append_pair("q", &scope);
                 query.append_pair("spaces", "drive");
                 query.append_pair("pageSize", &PAGE_SIZE.to_string());
                 query.append_pair("fields", "nextPageToken,incompleteSearch,files(id,name)");

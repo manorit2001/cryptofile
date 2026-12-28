@@ -34,7 +34,10 @@ once a second hardware key is enrolled, complete a fresh drill for the current
 header before using the copy.
 
 Open **Google Drive**, connect the same Google account on each
-enrolled copy and explicitly start two-way sync. The first check runs immediately; use
+enrolled copy and explicitly start two-way sync. Native uploads go into a Drive
+folder keyed to the vault, so copies of one vault share a folder and different
+vaults are kept separate. Existing objects are left in place and remain usable
+for recovery. The first check runs immediately; use
 **Sync now** to push and pull manually, including on battery. This shares **all
 history**, including deleted content. A hardware authorization opens the session.
 On desktop, automatic checks are attempted after saves and every two minutes while

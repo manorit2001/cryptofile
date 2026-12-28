@@ -34,7 +34,7 @@ impl Repository {
         reviewed: Option<ObjectId>,
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<(&'static str, usize)> {
-        self.replication_pass(&Drive::new(token), reviewed, check)
+        self.replication_pass(&Drive::new(token).for_vault(&self.vault), reviewed, check)
     }
     fn replication_pass(
         &self,

@@ -5,7 +5,7 @@ pub(super) fn sync_error(error: Error) -> io::Error {
     match error {
         Error::Local(error) => error,
         Error::Unauthorized | Error::AccountMismatch => {
-            io::Error::new(io::ErrorKind::PermissionDenied, format!("{error:?}"))
+            io::Error::new(io::ErrorKind::ConnectionRefused, format!("{error:?}"))
         }
         Error::Corrupt | Error::InvalidResponse => {
             io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
@@ -53,7 +53,7 @@ impl Repository {
         let _lock = self.store.lock("write.lock")?;
         let ids = self.verify(snapshot)?.into_iter().collect::<BTreeSet<_>>();
         let mut queue = Queue::open(&self.store, &self.key)?;
-        let drive = Drive::new(token);
+        let drive = Drive::new(token).for_vault(&self.vault);
         let mut verified = 0;
         for id in &ids {
             check()?;
@@ -94,7 +94,7 @@ impl Repository {
         if !queue.contains_only_uploads(&ids) {
             return Err(io::Error::other("unrelated queued work requires review"));
         }
-        let drive = Drive::new(token);
+        let drive = Drive::new(token).for_vault(&self.vault);
         if !automatic {
             let account = drive.permission_id().map_err(sync_error)?;
             queue.bind_account(account).map_err(sync_error)?;
