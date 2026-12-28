@@ -3,11 +3,16 @@ on:
   push:
     branches: [release/android]
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 jobs:
   build:
-    if: github.ref == 'refs/heads/release/android' && github.ref_protected
+    if: >-
+      github.repository == 'manorit2001/cryptofile' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        github.ref == 'refs/heads/release/android' && github.ref_protected))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:

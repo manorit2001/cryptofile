@@ -1,0 +1,133 @@
+name: Windows signed release
+on:
+  workflow_call:
+    secrets:
+      CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET:
+        description: Windows Desktop OAuth client secret, required when its client ID is set
+        required: false
+
+permissions: {}
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'manorit2001/cryptofile' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/master' && github.ref_protected
+    runs-on: windows-2022
+    timeout-minutes: 45
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CRYPTOFILE_PASSKEY_RP: ${{ vars.CRYPTOFILE_PASSKEY_RP }}
+      CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID }}
+    steps:
+      - name: Check Artifact Signing settings
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+        run: |
+          foreach ($name in 'AZURE_CLIENT_ID','AZURE_TENANT_ID','AZURE_SUBSCRIPTION_ID',
+                            'AZURE_ARTIFACT_SIGNING_ENDPOINT','AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME',
+                            'AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME') {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Missing $name in the windows-release environment"
+            }
+          }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build Rust CLI and bridge with Windows WebAuthn
+        env:
+          CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET: ${{ vars.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID != '' && secrets.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET || '' }}
+        run: |
+          if ($env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID -and -not $env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET) {
+            throw 'Missing CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET for configured CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID'
+          }
+          cargo build --release --workspace --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET) {
+            $dll = [IO.File]::ReadAllBytes("$env:GITHUB_WORKSPACE\target\release\vault_bridge.dll")
+            if (-not [Text.Encoding]::ASCII.GetString($dll).Contains($env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET)) {
+              throw 'OAuth client secret missing from release DLL'
+            }
+          }
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$env:RUNNER_TEMP\flutter"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP\flutter\bin" >> $env:GITHUB_PATH
+      - name: Build Windows x64 portable app
+        working-directory: client
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          flutter build windows --release --no-pub "--dart-define=CRYPTOFILE_PASSKEY_RP=$env:CRYPTOFILE_PASSKEY_RP"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($file in 'vault_bridge.dll','vault.exe') {
+            Copy-Item "..\target\release\$file" build\windows\x64\runner\Release
+          }
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        env:
+          AZURE_CORE_OUTPUT: none
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign publisher binaries with Azure Artifact Signing
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          files: |
+            ${{ github.workspace }}\client\build\windows\x64\runner\Release\cryptofile.exe
+            ${{ github.workspace }}\client\build\windows\x64\runner\Release\vault.exe
+            ${{ github.workspace }}\client\build\windows\x64\runner\Release\vault_bridge.dll
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+      - name: Verify signatures and test the extracted portable ZIP
+        working-directory: client
+        run: |
+          $release = 'build\windows\x64\runner\Release'
+          $archive = "$env:RUNNER_TEMP\cryptofile-windows-x64.zip"
+          $dir = "$env:RUNNER_TEMP\extracted release"
+          $signedFiles = 'cryptofile.exe','vault.exe','vault_bridge.dll'
+          foreach ($file in $signedFiles) {
+            $signature = Get-AuthenticodeSignature -LiteralPath "$release\$file"
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+              throw "Expected a valid timestamped signature on ${file}: $($signature.StatusMessage)"
+            }
+          }
+          Compress-Archive -Path "$release\*" -DestinationPath $archive
+          Expand-Archive -Path $archive -DestinationPath $dir
+          foreach ($file in 'cryptofile.exe','flutter_windows.dll','vault.exe','vault_bridge.dll','data\app.so','data\icudtl.dat','data\flutter_assets\AssetManifest.bin') {
+            if ((Get-Item -LiteralPath "$dir\$file").Length -eq 0) { throw "Empty extracted file: $file" }
+          }
+          foreach ($file in $signedFiles) {
+            if ((Get-FileHash -LiteralPath "$dir\$file").Hash -ne (Get-FileHash -LiteralPath "$release\$file").Hash) {
+              throw "Extracted file differs from verified signed file: $file"
+            }
+          }
+          if ($env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID) {
+            $dll = [IO.File]::ReadAllBytes("$dir\vault_bridge.dll")
+            if (-not [Text.Encoding]::ASCII.GetString($dll).Contains($env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID)) {
+              throw 'OAuth client ID missing from extracted DLL'
+            }
+          }
+          & ..\.github\scripts\check-windows.ps1 -Directory $dir
+          flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true "--dart-define=VAULT_CLI=$dir\vault.exe" "--dart-define=VAULT_LIBRARY=$dir\vault_bridge.dll"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: signed-windows
+          path: ${{ runner.temp }}/cryptofile-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0

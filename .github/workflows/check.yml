@@ -1,5 +1,11 @@
 name: Core checks
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches-ignore: [master]
+    tags: ["**"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -91,6 +97,7 @@ jobs:
           cd client
           xvfb-run -a flutter test --no-pub -d linux integration_test/native_test.dart --dart-define="VAULT_LIBRARY=$GITHUB_WORKSPACE/target/debug/libvault_bridge.so"
   windows-preview:
+    if: github.ref != 'refs/heads/master'
     needs: [verify, flutter]
     runs-on: windows-2022
     env:

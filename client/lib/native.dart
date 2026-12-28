@@ -14,10 +14,13 @@ import 'browser_passkeys.dart';
 import 'vault.dart';
 
 const _configuredLibrary = String.fromEnvironment('VAULT_LIBRARY');
-final libraryPath = Platform.isWindows && _configuredLibrary.isEmpty
-    ? File(
-        Platform.resolvedExecutable,
-      ).parent.uri.resolve('vault_bridge.dll').toFilePath()
+final libraryPath =
+    (Platform.isWindows || Platform.isLinux) && _configuredLibrary.isEmpty
+    ? File(Platform.resolvedExecutable).parent.uri
+          .resolve(
+            Platform.isWindows ? 'vault_bridge.dll' : 'lib/libvault_bridge.so',
+          )
+          .toFilePath()
     : _configuredLibrary;
 bool get _apple =>
     (Platform.isIOS || Platform.isMacOS) && _configuredLibrary.isEmpty;

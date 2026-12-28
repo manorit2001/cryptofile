@@ -1,0 +1,46 @@
+# Signed releases from master
+
+A push to `master` runs the core checks, builds and verifies the Windows x64,
+macOS, Linux x64, Android ARM64, and iOS packages, then publishes one GitHub
+prerelease tagged `master-<full commit SHA>`. The release includes the packages
+and `SHA256SUMS`. It stays unpublished if a required build, signature check,
+notarization, or approval is missing. A rerun can finish a draft for the same
+commit without replacing an already published release.
+
+The desktop signing environments allow only `master`. The existing
+`android-release` and `ios-release` environments also allow their respective
+release branches. A push starts CI immediately; environments that require
+reviewers wait for approval before using signing credentials. The master
+branch rules require linear history and block force-pushes and deletion.
+
+- **Windows:** Set `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+  `AZURE_SUBSCRIPTION_ID`, `AZURE_ARTIFACT_SIGNING_ENDPOINT`,
+  `AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME`, and
+  `AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME` in `windows-release`.
+  Configure Azure workload identity federation for
+  `repo:manorit2001/cryptofile:environment:windows-release`, and give that
+  identity the Artifact Signing Certificate Profile Signer role on the intended
+  profile. No Azure password is used.
+- **macOS:** Set `APPLE_TEAM_ID` and provide
+  `APPLE_DEVELOPER_ID_P12_BASE64`, `APPLE_DEVELOPER_ID_P12_PASSWORD`,
+  `APPLE_NOTARY_APPLE_ID`, and `APPLE_NOTARY_APP_PASSWORD` in `macos-release`.
+  If `CRYPTOFILE_PASSKEY_RP` is set, also supply
+  `APPLE_DEVELOPER_ID_PROFILE_BASE64` for that app, certificate, and domain.
+  Use a Developer ID Application certificate.
+- **Linux:** Set `LINUX_GPG_FINGERPRINT` and provide the ASCII-armored
+  `LINUX_GPG_PRIVATE_KEY` and its `LINUX_GPG_PASSPHRASE` (if needed) in
+  `linux-release`. Publish the corresponding public key separately so users
+  can verify `cryptofile-linux-x64.tar.gz.asc`.
+- **Android:** Keep the existing `android-release` signing key. The release
+  verifies both configured certificate fingerprints, so upgrades retain the
+  same Android signing identity.
+- **iOS:** Configure the `ios-release` environment with
+  `APPLE_DISTRIBUTION_P12_BASE64`, `APPLE_DISTRIBUTION_P12_PASSWORD`, and
+  `APPLE_PROVISIONING_PROFILE_BASE64`. Set `APPLE_TEAM_ID` and
+  `APPLE_DISTRIBUTION_CERT_SHA256` where the signing job can read them and set
+  `CRYPTOFILE_GOOGLE_IOS_CLIENT_ID` at repository level for the build. This IPA
+  uses an App Store distribution profile and is not a direct-install download;
+  App Store Connect or TestFlight distribution is separate.
+
+Use the GitHub Actions environment settings for signing credentials. The
+Windows Google Desktop OAuth credential is separate from Authenticode signing.

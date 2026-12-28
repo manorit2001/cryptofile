@@ -1,0 +1,215 @@
+name: Signed macOS release
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: >-
+      github.repository == 'manorit2001/cryptofile' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/master' && github.ref_protected
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      passkey-rp: ${{ steps.build.outputs.passkey-rp }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Prepare toolchain
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo fetch --locked
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = fd84ba6db81a704a5cc59ea539c3ecc244c930b3
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Build universal app without distribution credentials
+        id: build
+        working-directory: client
+        env:
+          CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID }}
+          PASSKEY_RP: ${{ vars.CRYPTOFILE_PASSKEY_RP }}
+        run: |
+          set -euo pipefail
+          id="$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID"
+          if [[ -n $id && ! $id =~ ^[A-Za-z0-9-]{1,128}\.apps\.googleusercontent\.com$ ]]; then
+            echo 'Invalid publisher macOS OAuth client ID' >&2
+            exit 1
+          fi
+          options=()
+          if [[ -n $PASSKEY_RP ]]; then
+            if [[ ${#PASSKEY_RP} -gt 253 || ! $PASSKEY_RP =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+              echo 'Invalid passkey relying party domain' >&2
+              exit 1
+            fi
+            options+=("--dart-define=CRYPTOFILE_PASSKEY_RP=$PASSKEY_RP")
+          fi
+          flutter pub get --enforce-lockfile
+          flutter build macos --release --no-pub ${options[@]+"${options[@]}"}
+          app=build/macos/Build/Products/Release/cryptofile.app
+          bin="$app/Contents/MacOS/cryptofile"
+          xcrun lipo -verify_arch arm64 x86_64 "$bin"
+          for arch in arm64 x86_64; do
+            xcrun nm -arch "$arch" -gU "$bin" > "$RUNNER_TEMP/bridge-symbols"
+            grep -q ' _vault_request_at$' "$RUNNER_TEMP/bridge-symbols"
+            grep -q ' _vault_passkey_request$' "$RUNNER_TEMP/bridge-symbols"
+          done
+          if [[ -n $id ]]; then LC_ALL=C grep -aFq -- "$id" "$bin"; fi
+          ditto -c -k --keepParent --sequesterRsrc "$app" "$RUNNER_TEMP/unsigned-macos.zip"
+          echo "passkey-rp=${PASSKEY_RP:-native}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: unsigned-macos
+          path: ${{ runner.temp }}/unsigned-macos.zip
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+  sign:
+    needs: build
+    runs-on: macos-15
+    environment: macos-release
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: unsigned-macos
+          path: ${{ runner.temp }}
+      - name: Sign, notarize, staple, and verify the distribution ZIP
+        env:
+          PASSKEY_RP: ${{ needs.build.outputs.passkey-rp }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_PROFILE_BASE64 }}
+          NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${PASSKEY_RP:?missing build mode}" "${APPLE_TEAM_ID:?}" "${P12_BASE64:?}" "${P12_PASSWORD:?}" "${NOTARY_APPLE_ID:?}" "${NOTARY_PASSWORD:?}"
+          [[ $APPLE_TEAM_ID =~ ^[A-Z0-9]{10}$ ]]
+          if [[ $PASSKEY_RP != native ]]; then : "${PROFILE_BASE64:?}"; fi
+          work=$(mktemp -d "$RUNNER_TEMP/macos-sign.XXXXXX")
+          keychain="$work/signing.keychain-db"
+          cleanup() {
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          trap 'exit 1' HUP INT TERM
+          ditto -x -k "$RUNNER_TEMP/unsigned-macos.zip" "$work"
+          app="$work/cryptofile.app"
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")
+          [[ $bundle == org.cryptofile.cryptofile ]]
+          printf '%s' "$P12_BASE64" | base64 -D > "$work/cert.p12"
+          unset P12_BASE64
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$work/cert.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign >/dev/null 2>&1
+          rm "$work/cert.p12"
+          unset P12_PASSWORD
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null 2>&1
+          identities=$(security find-identity -v -p codesigning "$keychain")
+          identity=$(printf '%s\n' "$identities" | python3 -c '
+          import re, sys
+          pattern = r"\b([A-F0-9]{40}) \"Developer ID Application: [^\"\n]+ \(" + sys.argv[1] + r"\)\""
+          matches = re.findall(pattern, sys.stdin.read())
+          if len(matches) != 1:
+              sys.exit("Expected one valid Developer ID Application identity for the configured team")
+          print(matches[0])
+          ' "$APPLE_TEAM_ID")
+
+          entitlements="$work/entitlements.plist"
+          cp client/macos/Runner/Release.entitlements "$entitlements"
+          if [[ $PASSKEY_RP != native ]]; then
+            profile="$app/Contents/embedded.provisionprofile"
+            printf '%s' "$PROFILE_BASE64" | base64 -D > "$profile"
+            security cms -D -i "$profile" -o "$work/profile.plist"
+            python3 - "$work/profile.plist" "$entitlements" "$identity" "$bundle" <<'PY'
+          import datetime
+          import hashlib
+          import os
+          import plistlib
+          import sys
+
+          profile_path, entitlements_path, identity, bundle = sys.argv[1:]
+          team = os.environ['APPLE_TEAM_ID']
+          domain = 'webcredentials:' + os.environ['PASSKEY_RP']
+          app_id = f'{team}.{bundle}'
+          with open(profile_path, 'rb') as file:
+              profile = plistlib.load(file)
+          allowed = profile['Entitlements']
+          requested = {
+              'com.apple.application-identifier': app_id,
+              'com.apple.developer.team-identifier': team,
+              'com.apple.developer.associated-domains': [domain],
+          }
+          expires = profile['ExpirationDate'].replace(tzinfo=datetime.timezone.utc)
+          if (expires <= datetime.datetime.now(datetime.timezone.utc)
+              or profile.get('TeamIdentifier') != [team]
+              or 'OSX' not in profile.get('Platform', [])
+              or profile.get('ProvisionsAllDevices') is not True
+              or 'ProvisionedDevices' in profile
+              or allowed.get('com.apple.application-identifier') != app_id
+              or allowed.get('com.apple.developer.team-identifier') != team
+              or allowed.get('com.apple.security.get-task-allow', False) is not False
+              or not set(allowed.get('com.apple.developer.associated-domains', [])) & {domain, '*'}
+              or not any(hashlib.sha1(cert).hexdigest().upper() == identity
+                         for cert in profile.get('DeveloperCertificates', []))):
+              sys.exit('Developer ID profile does not authorize the signing identity, app, and passkey domain')
+          with open(entitlements_path, 'rb') as file:
+              entitlements = plistlib.load(file)
+          entitlements.update(requested)
+          with open(entitlements_path, 'wb') as file:
+              plistlib.dump(entitlements, file)
+          PY
+          fi
+          unset PROFILE_BASE64
+
+          # Sign Flutter's embedded code before sealing the outer bundle.
+          sign=(codesign --force --sign "$identity" --keychain "$keychain" --timestamp --options runtime)
+          find "$app/Contents/Frameworks" -depth \( -type d -name '*.framework' -o -type f -name '*.dylib' \) -print0 > "$work/code"
+          while IFS= read -r -d '' item; do
+            "${sign[@]}" "$item" >/dev/null 2>&1 || { echo 'Could not sign an embedded framework or library' >&2; exit 1; }
+          done < "$work/code"
+          "${sign[@]}" --entitlements "$entitlements" "$app" >/dev/null 2>&1 || { echo 'Could not sign the application' >&2; exit 1; }
+          requirement="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\""
+          codesign --verify --deep --strict --all-architectures -R "$requirement" "$app"
+          ditto -c -k --keepParent --sequesterRsrc "$app" "$work/to-notarize.zip"
+          if ! xcrun notarytool submit "$work/to-notarize.zip" --wait --timeout 25m --output-format json \
+            --apple-id "$NOTARY_APPLE_ID" --password "$NOTARY_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+            > "$work/notary.json" 2> "$work/notary.err" || ! jq -e '.status == "Accepted"' "$work/notary.json" >/dev/null 2>&1; then
+            echo 'Apple notarization did not return Accepted' >&2
+            exit 1
+          fi
+          unset NOTARY_APPLE_ID NOTARY_PASSWORD
+          xcrun stapler staple "$app"
+          zip="$RUNNER_TEMP/cryptofile-macos-universal.zip"
+          ditto -c -k --keepParent --sequesterRsrc "$app" "$zip"
+          ditto -x -k "$zip" "$work/verify"
+          extracted="$work/verify/cryptofile.app"
+          codesign --verify --deep --strict --all-architectures -R "$requirement" "$extracted"
+          for binary in Contents/MacOS/cryptofile Contents/Frameworks/{App.framework/App,FlutterMacOS.framework/FlutterMacOS}; do
+            xcrun lipo -verify_arch arm64 x86_64 "$extracted/$binary"
+          done
+          codesign -d --entitlements :- "$extracted" > "$work/signed-entitlements.plist"
+          python3 - "$entitlements" "$work/signed-entitlements.plist" <<'PY'
+          import plistlib
+          import sys
+
+          with open(sys.argv[1], 'rb') as expected, open(sys.argv[2], 'rb') as actual:
+              if plistlib.load(expected) != plistlib.load(actual):
+                  sys.exit('Signed entitlements differ from the release entitlements')
+          PY
+          xcrun stapler validate "$extracted"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: signed-macos
+          path: ${{ runner.temp }}/cryptofile-macos-universal.zip
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7

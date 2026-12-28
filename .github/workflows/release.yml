@@ -1,0 +1,81 @@
+name: Signed master release
+on:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: github.repository == 'manorit2001/cryptofile'
+    uses: ./.github/workflows/check.yml
+
+  windows:
+    needs: checks
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/windows-release.yml
+    secrets:
+      CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET }}
+
+  macos:
+    needs: checks
+    uses: ./.github/workflows/macos-release.yml
+
+  linux:
+    needs: checks
+    uses: ./.github/workflows/linux-release.yml
+
+  android:
+    needs: checks
+    uses: ./.github/workflows/android-release.yml
+
+  ios:
+    needs: checks
+    uses: ./.github/workflows/ios-release.yml
+
+  publish:
+    needs: [windows, macos, linux, android, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release
+          pattern: "@(signed-windows|signed-macos|signed-linux|cryptofile-android-arm64|cryptofile-ios)"
+      - name: Publish signed prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          assets=(
+            release/signed-windows/cryptofile-windows-x64.zip
+            release/signed-macos/cryptofile-macos-universal.zip
+            release/signed-linux/cryptofile-linux-x64.tar.gz
+            release/signed-linux/cryptofile-linux-x64.tar.gz.asc
+            release/cryptofile-android-arm64/cryptofile-android-arm64.apk
+            release/cryptofile-ios/cryptofile-ios.ipa
+          )
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+            (cd "$(dirname "$asset")" && sha256sum "$(basename "$asset")")
+          done > release/SHA256SUMS
+          tag="master-$GITHUB_SHA"
+          if target=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha 2>/dev/null); then
+            [[ $target == "$GITHUB_SHA" ]]
+          fi
+          # Upload to a draft first so readers never see a partial release.
+          if state=$(gh release view "$tag" --json isDraft,targetCommitish --jq '[.isDraft, .targetCommitish] | @tsv'); then
+            read -r draft target <<< "$state"
+            [[ $target == "$GITHUB_SHA" ]]
+            [[ $draft == true ]] || exit 0
+          else
+            gh release create "$tag" --draft --prerelease --target "$GITHUB_SHA" \
+              --title "CryptoFile master ${GITHUB_SHA:0:12}" \
+              --notes "Signed build from master commit $GITHUB_SHA."
+          fi
+          gh release upload "$tag" "${assets[@]}" release/SHA256SUMS --clobber
+          gh release edit "$tag" --draft=false --prerelease
