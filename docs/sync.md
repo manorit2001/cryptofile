@@ -97,6 +97,15 @@ restart after addressing the error.
 The implementation limits history to 4,096 snapshots and each announcement to
 one 4 MiB plaintext chunk. Large histories require repeated reads and verification.
 
+## Paired browser sync (localhost)
+
+After a full sync, another check of the same pinned revision during the same
+unlocked session verifies the signed announcements, history, and presence of
+all expected object names. It skips downloading unchanged file data. This
+check cannot detect changes to the bytes behind an unchanged name. Downloads
+still verify content, and the first sync after unlocking again checks all
+objects. New revisions and uploads retain full verification and readback.
+
 ## Optional maintenance after a Windows save
 
 Make the first upload manually to bind the Drive account. Session switches allow

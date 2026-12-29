@@ -2,6 +2,9 @@
 // and authenticated ancestry determine which direction can advance.
 export class SyncError extends Error {}
 
+// Retain only the last fully checked inventory for this unlocked session.
+const checkedHeads = new WeakMap();
+
 function requireMatch(condition) {
   if (!condition) throw new SyncError('Drive verification failed. No unverified revision was accepted.');
 }
@@ -103,6 +106,16 @@ export async function syncVault(core, storage, drive, opened, checkpoint, signal
     requireMatch(latest.snapshot === target && Number.isSafeInteger(latest.generation));
     if (push && !review(latest)) return 'Sync cancelled. Local changes remain in this browser.';
 
+    const previous = checkedHeads.get(session);
+    if (direction === 'equal' && pinned === head && previous?.head === head) {
+      requireMatch(sameSet(previous.ids, announcements.get(head)));
+      await discover(previous.ids);
+      requireMatch(sameSet(previous.ids, locations));
+      await unchanged();
+      signal.throwIfAborted();
+      return `Drive is up to date at revision ${latest.generation}. Checked the listing only; file contents are verified on download.`;
+    }
+
     inventory = session.new_inventory(objects, target);
     const manifests = JSON.parse(inventory.manifests());
     await discover(manifests.filter(id => !locations.has(id)));
@@ -131,6 +144,7 @@ export async function syncVault(core, storage, drive, opened, checkpoint, signal
       signal.throwIfAborted();
       opened.objects.free();
       Object.assign(opened, { objects, history: verified, head: target, inventory: ids });
+      checkedHeads.set(session, { head: target, ids: new Set(ids) });
       return `Received and verified revision ${latest.generation} from Drive.`;
     }
     if (push) {
@@ -145,6 +159,7 @@ export async function syncVault(core, storage, drive, opened, checkpoint, signal
       await unchanged();
     }
     await checkpoint('synced', opened, signal, pinned);
+    checkedHeads.set(session, { head: target, ids });
     return `Drive is up to date at revision ${latest.generation}.`;
   } finally {
     inventory?.free();

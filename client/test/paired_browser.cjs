@@ -58,7 +58,7 @@ test('native invitation, primary passkey, verified download and offline reopen',
       listing.push({ id: hash, name: hash === update.announcement ? prefix + hash : hash });
     }
   }
-  let uploaded = 0, interrupt = false, driveRequests = 0;
+  let uploaded = 0, interrupt = false, driveRequests = 0, objectDownloads = 0;
   let sender, connected = true, corrupt = false;
   page.on('dialog', dialog => dialog.type() === 'prompt' ? dialog.accept('renamed.txt') : dialog.accept());
   await page.route(`${origin}/drive/**`, async route => {
@@ -113,6 +113,7 @@ test('native invitation, primary passkey, verified download and offline reopen',
       return route.fulfill({ json: { files: matches } });
     }
     const id = path.split('/').pop();
+    if (listing.some(file => file.id === id && !file.name.startsWith(prefix))) objectDownloads++;
     const data = files.get(id);
     assert.ok(data, 'unexpected Drive object');
     const body = Buffer.from(data);
@@ -245,12 +246,18 @@ test('native invitation, primary passkey, verified download and offline reopen',
     assert.equal(uploaded, 0);
     corrupt = false;
     await reopenWriter();
+    const beforePull = objectDownloads;
     await sync(/Received and verified revision 2/);
+    const pullDownloads = objectDownloads - beforePull;
+    assert.ok(pullDownloads > 0);
     fixture.content = fixture.updates[0].content;
     await restore();
     await saveButton.click();
     await page.getByText('Saved an encrypted copy in this browser.').waitFor();
-    await sync(/Drive is up to date/);
+    const beforeRepeat = objectDownloads;
+    await sync(/Checked the listing only/);
+    assert.equal(objectDownloads, beforeRepeat);
+    console.log(`Pull: ${pullDownloads} object downloads; unchanged sync: ${objectDownloads - beforeRepeat}`);
     assert.equal(uploaded, 0);
     await page.evaluate(async vaultId => {
       const request = indexedDB.open('cryptofile-vault');
@@ -331,7 +338,15 @@ test('native invitation, primary passkey, verified download and offline reopen',
     assert.equal(uploaded, count);
     listing.push(published);
     await reopenWriter();
+    const beforeReopen = objectDownloads;
     await sync(/Drive is up to date/);
+    assert.ok(objectDownloads > beforeReopen, 'unlock must force full verification');
+    const index = listing.findIndex(file => file.name === fixture.head);
+    assert.ok(index >= 0);
+    const [hidden] = listing.splice(index, 1);
+    await sync(/Drive verification failed/);
+    listing.push(hidden);
+    await reopenWriter();
     assert.equal(uploaded, count);
     publishNative(fixture.updates[1]);
     await sync(/Conflicting revisions/);
