@@ -1,5 +1,9 @@
 """Offline tests for the optional localhost Drive flow."""
+from concurrent.futures import ThreadPoolExecutor
 import http.client
+import os
+from pathlib import Path
+import tempfile
 import json
 import io
 import time
@@ -46,6 +50,83 @@ class DriveTest(unittest.TestCase):
 
     def post(self, path, body=b""):
         return self.request("POST", path, body, Origin=app.ORIGIN, **{"X-Cryptofile": "1"})
+
+    def enable_checkpoints(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        env = patch.dict(os.environ, CRYPTOFILE_BROWSER_CHECKPOINTS=directory.name)
+        env.start()
+        self.addCleanup(env.stop)
+        self.assertTrue(json.loads(self.request("GET", "/drive/status")[1])["writerEnabled"])
+        return Path(directory.name)
+
+    def checkpoint(self, action, head="b" * 64, **extra):
+        data = {"vault": "0" * 32, "header": "a" * 64, "head": head, "action": action, **extra}
+        status, body, _ = self.request("POST", "/vault/checkpoint", json.dumps(data), Origin=app.ORIGIN,
+                                       **{"X-Cryptofile": "1", "Content-Type": "application/json"})
+        if status == 200:
+            self.assertEqual(json.loads(body), {"ok": True})
+        return status
+
+    def test_checkpoint_configuration(self):
+        directory = self.enable_checkpoints()
+        directory.chmod(0o755)
+        for path in ("", directory, directory / "missing", app.WEB, app.WEB.parents[1]):
+            os.environ["CRYPTOFILE_BROWSER_CHECKPOINTS"] = str(path)
+            self.assertFalse(json.loads(self.request("GET", "/drive/status")[1])["writerEnabled"])
+            self.assertEqual(self.checkpoint("pair"), 404)
+        self.assertEqual(list(directory.iterdir()), [])
+
+    def test_checkpoint_pair_and_advance(self):
+        directory = self.enable_checkpoints()
+        new = "c" * 64
+        for action in ("check", "finish"):
+            self.assertEqual(self.checkpoint(action), 409)
+        for action in ("pair", "pair", "check"):
+            self.assertEqual(self.checkpoint(action), 200)
+        self.assertEqual(app.checkpoint_path().parent, directory.resolve())
+        self.assertEqual(app.checkpoint_path().stat().st_mode & 0o077, 0)
+        self.assertEqual(self.checkpoint("check", "B" * 64, header="A" * 64), 200)
+        self.assertEqual(self.checkpoint("pair", new), 409)
+        self.assertEqual(self.checkpoint("check", header=new), 409)
+        self.assertEqual(self.checkpoint("prepare", new, next="d" * 64), 409)
+        self.assertEqual(self.checkpoint("prepare", next=new), 200)
+        for action in ("pair", "check", "finish"):
+            self.assertEqual(self.checkpoint(action), 409)
+        self.assertEqual(self.checkpoint("finish", new, header=new), 409)
+        self.assertEqual(self.checkpoint("finish", "d" * 64), 409)
+        for action in ("finish", "finish", "check"):
+            self.assertEqual(self.checkpoint(action, new), 200)
+        for action in ("pair", "check", "finish"):
+            self.assertEqual(self.checkpoint(action), 409)
+
+    def test_checkpoint_race(self):
+        self.enable_checkpoints()
+        self.assertEqual(self.checkpoint("pair"), 200)
+        candidates = ["c" * 64, "d" * 64]
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda value: self.checkpoint("prepare", next=value), candidates))
+        self.assertCountEqual(results, [200, 409])
+        self.assertEqual(self.checkpoint("finish", candidates[results.index(409)]), 409)
+        self.assertEqual(self.checkpoint("finish", candidates[results.index(200)]), 200)
+
+    def test_checkpoint_invalid(self):
+        directory = self.enable_checkpoints()
+        path = "/vault/checkpoint"
+        self.assertEqual(self.post(path, b"x" * 4097)[0], 413)
+        self.assertEqual(self.post(path, b"{}")[0], 400)
+        self.assertEqual(self.request("POST", path, Origin="https://example.org", **{"X-Cryptofile": "1"})[0], 403)
+        for invalid in (b"{", b'{}', b'{"action":"pair","action":"check"}', b"[]", b"\xff"):
+            self.assertEqual(self.request("POST", path, invalid, Origin=app.ORIGIN,
+                                          **{"X-Cryptofile": "1", "Content-Type": "application/json"})[0], 400)
+        for extra in ({"vault": "A" * 32}, {"vault": "a" * 31}, {"header": "z" * 64}, {"head": None},
+                      {"next": "f" * 64}, {"unexpected": True}):
+            self.assertEqual(self.checkpoint("pair", **extra), 400)
+        self.assertEqual(self.checkpoint("reset"), 400)
+        self.assertEqual(self.checkpoint("prepare"), 400)
+        self.cookie = None
+        self.assertEqual(self.checkpoint("pair"), 403)
+        self.assertEqual(list(directory.iterdir()), [])
 
     def test_preview_assets(self):
         for path in ("/preview/", "/preview/index.html", "/preview/style.css",

@@ -1,11 +1,14 @@
 """Serve the local Cryptofile PWA on a stable, loopback-only origin."""
 from collections import deque
+from contextlib import closing
 import base64
 import hashlib
 import json
 import os
 import re
 import secrets
+import sqlite3
+import stat
 import threading
 import time
 from datetime import datetime
@@ -212,6 +215,81 @@ def vault_request(session, target, method, body, content_type):
     return None
 
 
+def checkpoint_path():
+    directory = os.environ.get("CRYPTOFILE_BROWSER_CHECKPOINTS")
+    if not directory or not hasattr(os, "getuid"):
+        return None
+    try:
+        directory = Path(directory).resolve(strict=True)
+        info = directory.stat()
+        if (directory.is_relative_to(Path(__file__).resolve().parents[1])
+                or directory.is_relative_to(WEB.resolve()) or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
+            return None
+        path = directory / "checkpoints.sqlite3"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return path
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1 and not info.st_mode & 0o077):
+            return path
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def checkpoint(path, body):
+    def unique_fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
+    data = json.loads(body.decode("utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(data, dict) or data.get("action") not in ("pair", "check", "prepare", "finish"):
+        raise ValueError
+    action = data["action"]
+    fields = {"vault": 32, "header": 64, "head": 64}
+    if action == "prepare":
+        fields["next"] = 64
+    if data.keys() != fields.keys() | {"action"}:
+        raise ValueError
+    for name, size in fields.items():
+        value = data[name]
+        pattern = "[0-9a-f]+" if name == "vault" else "[0-9A-Fa-f]+"
+        if not isinstance(value, str) or len(value) != size or not re.fullmatch(pattern, value):
+            raise ValueError
+        data[name] = value.lower()
+    vault, header, head = data["vault"], data["header"], data["head"]
+    # Create privately even when the process umask permits group reads.
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        pass
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS checkpoints (vault TEXT PRIMARY KEY, "
+                   "header TEXT NOT NULL, head TEXT NOT NULL, pending TEXT)")
+        row = db.execute("SELECT header, head, pending FROM checkpoints WHERE vault=?", (vault,)).fetchone()
+        if row is None:
+            if action != "pair":
+                return False
+            db.execute("INSERT INTO checkpoints VALUES (?, ?, ?, NULL)", (vault, header, head))
+            return True
+        if row[0] != header:
+            return False
+        if action == "finish" and row[2] == head:
+            db.execute("UPDATE checkpoints SET head=?, pending=NULL WHERE vault=?", (head, vault))
+            return True
+        if row[1] != head or row[2] is not None:
+            return False
+        if action == "prepare":
+            if data["next"] == head:
+                return False
+            db.execute("UPDATE checkpoints SET pending=? WHERE vault=?", (data["next"], vault))
+        return True
+
+
 class App(BaseHTTPRequestHandler):
     def session(self):
         try:
@@ -248,7 +326,7 @@ class App(BaseHTTPRequestHandler):
         try:
             length = int(self.headers["Content-Length"])
             limit = 0 if path == "/drive/list" else 256 if path == "/drive/download" else MAX_BACKUP
-            if path.startswith(VAULT_PREFIX + "/"):
+            if path == "/vault/checkpoint" or path.startswith(VAULT_PREFIX + "/"):
                 limit = 4096
             if length < 0 or length > limit:
                 return self.send_error(413)
@@ -262,6 +340,20 @@ class App(BaseHTTPRequestHandler):
                     diagnostic("disconnect_failed")
                 return self.send_error(403)
             path = urlsplit(self.path).path
+            if path == "/vault/checkpoint":
+                store = checkpoint_path()
+                if store is None:
+                    return self.send_error(404)
+                if (self.headers.get_content_type() != "application/json" or len(body) != length
+                        or len(self.headers.get_all("Content-Type", [])) != 1):
+                    return self.send_error(400)
+                try:
+                    ok = checkpoint(store, body)
+                except (ValueError, RecursionError):
+                    return self.send_error(400)
+                except (OSError, sqlite3.Error):
+                    return self.send_error(503)
+                return self.json_response(200 if ok else 409, {"ok": ok})
             if path == "/diagnostics/clear":
                 DIAGNOSTICS.clear()
                 return self.json_response(200, {"cleared": True})
@@ -379,7 +471,8 @@ class App(BaseHTTPRequestHandler):
                     session = SESSIONS[key] = {}
                 if session.get("token") and session.get("expires", 0) <= time.time():
                     session.clear()
-                return self.json_response(200, {"configured": bool(credentials()), "connected": bool(session.get("token"))}, key)
+                return self.json_response(200, {"configured": bool(credentials()), "connected": bool(session.get("token")),
+                                                "writerEnabled": checkpoint_path() is not None}, key)
         if path == "/oauth/callback":
             with LOCK:
                 session = self.session()
