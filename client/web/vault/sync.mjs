@@ -13,12 +13,8 @@ function sameSet(a, b) {
   return a.size === b.size && [...a.keys()].every(id => b.has(id));
 }
 
-export async function syncVault(core, storage, drive, opened, checkpoint, signal, review) {
-  const { session, head, header, history, permissionId } = opened;
-  const vault = session.vault_id();
-  requireMatch(opened.writable && drive.permissionId === permissionId && drive.vaultId === vault);
+async function readAnnouncements(drive, session, header, signal) {
   const prefix = session.sync_prefix();
-  const { remote: pinned } = await checkpoint('remote', opened, signal);
   const listing = await drive.announcements(prefix);
   requireMatch(listing.size > 0 && listing.size <= 4096);
   const announcements = new Map();
@@ -34,10 +30,11 @@ export async function syncVault(core, storage, drive, opened, checkpoint, signal
     if (announcements.has(item.head)) requireMatch(sameSet(inventory, announcements.get(item.head)));
     announcements.set(item.head, inventory);
   }
-  if (!announcements.has(pinned)) {
-    throw new SyncError('Drive is missing the last synced revision. Check the account and Drive history before retrying.');
-  }
+  return { prefix, listing, announcements };
+}
 
+async function readSnapshots(core, drive, session, announcements, signal, history = [], storage) {
+  const vault = session.vault_id();
   const objects = new core.SnapshotObjects();
   const added = new Map();
   const parents = new Map(history.map(r => [r.snapshot, r.parents]));
@@ -52,13 +49,6 @@ export async function syncVault(core, storage, drive, opened, checkpoint, signal
     requireMatch(core.object_id(bytes) === id);
     return bytes;
   }
-  async function unchanged() {
-    await checkpoint('check', opened, signal);
-    const latest = await drive.announcements(prefix);
-    if (!sameSet(listing, latest)) throw new SyncError('Drive changed during sync. Sync again to check for conflicts.');
-  }
-
-  let inventory;
   try {
     for (const id of parents.keys()) {
       const bytes = await storage.read(vault, id);
@@ -96,6 +86,49 @@ export async function syncVault(core, storage, drive, opened, checkpoint, signal
     const [remote] = tips;
     const conflict = 'Conflicting revisions on Drive. Both histories were preserved. Resolve the conflict on a native device.';
     if (tips.size !== 1) throw new SyncError(conflict);
+    return { objects, added, remote, conflict, locations, discover, remoteBytes };
+  } catch (error) {
+    objects.free();
+    throw error;
+  }
+}
+
+// Only a new checkpoint may rely on Drive for the complete set of signed heads.
+export async function openDriveHistory(core, drive, session, header, signal) {
+  requireMatch(session.vault_id() === drive.vaultId);
+  const { prefix, listing, announcements } = await readAnnouncements(drive, session, header, signal);
+  const { objects, added, remote, locations } = await readSnapshots(core, drive, session, announcements, signal);
+  try {
+    const inventory = announcements.get(remote);
+    requireMatch([...inventory].every(id => locations.has(id)));
+    requireMatch(sameSet(listing, await drive.announcements(prefix)));
+    signal.throwIfAborted();
+    return { head: remote, inventory, revisions: added.values() };
+  } finally {
+    objects.free();
+  }
+}
+
+export async function syncVault(core, storage, drive, opened, checkpoint, signal, review) {
+  const { session, head, header, history, permissionId } = opened;
+  const vault = session.vault_id();
+  requireMatch(opened.writable && drive.permissionId === permissionId && drive.vaultId === vault);
+  const { remote: pinned } = await checkpoint('remote', opened, signal);
+  const { prefix, listing, announcements } = await readAnnouncements(drive, session, header, signal);
+  if (!announcements.has(pinned)) {
+    throw new SyncError('Drive is missing the last synced revision. Check the account and Drive history before retrying.');
+  }
+
+  const { objects, added, remote, conflict, locations, discover, remoteBytes } =
+    await readSnapshots(core, drive, session, announcements, signal, history, storage);
+  async function unchanged() {
+    await checkpoint('check', opened, signal);
+    const latest = await drive.announcements(prefix);
+    if (!sameSet(listing, latest)) throw new SyncError('Drive changed during sync. Sync again to check for conflicts.');
+  }
+
+  let inventory;
+  try {
     const direction = session.sync_path(objects, head, remote);
     if (direction === 'conflict') throw new SyncError(conflict);
     requireMatch(['ahead', 'behind', 'equal'].includes(direction));
@@ -107,6 +140,10 @@ export async function syncVault(core, storage, drive, opened, checkpoint, signal
     if (push && !review(latest)) return 'Sync cancelled. Local changes remain in this browser.';
 
     const previous = checkedHeads.get(session);
+    if (!previous) {
+      await drive.ensureHeader(header, core.object_id(header));
+      signal.throwIfAborted();
+    }
     if (direction === 'equal' && pinned === head && previous?.head === head) {
       requireMatch(sameSet(previous.ids, announcements.get(head)));
       await discover(previous.ids);

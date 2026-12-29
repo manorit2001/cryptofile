@@ -172,6 +172,51 @@ pub(crate) fn verify_drill(admin: &Key, header: &[u8], receipt: &[u8]) -> io::Re
 }
 
 impl HardwareHeader {
+    pub(crate) const DRIVE_LIMIT: usize = 64;
+
+    pub(crate) fn select_drive(
+        vault: &[u8; 16],
+        mut candidates: Vec<(Self, Vec<u8>)>,
+    ) -> io::Result<Vec<u8>> {
+        for (h, _) in &candidates {
+            if h.header.state.id != *vault {
+                return Err(invalid());
+            }
+            h.prf_mode()?;
+        }
+        candidates.sort_unstable_by_key(|(h, _)| {
+            (
+                h.header.state.epoch,
+                h.backup.is_some(),
+                h.recovery.is_some(),
+            )
+        });
+        let (mut newer, bytes) = candidates.pop().ok_or(io::ErrorKind::NotFound)?;
+        for (older, _) in candidates.into_iter().rev() {
+            if older.header.state.admin != newer.header.state.admin {
+                return Err(invalid());
+            }
+            if older.header.state.epoch != newer.header.state.epoch {
+                continue;
+            }
+            // Enrollment may append slots without advancing the epoch.
+            let added = (older.backup.is_none() && newer.backup.is_some())
+                || (older.recovery.is_none() && newer.recovery.is_some());
+            if !added
+                || serde_json::to_vec(&older.header)? != serde_json::to_vec(&newer.header)?
+                || serde_json::to_vec(&older.primary)? != serde_json::to_vec(&newer.primary)?
+                || (older.backup.is_some()
+                    && serde_json::to_vec(&older.backup)? != serde_json::to_vec(&newer.backup)?)
+                || (older.recovery.is_some()
+                    && serde_json::to_vec(&older.recovery)? != serde_json::to_vec(&newer.recovery)?)
+            {
+                return Err(invalid());
+            }
+            newer = older;
+        }
+        Ok(bytes)
+    }
+
     pub(crate) fn prf_mode(&self) -> io::Result<PrfMode> {
         let mode = self.primary.slot.prf_mode()?;
         if let Some(backup) = &self.backup {

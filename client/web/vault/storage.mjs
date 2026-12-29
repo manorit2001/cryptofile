@@ -105,7 +105,6 @@ export async function openVaultStorage(verify) {
   // Pairing installs a complete signed history, independently of file batches.
   async function installHistory(core, invitation, snapshots, unlock, signal, permissionId) {
     signal.throwIfAborted();
-    const head = objectKey(invitation.head());
     const header = invitation.header();
     const session = await unlock(header);
     let staged;
@@ -114,7 +113,8 @@ export async function openVaultStorage(verify) {
     try {
       const vaultId = vaultKey(session.vault_id());
       staged = new core.SnapshotObjects();
-      const { inventory, revisions } = await snapshots(session);
+      const { inventory, revisions, head: discovered } = await snapshots(session);
+      const head = objectKey(invitation.head ? invitation.head() : discovered);
       for await (const bytes of revisions) {
         signal.throwIfAborted();
         if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected snapshot bytes');
