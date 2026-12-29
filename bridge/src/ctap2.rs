@@ -12,6 +12,7 @@ use vault_core::{
 use zeroize::Zeroizing;
 
 type Handle = *mut c_void;
+const PASSKEY_RP: &str = "cryptofile-app.github.io";
 const ES256: i32 = -7;
 const HMAC_SECRET: i32 = 1;
 const TRUE: i32 = 2; // FIDO_OPT_TRUE, distinct from FIDO_OPT_OMIT and FALSE.
@@ -35,6 +36,9 @@ extern "C" {
     fn fido_dev_get_assert(d: Handle, a: Handle, pin: *const c_char) -> c_int;
     fn fido_cred_new() -> Handle;
     fn fido_cred_free(p: *mut Handle);
+    fn fido_cred_set_rk(c: Handle, v: c_int) -> c_int;
+    fn fido_cred_set_uv(c: Handle, v: c_int) -> c_int;
+    fn fido_cred_sigcount(c: Handle) -> u32;
     fn fido_cred_set_type(c: Handle, alg: c_int) -> c_int;
     fn fido_cred_set_rp(c: Handle, rp: *const c_char, name: *const c_char) -> c_int;
     fn fido_cred_set_user(
@@ -60,6 +64,8 @@ extern "C" {
     fn fido_assert_free(p: *mut Handle);
     fn fido_assert_set_rp(a: Handle, rp: *const c_char) -> c_int;
     fn fido_assert_set_clientdata_hash(a: Handle, b: *const u8, n: usize) -> c_int;
+    fn fido_assert_set_uv(a: Handle, v: c_int) -> c_int;
+    fn fido_assert_sigcount(a: Handle, i: usize) -> u32;
     fn fido_assert_set_up(a: Handle, v: c_int) -> c_int;
     fn fido_assert_allow_cred(a: Handle, b: *const u8, n: usize) -> c_int;
     fn fido_assert_set_extensions(a: Handle, v: c_int) -> c_int;
@@ -130,6 +136,9 @@ pub struct Direct<'a> {
     pub(crate) setup: crate::prompt::SetupPrompts,
     device: Option<Device>,
     public: Option<[u8; 64]>,
+    mode: PrfMode,
+    // The bridge has no persistent sign counter store. Track each key during setup.
+    counters: std::collections::HashMap<[u8; 64], u32>,
 }
 impl<'a> Direct<'a> {
     pub fn new(select: &'a mut SelectDevice<'a>) -> Self {
@@ -138,6 +147,15 @@ impl<'a> Direct<'a> {
             setup: Default::default(),
             device: None,
             public: None,
+            mode: PrfMode::Ctap2HmacSecret,
+            counters: Default::default(),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn passkey(select: &'a mut SelectDevice<'a>) -> Self {
+        Self {
+            mode: PrfMode::Passkey,
+            ..Self::new(select)
         }
     }
     fn device(&mut self, prompt: &str) -> io::Result<&Device> {
@@ -171,8 +189,11 @@ impl<'a> Direct<'a> {
         self.device.as_ref().ok_or_else(reject)
     }
 }
-fn scope(rp: &str) -> io::Result<CString> {
-    if rp != CTAP2_RP_ID {
+fn scope(mode: PrfMode, rp: &str) -> io::Result<CString> {
+    if !matches!(
+        (mode, rp),
+        (PrfMode::Ctap2HmacSecret, CTAP2_RP_ID) | (PrfMode::Passkey, PASSKEY_RP)
+    ) {
         return Err(reject());
     }
     CString::new(rp).map_err(|_| reject())
@@ -180,6 +201,11 @@ fn scope(rp: &str) -> io::Result<CString> {
 impl Authenticator for Direct<'_> {
     fn select(&mut self, public: &[u8]) -> io::Result<()> {
         self.public = None;
+        let public = if self.mode == PrfMode::Passkey {
+            public.strip_prefix(&[4]).ok_or_else(reject)?
+        } else {
+            public
+        };
         self.public = Some(public.try_into().map_err(|_| reject())?);
         Ok(())
     }
@@ -192,7 +218,11 @@ impl Authenticator for Direct<'_> {
         exclude: &[u8],
         backup: bool,
     ) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        let rp = scope(rp)?;
+        let rp = scope(self.mode, rp)?;
+        let passkey = self.mode == PrfMode::Passkey;
+        if passkey && exclude.len() > 1023 {
+            return Err(reject());
+        }
         self.setup.before_registration(backup)?;
         self.public = None;
         self.device = None;
@@ -206,9 +236,13 @@ impl Authenticator for Direct<'_> {
         SystemRandom::new()
             .fill(&mut random)
             .map_err(|_| reject())?;
-        // SAFETY: setters copy inputs. Result buffers are read before freeing c.
-        let registered = unsafe {
+        // SAFETY: setters copy inputs. The PIN lives through make_cred.
+        unsafe {
             ok(fido_cred_set_type(c.0, ES256))?;
+            if passkey {
+                ok(fido_cred_set_rk(c.0, TRUE))?;
+                ok(fido_cred_set_uv(c.0, TRUE))?;
+            }
             ok(fido_cred_set_rp(c.0, rp.as_ptr(), c"Cryptofile".as_ptr()))?;
             ok(fido_cred_set_user(
                 c.0,
@@ -234,7 +268,21 @@ impl Authenticator for Direct<'_> {
                 Some(i64::from(status)),
             );
             ok(status)?;
-            if fido_cred_flags(c.0) & 5 != 5 {
+        }
+        let registered = self.registration(&c, exclude)?;
+        self.setup.registered(backup, exclude);
+        Ok(registered)
+    }
+}
+impl Direct<'_> {
+    fn registration(&mut self, c: &Owned, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let passkey = self.mode == PrfMode::Passkey;
+        // SAFETY: libfido2 owns the returned buffers until c is freed. Both
+        // attestation verifiers check the requested hmac-secret extension.
+        unsafe {
+            let flags = fido_cred_flags(c.0);
+            // Require attested data and extensions, and reject backup-eligible keys.
+            if flags & 5 != 5 || (passkey && flags & 0xd8 != 0xc0) {
                 return Err(reject());
             }
             ok(if fido_cred_x5c_len(c.0) == 0 {
@@ -252,17 +300,35 @@ impl Authenticator for Direct<'_> {
             {
                 return Err(reject());
             }
-            (
-                std::slice::from_raw_parts(id, n).to_vec(),
-                std::slice::from_raw_parts(pk, 64).to_vec(),
-            )
-        };
-        self.setup.registered(backup, exclude);
-        Ok(registered)
+            let id = std::slice::from_raw_parts(id, n);
+            let public = *pk.cast::<[u8; 64]>();
+            let mut stored = Vec::with_capacity(65);
+            if passkey {
+                if id == exclude {
+                    return Err(reject());
+                }
+                self.counters.insert(public, fido_cred_sigcount(c.0));
+                stored.push(4); // WebAuthn stores the uncompressed SEC1 point.
+            }
+            stored.extend_from_slice(&public);
+            Ok((id.to_vec(), stored))
+        }
     }
 }
-fn request(rp: &str, id: &[u8], salt: &[u8; 32], challenge: &[u8; 32]) -> io::Result<Owned> {
-    let rp = scope(rp)?;
+fn prf_salt(input: &[u8]) -> ring::digest::Digest {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(b"WebAuthn PRF\0");
+    hash.update(input);
+    hash.finish()
+}
+fn request(
+    mode: PrfMode,
+    rp: &str,
+    id: &[u8],
+    salt: &[u8; 32],
+    challenge: &[u8; 32],
+) -> io::Result<Owned> {
+    let rp = scope(mode, rp)?;
     if !(1..=1023).contains(&id.len()) {
         return Err(reject());
     }
@@ -274,16 +340,41 @@ fn request(rp: &str, id: &[u8], salt: &[u8; 32], challenge: &[u8; 32]) -> io::Re
         ok(fido_assert_set_up(a.0, TRUE))?;
         ok(fido_assert_allow_cred(a.0, id.as_ptr(), id.len()))?;
         ok(fido_assert_set_extensions(a.0, HMAC_SECRET))?;
-        ok(fido_assert_set_hmac_salt(a.0, salt.as_ptr(), 32))?;
+        let transformed;
+        let salt = if mode == PrfMode::Passkey {
+            ok(fido_assert_set_uv(a.0, TRUE))?;
+            transformed = prf_salt(salt);
+            transformed.as_ref()
+        } else {
+            salt
+        };
+        ok(fido_assert_set_hmac_salt(a.0, salt.as_ptr(), salt.len()))?;
     }
     Ok(a)
 }
-fn verified(a: &Owned, public: &[u8; 64]) -> io::Result<Secret> {
+fn verified(
+    a: &Owned,
+    public: &[u8; 64],
+    id: &[u8],
+    previous: Option<&mut u32>,
+) -> io::Result<Secret> {
     let pk = Owned::new(es256_pk_new, es256_pk_free)?;
     // SAFETY: index zero is used only for a single result. Copy the decrypted
     // extension before freeing the assertion; never use signature bytes as a key.
     unsafe {
-        if fido_assert_count(a.0) != 1 || fido_assert_flags(a.0, 0) & 0x85 != 0x85 {
+        if fido_assert_count(a.0) != 1 {
+            return Err(reject());
+        }
+        let n = fido_assert_id_len(a.0, 0);
+        let p = fido_assert_id_ptr(a.0, 0);
+        // CTAP permits omission for a singleton allow-list. The pinned public key
+        // still has to verify the signature for this exact credential.
+        if n != 0 && (n != id.len() || p.is_null() || std::slice::from_raw_parts(p, n) != id) {
+            return Err(reject());
+        }
+        let flags = fido_assert_flags(a.0, 0);
+        // A physical passkey assertion must have AT, BE and BS clear.
+        if flags & 0x85 != 0x85 || (previous.is_some() && flags & 0x58 != 0) {
             return Err(reject());
         }
         ok(es256_pk_from_ptr(pk.0, public.as_ptr(), 64))?;
@@ -292,6 +383,13 @@ fn verified(a: &Owned, public: &[u8; 64]) -> io::Result<Secret> {
         if p.is_null() || fido_assert_hmac_secret_len(a.0, 0) != 32 {
             return Err(reject());
         }
+        if let Some(previous) = previous {
+            let count = fido_assert_sigcount(a.0, 0);
+            if *previous != 0 && count <= *previous {
+                return Err(reject());
+            }
+            *previous = count;
+        }
         let mut out = Zeroizing::new([0; 32]);
         ptr::copy_nonoverlapping(p, out.as_mut_ptr(), 32);
         Ok(out)
@@ -299,7 +397,7 @@ fn verified(a: &Owned, public: &[u8; 64]) -> io::Result<Secret> {
 }
 impl VerifiedPrf for Direct<'_> {
     fn mode(&self) -> PrfMode {
-        PrfMode::Ctap2HmacSecret
+        self.mode
     }
     fn evaluate(
         &mut self,
@@ -309,7 +407,7 @@ impl VerifiedPrf for Direct<'_> {
         challenge: &[u8; 32],
     ) -> io::Result<Secret> {
         let public = self.public.ok_or_else(reject)?;
-        let a = request(rp, id, salt, challenge)?;
+        let a = request(self.mode, rp, id, salt, challenge)?;
         self.setup.before_assertion()?;
         let d = self.device("Cryptofile: use only the selected key and enter its PIN")?;
         // SAFETY: the device and its NUL-terminated PIN live through the call.
@@ -321,18 +419,10 @@ impl VerifiedPrf for Direct<'_> {
                 Some(i64::from(status)),
             );
             ok(status)?;
-            if fido_assert_count(a.0) != 1 {
-                return Err(reject());
-            }
-            let n = fido_assert_id_len(a.0, 0);
-            let p = fido_assert_id_ptr(a.0, 0);
-            // CTAP permits omission for a singleton allow-list. The pinned public key
-            // still has to verify the signature for this exact credential.
-            if n != 0 && (n != id.len() || p.is_null() || std::slice::from_raw_parts(p, n) != id) {
-                return Err(reject());
-            }
         }
-        verified(&a, &public)
+        let previous =
+            (self.mode == PrfMode::Passkey).then(|| self.counters.entry(public).or_default());
+        verified(&a, &public, id, previous)
     }
 }
 #[cfg(test)]
@@ -403,7 +493,89 @@ mod tests {
             .is_err());
     }
     #[test]
+    fn webauthn_prf_single_input() {
+        // W3C WebAuthn Level 3 §16.17.1.2, PIN protocol 2, salt1.
+        assert_eq!(
+            prf_salt(b"WebAuthn PRF test vectors\x02").as_ref(),
+            &[
+                0x52, 0x74, 0x13, 0xeb, 0xb4, 0x82, 0x93, 0x77, 0x2d, 0xf3, 0x0f, 0x03, 0x1c, 0x5a,
+                0xc4, 0x65, 0x0c, 0x7d, 0xe1, 0x4b, 0xf9, 0x49, 0x86, 0x71, 0xae, 0x16, 0x34, 0x47,
+                0xb6, 0xa7, 0x72, 0xb3
+            ]
+        );
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn passkey_is_pinned_to_shared_rp_and_uncompressed_points() {
+        let mut select = |_: &str| panic!("unexpected device access");
+        let mut key = Direct::passkey(&mut select);
+        assert!(key.mode() == PrfMode::Passkey);
+        key.select(&[4; 65]).unwrap();
+        for rp in [CTAP2_RP_ID, "localhost", "other.example"] {
+            assert!(key.register(rp, &[]).is_err());
+            assert!(key.evaluate(rp, &[1], &[2; 32], &[3; 32]).is_err());
+        }
+        assert!(key.select(&[4; 64]).is_err());
+        assert!(key.select(&[3; 65]).is_err());
+        assert!(key.evaluate(PASSKEY_RP, &[1], &[2; 32], &[3; 32]).is_err());
+        assert!(scope(PrfMode::Ctap2HmacSecret, PASSKEY_RP).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn passkey_registration_checks_signed_extension_and_preserves_point() -> io::Result<()> {
+        extern "C" {
+            fn fido_cred_set_authdata_raw(c: Handle, b: *const u8, n: usize) -> c_int;
+            fn fido_cred_set_sig(c: Handle, b: *const u8, n: usize) -> c_int;
+            fn fido_cred_set_fmt(c: Handle, fmt: *const c_char) -> c_int;
+        }
+        let rng = SystemRandom::new();
+        let alg = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let bytes = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(alg, bytes.as_ref(), &rng).unwrap();
+        let public = key.public_key().as_ref();
+        let mut select = |_: &str| panic!("unexpected device access");
+        let mut direct = Direct::passkey(&mut select);
+        let challenge = [8u8; 32];
+        let rp = scope(direct.mode(), PASSKEY_RP)?;
+        let mut run = |enabled: bool, exclude: &[u8]| {
+            let mut data = digest(&SHA256, PASSKEY_RP.as_bytes()).as_ref().to_vec();
+            data.extend([0xc5, 0, 0, 0, 1]);
+            data.extend([0; 16]);
+            data.extend([0, 1, 9]);
+            data.extend([0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32]);
+            data.extend(&public[1..33]);
+            data.extend([0x22, 0x58, 32]);
+            data.extend(&public[33..]);
+            data.extend(b"\xa1\x6bhmac-secret");
+            data.push(if enabled { 0xf5 } else { 0xf4 });
+            let sig = key.sign(&rng, &[&data[..], &challenge].concat()).unwrap();
+            let c = Owned::new(fido_cred_new, fido_cred_free)?;
+            unsafe {
+                ok(fido_cred_set_type(c.0, ES256))?;
+                ok(fido_cred_set_rp(c.0, rp.as_ptr(), c"Cryptofile".as_ptr()))?;
+                ok(fido_cred_set_clientdata_hash(c.0, challenge.as_ptr(), 32))?;
+                ok(fido_cred_set_extensions(c.0, HMAC_SECRET))?;
+                ok(fido_cred_set_fmt(c.0, c"packed".as_ptr()))?;
+                ok(fido_cred_set_authdata_raw(c.0, data.as_ptr(), data.len()))?;
+                ok(fido_cred_set_sig(
+                    c.0,
+                    sig.as_ref().as_ptr(),
+                    sig.as_ref().len(),
+                ))?;
+            }
+            direct.registration(&c, exclude)
+        };
+        assert_eq!(run(true, &[])?, (vec![9], public.to_vec()));
+        assert!(run(false, &[]).is_err());
+        assert!(run(true, &[9]).is_err());
+        Ok(())
+    }
+    #[test]
     fn signed_hmac_assertion() -> io::Result<()> {
+        signed_assertion(PrfMode::Ctap2HmacSecret, CTAP2_RP_ID)?;
+        signed_assertion(PrfMode::Passkey, PASSKEY_RP)
+    }
+    fn signed_assertion(mode: PrfMode, expected: &str) -> io::Result<()> {
         let rng = SystemRandom::new();
         let alg = &ECDSA_P256_SHA256_ASN1_SIGNING;
         let bytes = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
@@ -413,13 +585,14 @@ mod tests {
         let challenge = ring::rand::generate::<[u8; 32]>(&rng).unwrap().expose();
         let mut wrong_challenge = challenge;
         wrong_challenge[0] ^= 1;
-        let run = |rp: &str,
-                   flags: u8,
-                   signed_challenge: &[u8; 32],
-                   corrupt: bool,
-                   len: usize|
+        let mut previous = 0;
+        let mut run = |rp: &str,
+                       flags: u8,
+                       signed_challenge: &[u8; 32],
+                       corrupt: bool,
+                       len: usize|
          -> io::Result<Secret> {
-            let a = request(CTAP2_RP_ID, &[1], &salt, &challenge)?;
+            let a = request(mode, expected, &[1], &salt, &challenge)?;
             let mut data = digest(&SHA256, rp.as_bytes()).as_ref().to_vec();
             data.extend([flags, 0, 0, 0, 1]);
             data.extend(b"\xa1\x6bhmac-secret\x58\x20");
@@ -449,22 +622,30 @@ mod tests {
                     ok(fido_assert_set_hmac_secret(a.0, 0, [9u8; 64].as_ptr(), len))?;
                 }
             }
-            verified(&a, public)
+            verified(
+                &a,
+                public,
+                &[1],
+                (mode == PrfMode::Passkey).then_some(&mut previous),
+            )
         };
-        assert_eq!(*run(CTAP2_RP_ID, 0x85, &challenge, false, 32)?, [9; 32]);
         for (rp, flags, signed_challenge, bad, len) in [
             ("other.example", 0x85, &challenge, false, 32),
-            (CTAP2_RP_ID, 0x81, &challenge, false, 32),
-            (CTAP2_RP_ID, 0x84, &challenge, false, 32),
-            (CTAP2_RP_ID, 0x85, &wrong_challenge, false, 32),
-            (CTAP2_RP_ID, 0x85, &challenge, true, 32),
-            (CTAP2_RP_ID, 0x85, &challenge, false, 0),
-            (CTAP2_RP_ID, 0x85, &challenge, false, 64),
+            (expected, 0x81, &challenge, false, 32),
+            (expected, 0x84, &challenge, false, 32),
+            (expected, 0x85, &wrong_challenge, false, 32),
+            (expected, 0x85, &challenge, true, 32),
+            (expected, 0x85, &challenge, false, 0),
+            (expected, 0x85, &challenge, false, 64),
         ] {
             assert!(
                 run(rp, flags, signed_challenge, bad, len).is_err(),
                 "{rp} {flags} {bad} {len}"
             )
+        }
+        assert_eq!(*run(expected, 0x85, &challenge, false, 32)?, [9; 32]);
+        if mode == PrfMode::Passkey {
+            assert!(run(expected, 0x85, &challenge, false, 32).is_err());
         }
         Ok(())
     }
