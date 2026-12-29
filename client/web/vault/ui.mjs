@@ -1,3 +1,4 @@
+import { backupArchive } from './archive.mjs';
 import { syncVault, SyncError } from './sync.mjs';
 import init, * as core from './pkg/vault_core.js';
 import { connectDrive } from './drive.mjs';
@@ -52,6 +53,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     current?.objects.free();
     current?.session.dispose();
     controller = join = account = current = undefined;
+    $('backup-download').hidden = true;
     $('drill-proof').hidden = $('edit-vault').hidden = $('local-edits').hidden = true;
     $('vault-import').value = '';
     for (const details of $('paired').querySelectorAll('details')) details.open = false;
@@ -132,7 +134,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     $('backup-key').value = '';
     $('backup-key-label').hidden = $('backup-method').value !== 'recovery';
   };
-  $('backup-open').onclick = () => operation(async () => {
+  const restoreFolder = repair => operation(async () => {
     const files = Array.from($('backup-folder').files);
     const mode = $('backup-method').value;
     if (!files.length) return message('Choose the folder containing the native backup header and refs.', true);
@@ -140,11 +142,19 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     const secret = new TextEncoder().encode($('backup-key').value);
     for (const field of $('paired').querySelectorAll('input')) field.value = '';
     try {
-      display(await openBackup(core, storage, files, signal, mode, secret), signal);
+      display(await openBackup(core, storage, files, signal, mode, secret, repair), signal);
     } finally {
       secret.fill(0);
     }
-  }, 'Could not verify the native backup. Check the credential and complete folder, or use the native app for large backups.');
+  }, repair ? 'Could not repair this backup. Check the credential, layout files and available shards. No copy was exported.' :
+    'Could not verify the native backup. Check the credential and complete folder, or use the native app for large backups.');
+
+  $('backup-open').onclick = () => restoreFolder(false);
+  $('backup-repair').onclick = () => restoreFolder(true);
+  $('backup-download').onclick = () => operation(async () => {
+    download(backupArchive(current.repairedFiles()), 'repaired-backup.zip');
+    message('Extract the encrypted backup into a new folder. Keep the original until you verify the copy.');
+  }, 'Could not package the repaired backup.');
 
   $('pair').onclick = () => operation(async () => {
     const { signal } = controller = new AbortController();
@@ -292,6 +302,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     }
     current = opened;
     $('drill-proof').hidden = $('edit-vault').hidden = true;
+    $('backup-download').hidden = !opened.repairedFiles;
     $('vault-history').hidden = opened.history.length < 2;
     $('vault-revision').replaceChildren(...opened.history.map(({ generation, changed }, index) =>
       new Option(`${index || opened.standalone ? '' : 'Latest · '}${generation} · ${changed}`, String(index))));

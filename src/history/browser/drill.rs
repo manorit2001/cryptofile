@@ -20,6 +20,13 @@ impl BackupDrill {
 }
 
 #[wasm_bindgen]
+impl SnapshotObjects {
+    pub fn backup_object(&self, id: &str) -> Result<Vec<u8>, JsError> {
+        Ok(self.read_object(parse_id(id)?)?)
+    }
+}
+
+#[wasm_bindgen]
 impl VaultSession {
     pub fn verify_backup_copy(
         &mut self,
@@ -48,6 +55,45 @@ impl VaultSession {
     ) -> Result<String, JsError> {
         let history = self.scrub_backup(header, marker, objects, layouts)?;
         Ok(serde_json::to_string(&history)?)
+    }
+
+    // Only mutate a disposable staging store. Never give repaired history a trusted head.
+    pub fn repair_backup(
+        &mut self,
+        objects: &mut SnapshotObjects,
+        layouts: Vec<String>,
+        missing_snapshots: Vec<String>,
+    ) -> Result<String, JsError> {
+        if objects.verified.is_some()
+            || layouts.is_empty()
+            || layouts.len() > LIMIT
+            || missing_snapshots.len() > LIMIT - objects.snapshots.len()
+        {
+            return Err(invalid().into());
+        }
+        let (_, key) = self.vault.active_key()?;
+        let mut missing = missing_snapshots
+            .iter()
+            .map(|s| parse_id(s))
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        let mut repaired = Vec::new();
+        for layout in layouts {
+            let id = parse_id(&layout)?;
+            let store = Store::from_storage(&*objects);
+            if crate::redundancy::verify_layout(&store, key, id).is_ok() {
+                continue;
+            }
+            for (expected, bytes) in crate::redundancy::reconstruct(&store, key, id)? {
+                if objects.add(&bytes, missing.remove(&expected))? != hex(expected) {
+                    return Err(invalid().into());
+                }
+                repaired.push(expected);
+            }
+        }
+        if !missing.is_empty() || repaired.is_empty() {
+            return Err(invalid().into());
+        }
+        ids_json(repaired)
     }
 
     pub fn restore_backup_file(

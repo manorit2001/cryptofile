@@ -33,7 +33,7 @@ STATIC_TYPES = {
     "/preview/icon-192.png": "image/png",
     "/preview/icon-512.png": "image/png",
     **{f"/vault/{name}.mjs": "text/javascript" for name in
-       ("drive", "storage", "pairing", "download", "unlock", "sync", "ui")},
+       ("archive", "drive", "storage", "pairing", "download", "unlock", "sync", "ui")},
     "/vault/pkg/vault_core.js": "text/javascript",
     "/vault/pkg/vault_core_bg.wasm": "application/wasm",
     "/passkeys.mjs": "text/javascript",

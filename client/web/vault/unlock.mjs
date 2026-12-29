@@ -56,7 +56,7 @@ function manageSession(session, signal) {
   return session;
 }
 
-async function stageBackup(core, files, signal, expectedHeader) {
+async function stageBackup(core, files, signal, expectedHeader, repair = false) {
   if (!files.length || files.length > 16386) throw Error();
   const entries = new Map();
   const root = files[0].webkitRelativePath.split('/')[0];
@@ -92,15 +92,25 @@ async function stageBackup(core, files, signal, expectedHeader) {
   }
   if (!refs.size || refs.size > 4096 || layouts.length > 4096) throw Error();
   const objects = new core.SnapshotObjects();
+  const ids = new Set();
+  const damaged = new Set();
+  let damagedBytes = 0;
   try {
     for (const [name, file] of entries) {
       if (!/^[0-9a-f]{64}$/.test(name)) continue;
       // Maximum native ciphertext plus the parity shard prefix.
       const bytes = await read(file, 4 * 1024 * 1024 + 54 + 'vault-parity-v1'.length);
+      if (repair && core.object_id(bytes) !== name) {
+        damagedBytes += bytes.length;
+        if (damagedBytes > 104 * 1024 * 1024) throw Error();
+        damaged.add(name);
+        continue;
+      }
       if (objects.add(bytes, refs.delete(name)) !== name) throw Error();
+      if (repair) ids.add(name);
     }
-    if (refs.size) throw Error();
-    return { objects, header, marker, layouts, legacy };
+    if (!repair && refs.size) throw Error();
+    return { objects, header, marker, layouts, legacy, ids, damaged, missing: [...refs] };
   } catch (error) {
     objects.free();
     throw error;
@@ -119,8 +129,9 @@ export async function verifyBackup(core, storage, header, files, signal) {
   }
 }
 
-export async function openBackup(core, storage, files, signal, mode, secret) {
-  const { objects, header, marker, layouts, legacy } = await stageBackup(core, files, signal);
+export async function openBackup(core, storage, files, signal, mode, secret, repair) {
+  const { objects, header, marker, layouts, legacy, ids, damaged, missing } =
+    await stageBackup(core, files, signal, undefined, repair);
   let session;
   try {
     if (mode === 'recovery') session = recoverVault(core, header, secret, signal, legacy);
@@ -129,8 +140,24 @@ export async function openBackup(core, storage, files, signal, mode, secret) {
       session = await unlockVault(core, storage, header, signal, mode === 'backup');
     }
     signal.throwIfAborted();
+    if (repair) {
+      const restored = JSON.parse(session.repair_backup(objects, layouts, missing));
+      for (const id of restored) {
+        ids.add(id);
+        damaged.delete(id);
+      }
+      if (damaged.size) throw Error();
+    }
     const history = JSON.parse(session.backup_history(header, marker, objects, layouts));
-    return { session, objects, history, standalone: true, recoveryOnly: true };
+    function* repairedFiles() {
+      for (const id of ids) yield [id, objects.backup_object(id)];
+      for (const { snapshot } of history) yield [`refs/${snapshot}.ref`, new Uint8Array()];
+      for (const id of layouts) yield [`refs/${id}.stripe`, new Uint8Array()];
+      if (!legacy) yield ['drill-v2', marker];
+      yield [legacy ? 'header-v1' : 'header-v2', header];
+    }
+    return { session, objects, history, standalone: true, recoveryOnly: true,
+      repairedFiles: repair ? repairedFiles : undefined };
   } catch (error) {
     session?.dispose();
     objects.free();

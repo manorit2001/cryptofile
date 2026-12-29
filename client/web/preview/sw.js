@@ -1,8 +1,8 @@
-const cacheName = 'localhost-passkey-preview-v14';
+const cacheName = 'localhost-passkey-preview-v15';
 const files = ['/preview/', '/preview/index.html', '/preview/style.css', '/preview/locker.mjs', '/preview/diagnostics.mjs', '/preview/crypto.mjs',
   '/preview/manifest.webmanifest', '/preview/icon-192.png', '/preview/icon-512.png', '/passkeys.mjs'];
 
-const vaultFiles = ['/vault/ui.mjs', '/vault/sync.mjs', '/vault/drive.mjs', '/vault/download.mjs', '/vault/pairing.mjs',
+const vaultFiles = ['/vault/ui.mjs', '/vault/archive.mjs', '/vault/sync.mjs', '/vault/drive.mjs', '/vault/download.mjs', '/vault/pairing.mjs',
   '/vault/storage.mjs', '/vault/unlock.mjs', '/vault/pkg/vault_core.js', '/vault/pkg/vault_core_bg.wasm'];
 
 self.addEventListener('install', event => {

@@ -64,6 +64,8 @@
         </select></label>
         <label id="backup-key-label" hidden>64-digit hexadecimal key<input id="backup-key" type="password" maxlength="64" autocomplete="off"></label>
         <button id="backup-open">Verify and open backup</button>
+        <button class="secondary" id="backup-repair">Repair a damaged backup</button>
+        <p>Repair uses available redundancy to rebuild a separate copy. The original folder stays unchanged.</p>
       </details>
       <button id="pair" hidden>Pair with another device</button>
     </div>
@@ -88,6 +90,7 @@
         <button id="vault-sync">Sync with Drive</button>
         <label>Add or replace a file<input id="vault-import" type="file"></label>
       </div>
+      <button id="backup-download" hidden>Download repaired backup (.zip)</button>
       <label id="vault-history" hidden>Revision <select id="vault-revision"></select></label>
       <ul id="vault-files"></ul>
     </section>

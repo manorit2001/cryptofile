@@ -21,7 +21,15 @@ standalone copy cannot prove freshness or detect omitted publication markers.
 Select a revision and download the files you need. Downloads are unencrypted.
 Lock the vault to release the staged backup.
 
-Use the native app for repair or larger backups. The browser stages up to
+For a damaged folder with intact stripe layouts, choose **Repair a damaged
+backup**. The shared Rust core reconstructs missing or corrupt shards in memory,
+checks their hashes against authenticated layouts, and verifies the backup before
+**Download repaired backup (.zip)** becomes available. Extract it into a new
+folder and verify that copy before discarding anything. The selected folder is
+never modified. Repair cannot replace missing headers, reference markers or
+layouts, or recover more shards than the available parity allows.
+
+Use the native app for larger backups. The browser stages up to
 8,192 objects (about 104 MiB total), with at most 4,096 revisions and 4,096
 layouts. Downloads are limited to 64 MiB per file.
 
