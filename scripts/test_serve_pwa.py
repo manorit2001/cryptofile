@@ -400,6 +400,70 @@ class DriveTest(unittest.TestCase):
             self.assertEqual(network.call_args.args[0].get_method(), "DELETE")
             self.assertEqual(self.vault(files + "/new", "DELETE")[0], 400)
 
+    def test_header_discovery(self):
+        self.connect()
+        prefix = "cf-header-v1-" + "a" * 32 + "-"
+        name = prefix + "b" * 64
+        parents = "trashed = false and ('root' in parents or 'folder' in parents)"
+        query = parents + f" and name contains '{prefix}'"
+        params = {"spaces": "drive", "pageSize": 100, "fields": "nextPageToken,incompleteSearch,files(id,name)",
+                  "q": query, "pageToken": "next"}
+        path = "/drive/v3/files"
+        with patch.object(app, "drive_get") as get, patch.object(app, "drive_bytes", return_value=b"header") as send:
+            for bad in (query.replace(prefix, prefix.upper()), query + " or trashed = true",
+                        query.replace(parents, "trashed = false"), query.replace(prefix, "cf-header-v1-")):
+                self.assertEqual(self.vault(path + "?" + urlencode({**params, "q": bad}))[0], 400)
+            get.assert_not_called()
+            item = {"id": "header", "name": name}
+            get.return_value = {"files": [item, {"id": "bad", "name": name + "a"},
+                                           {"id": "foreign", "name": name.replace("a" * 32, "c" * 32)},
+                                           {"id": "object", "name": "f" * 64}]}
+            self.assertEqual(json.loads(self.vault(path + "?" + urlencode(params))[1]), {"files": [item]})
+            for remote in ("bad", "foreign", "object", "folder"):
+                self.assertEqual(self.vault(f"{path}/{remote}?alt=media")[0], 400)
+            get.return_value = {"files": [item]}
+            self.assertEqual(json.loads(self.vault(path + "?" + urlencode({**params, "q": parents}))[1]), {"files": []})
+            self.assertEqual(self.vault(path + "/header?alt=media"), (200, b"header"))
+            self.assertEqual(send.call_args.args[1], 24576)
+            self.assertEqual(self.vault(path + "/header", "DELETE")[0], 400)
+
+    def test_header_upload(self):
+        self.connect()
+        vault, digest = "a" * 32, "b" * 64
+        target = f"/drive/vault/headers/{vault}/{digest}"
+        body = bytes(24576)
+        headers = {"X-Cryptofile": "1", "X-Vault-Method": "POST", "X-Vault-Account": "account",
+                   "Content-Type": "application/octet-stream", "Origin": app.ORIGIN}
+
+        def upload(path=target, data=body, **changes):
+            return self.request("POST", path, data, **(headers | changes))[0]
+
+        with patch.object(app, "drive_get") as get, patch.object(app, "drive_bytes") as send:
+            self.assertEqual(upload(), 400)
+            get.return_value = {"user": {"permissionId": "account"}}
+            self.assertEqual(self.vault("/drive/v3/about?fields=user(permissionId)")[0], 200)
+            get.reset_mock()
+            for path in (target + "?x", target.replace(vault, vault.upper()), target.replace(digest, digest[:-1]),
+                         target.replace("headers", "objects")):
+                self.assertEqual(upload(path, bytes(54)), 400)
+            self.assertEqual(upload(data=b""), 400)
+            self.assertEqual(upload(data=body + b"x"), 413)
+            self.assertEqual(upload(**{"X-Vault-Account": "other"}), 400)
+            get.assert_not_called()
+            send.assert_not_called()
+            get.side_effect = [{"files": [{"id": "folder"}]}, {"ids": ["fresh"]}]
+            send.side_effect = [b'{"id":"fresh"}', body]
+            self.assertEqual(upload(), 200)
+            request = send.call_args.args[0]
+            self.assertEqual(json.loads(request.data.split(b"\r\n")[3]),
+                             {"name": f"cf-header-v1-{vault}-{digest}", "parents": ["folder"], "id": "fresh"})
+            self.assertIn(body, request.data)
+            self.assertEqual(self.request("POST", "/drive/vault/drive/v3/files/fresh?alt=media",
+                                          **(headers | {"X-Vault-Method": "GET", "X-Vault-Account": "other"}))[0], 400)
+            self.assertEqual(self.vault("/drive/v3/files/fresh?alt=media"), (200, body))
+            self.assertEqual(send.call_args.args[1], 24576)
+            self.assertEqual(self.vault("/drive/v3/files/fresh", "DELETE")[0], 400)
+
     def test_vault_upload(self):
         self.connect()
         vault = "a" * 32

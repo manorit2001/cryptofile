@@ -6,6 +6,7 @@ const vaultPattern = /^[a-f0-9]{32}$/;
 const uploadPath = `/upload${files}`;
 const overhead = 14 + 24 + 16; // vault-chunk-v1, nonce and tag
 const objectLimit = 4 * 1024 * 1024 + overhead;
+const headerLimit = 24576;
 const mailboxLimit = 96 * 1024;
 const digest = /^[0-9a-f]{64}$/;
 const head = /^cf-head-v1-[0-9a-f]{64}-$/;
@@ -54,10 +55,12 @@ export async function connectDrive({ accessToken, localProxy = false, permission
   if (permissionId === undefined) requireValid(typeof bindAccount === 'function');
   else remoteId(permissionId);
   const owned = new Set();
+  let account;
 
   async function request(path, { method = 'GET', body, headers = {}, statuses = [200] } = {}) {
     signal?.throwIfAborted();
     if (localProxy) {
+      if (account) headers['X-Vault-Account'] = account;
       headers['X-Cryptofile'] = '1';
       headers['X-Vault-Method'] = method;
     } else {
@@ -86,7 +89,7 @@ export async function connectDrive({ accessToken, localProxy = false, permission
   }
 
   const about = await json('/drive/v3/about?fields=user(permissionId)');
-  const account = remoteId(about.user?.permissionId);
+  account = remoteId(about.user?.permissionId);
   if (permissionId === undefined ? await bindAccount(account) !== true : permissionId !== account) {
     throw new Error('Drive account mismatch');
   }
@@ -151,6 +154,7 @@ export async function connectDrive({ accessToken, localProxy = false, permission
     return [...ids].sort();
   }
 
+  const headerPrefix = `cf-header-v1-${vaultId}-`;
   let folder;
   async function discover(wanted, prefix, scoped = vaultId !== undefined) {
     const found = new Map();
@@ -160,6 +164,7 @@ export async function connectDrive({ accessToken, localProxy = false, permission
       const parents = ['root', ...await folders()].map(id => `'${id}' in parents`);
       params.q += ` and (${parents.join(' or ')})`;
     }
+    if (prefix === headerPrefix) params.q += ` and name contains '${prefix}'`;
     for await (const files of pages(params)) {
       for (const file of files) {
         const id = remoteId(file?.id);
@@ -188,12 +193,16 @@ export async function connectDrive({ accessToken, localProxy = false, permission
     requireValid(typeof name === 'string' && (digest.test(name) ||
       (head.test(name.slice(0, -64)) && digest.test(name.slice(-64)))));
     requireValid(bytes instanceof Uint8Array && bytes.length >= overhead && bytes.length <= objectLimit);
+    if (localProxy) requireValid(vaultId !== undefined && new TextDecoder().decode(bytes.subarray(0, 14)) === 'vault-chunk-v1');
+    return create(name, bytes, `/objects/${vaultId}/${name}`);
+  }
+
+  async function create(name, bytes, path) {
     const data = new Blob([bytes]);
     if (localProxy) {
-      requireValid(vaultId !== undefined && new TextDecoder().decode(bytes.subarray(0, 14)) === 'vault-chunk-v1');
-      const result = await json(`/objects/${vaultId}/${name}`, {
+      const result = await json(path, {
         method: 'POST', body: data, headers: {
-          'Content-Type': 'application/octet-stream', 'X-Vault-Account': account,
+          'Content-Type': 'application/octet-stream',
         },
       });
       return remoteId(result.id);
@@ -260,10 +269,36 @@ export async function connectDrive({ accessToken, localProxy = false, permission
     return read(await request(`${files}/${remoteId(id)}?alt=media`), limit, signal);
   }
 
+  async function headers() {
+    requireValid(vaultId !== undefined);
+    return discover(null, headerPrefix);
+  }
+
+  async function retrieveHeader(remote) {
+    requireValid(vaultId !== undefined);
+    const bytes = await media(remote, headerLimit);
+    requireValid(bytes.length > 0);
+    return bytes;
+  }
+
+  async function ensureHeader(headerBytes, digestHex) {
+    requireValid(typeof digestHex === 'string' && digest.test(digestHex));
+    requireValid(headerBytes instanceof Uint8Array && headerBytes.length > 0 && headerBytes.length <= headerLimit);
+    const bytes = new Uint8Array(headerBytes);
+    const remote = (await headers()).get(digestHex) ??
+      await create(headerPrefix + digestHex, bytes, `/headers/${vaultId}/${digestHex}`);
+    const stored = await retrieveHeader(remote);
+    requireValid(stored.length === bytes.length && stored.every((byte, i) => byte === bytes[i]));
+    return remote;
+  }
+
   return Object.freeze({
     permissionId: account,
     vaultId,
     vaults,
+    headers,
+    retrieveHeader,
+    ensureHeader,
     async discover(names) {
       const wanted = new Set();
       for (const name of names) {

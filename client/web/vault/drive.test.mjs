@@ -257,6 +257,74 @@ test('forwards cancellation and stops before creating or reading more files', as
   assert.equal(calls[1].signal, controller.signal);
 });
 
+const headerName = `cf-header-v1-${vaultId}-${name}`;
+
+test('scoped headers filter names and reuse only identical stored bytes', async t => {
+  const page = { files: [{ id: 'header', name: headerName }, { id: 'bad', name: headerName + 'x' },
+    { id: 'foreign', name: headerName.replace(vaultId, 'a'.repeat(32)) }, { id: 'object', name }] };
+  const calls = mockDrive(t, about, folders, { files: [], nextPageToken: 'next' }, page,
+    folders, page, new Response(bytes), folders, page, new Response(bytes.slice().reverse()));
+  const drive = await connectDrive({ ...auth, vaultId });
+  assert.deepEqual(await drive.headers(), new Map([[name, 'header']]));
+  checkFolderQuery(calls[1]);
+  assert.equal(calls[2].query.q, "trashed = false and ('root' in parents or 'afolder' in parents or " +
+    `'zfolder' in parents) and name contains 'cf-header-v1-${vaultId}-'`);
+  assert.equal(calls[3].query.pageToken, 'next');
+  assert.equal(await drive.ensureHeader(bytes, name), 'header');
+  await assert.rejects(drive.ensureHeader(bytes, name));
+  assert.ok(calls.every(call => call.method === 'GET'));
+});
+
+test('creates immutable headers in the vault and verifies the readback', async t => {
+  const data = new Uint8Array(24576).fill(42);
+  const calls = mockDrive(t, about, folders, { files: [] }, { ids: ['fresh'] }, folders, start(),
+    { id: 'fresh' }, new Response(data), folders, { files: [] }, { ids: ['second'] }, start(),
+    { id: 'second' }, new Response(bytes));
+  const drive = await connectDrive({ ...auth, vaultId });
+  assert.equal(await drive.ensureHeader(data, name), 'fresh');
+  assert.deepEqual(JSON.parse(calls[5].body), { id: 'fresh', name: headerName, parents: ['afolder'] });
+  assert.deepEqual(new Uint8Array(await calls[6].body.arrayBuffer()), data);
+  assert.equal(calls[7].path, '/drive/v3/files/fresh');
+  assert.deepEqual(calls[7].query, { alt: 'media' });
+  await assert.rejects(drive.ensureHeader(data, name));
+});
+
+test('rejects unscoped, malformed and oversized headers without relaxing object validation', async t => {
+  const oversized = new Uint8Array(24577);
+  mockDrive(t, about, about, new Response(oversized), new Response(new Uint8Array()), new Response(bytes));
+  const unscoped = await connectDrive(auth);
+  await assert.rejects(unscoped.headers());
+  await assert.rejects(unscoped.ensureHeader(bytes, name));
+  await assert.rejects(unscoped.retrieveHeader('remote'));
+  const drive = await connectDrive({ ...auth, vaultId });
+  await assert.rejects(drive.upload(headerName, object));
+  await assert.rejects(drive.ensureHeader(oversized, name));
+  await assert.rejects(drive.ensureHeader(new Uint8Array(), name));
+  await assert.rejects(drive.ensureHeader(bytes, name.toUpperCase()));
+  await assert.rejects(drive.retrieveHeader('../file'));
+  await assert.rejects(drive.retrieveHeader('remote'));
+  await assert.rejects(drive.retrieveHeader('remote'));
+  assert.deepEqual(await drive.retrieveHeader('remote'), bytes);
+});
+
+test('local header create binds the account and uses a separate path', async t => {
+  globalThis.location = { hostname: 'localhost' };
+  t.after(() => { delete globalThis.location; });
+  const results = [about, folders, { files: [] }, { id: 'fresh' }, new Response(bytes)];
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push({ url, ...options });
+    const next = results.shift();
+    return next instanceof Response ? next : Response.json(next);
+  });
+  const drive = await connectDrive({ localProxy: true, permissionId: auth.permissionId, vaultId });
+  assert.equal(await drive.ensureHeader(bytes, name), 'fresh');
+  assert.equal(calls[3].url, `/drive/vault/headers/${vaultId}/${name}`);
+  for (const call of calls.slice(1)) assert.equal(call.headers['X-Vault-Account'], auth.permissionId);
+  assert.deepEqual(new Uint8Array(await calls[3].body.arrayBuffer()), bytes);
+  assert.equal(calls[4].url, '/drive/vault/drive/v3/files/fresh?alt=media');
+});
+
 test('local uploads bind encrypted objects and announcements to the connected account and vault', async t => {
   globalThis.location = { hostname: 'localhost' };
   t.after(() => { delete globalThis.location; });
