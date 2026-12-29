@@ -1,2 +1,3 @@
+CRYPTOFILE_POWER_FRAMEWORK[sdk=macosx*] = -framework IOKit
 // Dart looks up these C entry points at runtime. Keep them through dead stripping.
-OTHER_LDFLAGS = $(inherited) "$(TARGET_TEMP_DIR)/libvault_bridge.a" -Wl,-u,_vault_passkey_request,-u,_vault_passkey_reply,-u,_vault_request_at,-u,_vault_generation,-u,_vault_lock,-u,_vault_free,-u,_vault_diagnostics_event,-u,_vault_diagnostics_read,-u,_vault_diagnostics_clear,-u,_vault_diagnostics_configure -Wl,-export_dynamic -framework Security -framework CoreFoundation -liconv -lz
+OTHER_LDFLAGS = $(inherited) "$(TARGET_TEMP_DIR)/libvault_bridge.a" -Wl,-u,_vault_passkey_request,-u,_vault_passkey_reply,-u,_vault_request_at,-u,_vault_generation,-u,_vault_lock,-u,_vault_free,-u,_vault_diagnostics_event,-u,_vault_diagnostics_read,-u,_vault_diagnostics_clear,-u,_vault_diagnostics_configure -Wl,-export_dynamic -framework Security -framework CoreFoundation $(CRYPTOFILE_POWER_FRAMEWORK) -liconv -lz

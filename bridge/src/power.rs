@@ -16,6 +16,7 @@ extern "system" {
     fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
 }
 
+#[cfg(any(windows, test))]
 fn is_ac_online(success: bool, ac_line_status: u8) -> bool {
     success && ac_line_status == 1
 }
@@ -27,6 +28,16 @@ pub(crate) fn on_ac_power() -> bool {
     let success = unsafe { GetSystemPowerStatus(&mut status) } != 0;
     is_ac_online(success, status.ac_line_status)
 }
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::on_ac_power;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::on_ac_power;
 
 #[cfg(test)]
 mod tests {

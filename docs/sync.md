@@ -41,7 +41,7 @@ for recovery. The first check runs immediately; use
 **Sync now** to push and pull manually, including on battery. This shares **all
 history**, including deleted content. A hardware authorization opens the session.
 On desktop, automatic checks are attempted after saves and every two minutes while
-unlocked, when AC power is confirmed. Only Windows currently reports AC power;
+unlocked, when AC power is confirmed on Windows, Linux or macOS. Battery or
 unknown power skips automatic checks. Mobile uses manual checks and requires an
 already enrolled owner copy; registering another owner copy requires desktop
 setup. Eligibility also requires a hardware-unlocked owner, any required

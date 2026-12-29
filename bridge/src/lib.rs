@@ -21,7 +21,7 @@ mod macos_drive;
 ))]
 mod nfc;
 mod passkey;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod power;
 #[cfg(any(windows, test))]
 mod prf;
@@ -114,9 +114,9 @@ fn client(
     if ctap2::desktop::available() {
         host.direct = Some(&mut direct);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let ac = power::on_ac_power();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let ac = false;
     #[cfg(all(feature = "ctap2", any(target_os = "android", target_os = "ios")))]
     let mut session = None;
