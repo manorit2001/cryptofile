@@ -1,0 +1,93 @@
+// Run with the same Playwright installation as preview/browser.test.cjs.
+const { chromium } = require('playwright');
+const { join } = require('node:path');
+const test = require('node:test');
+
+test('IndexedDB publishes verified objects and a checkpoint atomically', async (t) => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route('http://localhost/**', (route) => route.request().url().endsWith('storage.mjs')
+    ? route.fulfill({ path: join(__dirname, 'storage.mjs'), contentType: 'text/javascript' })
+    : route.fulfill({ body: '<!doctype html>', contentType: 'text/html' }));
+  await page.goto('http://localhost/');
+  await page.evaluate(async () => {
+    const { openVaultStorage } = await import('/storage.mjs');
+    function check(ok, message) {
+      if (!ok) throw new Error(message);
+    }
+    async function rejects(promise, pattern) {
+      try { await promise; } catch (error) {
+        if (pattern.test(String(error))) return;
+        throw error;
+      }
+      throw new Error(`Expected ${pattern}`);
+    }
+    const vaultId = 'a'.repeat(32);
+    const other = 'b'.repeat(32);
+    const [a, b, c, d] = ['1', '2', '3', '4'].map((x) => x.repeat(64));
+    const bytes = (value) => new Uint8Array(54).fill(value);
+    const batch = (expected, checkpoint, data = bytes(1)) => ({
+      vaultId, expected, checkpoint, objects: new Map([[checkpoint, data]]),
+    });
+    // Stand in for Rust so the adapter's failure and mutation paths are deterministic.
+    const verify = async ({ ids, read, expected }) => {
+      if (expected) check(await read(expected), 'missing previous checkpoint');
+      for (const id of ids) {
+        const data = await read(id);
+        if (!data[0]) return false;
+        data[0] = 9;
+      }
+      return true;
+    };
+    await rejects(openVaultStorage(), /verifier required/);
+    const db = await openVaultStorage(verify);
+    check(await db.checkpoint(vaultId) === null, 'expected empty vault');
+    await rejects(db.publish(batch(null, a, bytes(0))), /verification failed/);
+    check(await db.read(vaultId, a) === null, 'failed verification leaked an object');
+    for (const id of ['A'.repeat(64), 'g'.repeat(64), a.slice(1), a + '0']) {
+      await rejects(db.publish(batch(null, id)), /Invalid object ID/);
+      await rejects(db.read(vaultId, id), /Invalid object ID/);
+    }
+    for (const size of [53, 4194304 + 55]) {
+      await rejects(db.publish(batch(null, a, new Uint8Array(size))), /object size/);
+    }
+    const huge = batch(null, a);
+    for (let i = 0; i < 18; i++) huge.objects.set(i.toString(16).padStart(64, '0'), bytes(1));
+    await rejects(db.publish(huge), /Invalid batch/);
+    await rejects(db.publish({ ...batch(null, a), checkpoint: b }), /Missing checkpoint/);
+    const input = bytes(2);
+    const creating = db.publish(batch(null, a, input));
+    input.fill(3);
+    await creating;
+    check((await db.read(vaultId, a))[0] === 2, 'snapshot mutated');
+    check(await db.read(other, a) === null, 'cross-vault read');
+    await db.publish({ ...batch(null, a), vaultId: other });
+    await rejects(db.publish(batch(null, b)), /Stale checkpoint/);
+    const collision = batch(a, b);
+    collision.objects.set(a, bytes(4));
+    await rejects(db.publish(collision), /ConstraintError/);
+    check(await db.checkpoint(vaultId) === a && await db.read(vaultId, b) === null,
+      'partial collision commit');
+    check((await db.read(vaultId, a))[0] === 2, 'immutable object overwritten');
+    const tab = await openVaultStorage(verify);
+    const writes = await Promise.allSettled([db.publish(batch(a, b)), tab.publish(batch(a, c))]);
+    check(writes.filter((w) => w.status === 'fulfilled').length === 1, 'expected one winner');
+    check(writes.some((w) => /Stale checkpoint/.test(w.reason)), 'expected stale writer');
+    const winner = await db.checkpoint(vaultId);
+    check(await tab.read(vaultId, winner), 'missing winning object');
+    check(await db.read(vaultId, winner === b ? c : b) === null, 'losing object leaked');
+    const update = batch(winner, d, new Uint8Array(4194304 + 54).fill(1));
+    const extra = 'e'.repeat(64);
+    update.objects.set(extra, bytes(5));
+    await tab.publish(update);
+    tab.close();
+    db.close();
+    const reopened = await openVaultStorage(verify);
+    check(await reopened.checkpoint(vaultId) === d && await reopened.checkpoint(other) === a,
+      'checkpoints lost after reopening');
+    check((await reopened.read(vaultId, d)).length === 4194304 + 54, 'truncated object');
+    check((await reopened.read(vaultId, extra))[0] === 5, 'missing second object');
+    reopened.close();
+  });
+});
