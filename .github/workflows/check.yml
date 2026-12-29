@@ -129,6 +129,26 @@ jobs:
           cargo build --locked -p vault-bridge --features ctap2
           cd client
           xvfb-run -a flutter test --no-pub -d linux integration_test/native_test.dart --dart-define="VAULT_LIBRARY=$GITHUB_WORKSPACE/target/debug/libvault_bridge.so"
+      - name: Package Linux preview with direct YubiKey support
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview/windows-desktop'
+        working-directory: client
+        run: |
+          cargo build --manifest-path ../Cargo.toml --release --locked -p vault-bridge --features ctap2
+          flutter build linux --release --target-platform linux-x64 --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+          git diff --exit-code -- pubspec.lock
+          bundle="$RUNNER_TEMP/cryptofile"
+          mv build/linux/x64/release/bundle "$bundle"
+          install -m 0755 ../target/release/vault "$bundle/vault"
+          install -m 0644 ../target/release/libvault_bridge.so "$bundle/lib/libvault_bridge.so"
+          test -x "$bundle/cryptofile"
+          tar -czf "$RUNNER_TEMP/cryptofile-linux-x64.tar.gz" -C "$RUNNER_TEMP" cryptofile
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview/windows-desktop'
+        with:
+          name: cryptofile-linux-x64-preview
+          path: ${{ runner.temp }}/cryptofile-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
   windows-preview:
     if: github.ref != 'refs/heads/master'
     needs: [verify, flutter]
