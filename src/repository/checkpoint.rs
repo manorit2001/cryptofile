@@ -499,26 +499,6 @@ fn replica_heads(
     heads.insert(id);
     Ok((heads.into_iter().collect(), latest.max(d.generation)))
 }
-fn validate_heads(
-    history: &[Revision],
-    heads: &[ObjectId],
-    generation: Option<u64>,
-) -> io::Result<()> {
-    let latest = history.first().map_or(0, |r| r.generation);
-    let actual = history
-        .iter()
-        .filter(|r| r.head)
-        .map(|r| parse_id(&r.snapshot))
-        .collect::<io::Result<BTreeSet<_>>>()?;
-    if generation.is_some_and(|g| g != latest)
-        || actual.len() != heads.len()
-        || heads.iter().copied().collect::<BTreeSet<_>>() != actual
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
 impl Checkpoint {
     fn save(&self, path: &Path) -> io::Result<()> {
         replace(path, &serde_json::to_vec(self)?)
