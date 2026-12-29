@@ -1,6 +1,8 @@
 //! One-use browser assertions over a hardware header pinned during pairing.
 use super::{assertion_options, verify_assertion};
 use crate::keys::{random, HardwareHeader, PrfMode, Vault};
+use ed25519_dalek::SigningKey;
+use std::io;
 use wasm_bindgen::prelude::*;
 use web_time::{Duration, Instant};
 
@@ -26,6 +28,8 @@ fn expected_rp(origin: &str) -> Result<&'static str, JsError> {
 #[wasm_bindgen]
 pub struct PasskeyRequest {
     header: HardwareHeader,
+    header_hash: [u8; 32],
+    writer: bool,
     backup: bool,
     origin: String,
     challenge: [u8; 32],
@@ -48,10 +52,10 @@ impl PasskeyRequest {
         }
         let previous_counter = previous_counter as u32;
         let rp = expected_rp(origin)?;
-        let header = HardwareHeader::decode(header).map_err(|_| failed())?;
-        let token = header.token(backup)?;
-        if header.prf_mode()? != PrfMode::Passkey
-            || token.slot.admin_id() != header.header.state.admin
+        let decoded = HardwareHeader::decode(header).map_err(|_| failed())?;
+        let token = decoded.token(backup)?;
+        if decoded.prf_mode()? != PrfMode::Passkey
+            || token.slot.admin_id() != decoded.header.state.admin
             || token.public.len() != 65
             || token.public[0] != 4
         {
@@ -59,13 +63,33 @@ impl PasskeyRequest {
         }
         token.slot.passkey(rp)?;
         Ok(Self {
-            header,
+            header: decoded,
+            header_hash: *blake3::hash(header).as_bytes(),
+            writer: false,
             backup,
             origin: origin.into(),
             challenge: random()?,
             started: Instant::now(),
             previous_counter,
         })
+    }
+
+    /// Request primary signing authority for a local development session.
+    pub fn begin_writer(
+        header: &[u8],
+        origin: &str,
+        previous_counter: f64,
+    ) -> Result<PasskeyRequest, JsError> {
+        if expected_rp(origin)? != "localhost" {
+            return Err(failed());
+        }
+        let mut request = Self::begin(header, false, origin, previous_counter)?;
+        // Backup enrollment requires signed native drill evidence we cannot yet verify.
+        if request.header.backup.is_some() {
+            return Err(failed());
+        }
+        request.writer = true;
+        Ok(request)
     }
 
     pub fn options(&self) -> Result<String, JsError> {
@@ -91,8 +115,14 @@ impl PasskeyRequest {
             &self.challenge,
             self.previous_counter,
         )?;
-        let vault = token.slot.open_passkey(&self.header.header, prf)?;
-        Ok(VaultSession { vault, counter })
+        let vault = token
+            .slot
+            .open_passkey(&self.header.header, prf, self.writer)?;
+        Ok(VaultSession {
+            vault,
+            counter,
+            header_hash: self.header_hash,
+        })
     }
 }
 
@@ -100,12 +130,23 @@ impl PasskeyRequest {
 pub struct VaultSession {
     pub(crate) vault: Vault,
     counter: u32,
+    header_hash: [u8; 32],
 }
 
-#[cfg(test)]
 impl VaultSession {
+    pub(crate) fn writer(&mut self) -> io::Result<&SigningKey> {
+        self.vault.writer()
+    }
+    pub(crate) fn header_hash(&self) -> [u8; 32] {
+        self.header_hash
+    }
+    #[cfg(test)]
     pub(crate) fn for_test(vault: Vault) -> Self {
-        Self { vault, counter: 0 }
+        Self {
+            vault,
+            counter: 0,
+            header_hash: [0; 32],
+        }
     }
 }
 
@@ -129,7 +170,6 @@ mod tests {
         signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
     };
     use serde_json::{json, Value};
-    use std::io;
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
     const RP: &str = "cryptofile-app.github.io";
@@ -151,6 +191,9 @@ mod tests {
         }
     }
     fn header(public: &[u8], rp: &str, mode: PrfMode) -> Vec<u8> {
+        signed_header(public, rp, mode, false)
+    }
+    fn signed_header(public: &[u8], rp: &str, mode: PrfMode, backup: bool) -> Vec<u8> {
         let mut provider = Fixture(mode);
         let slot = Admin::provision_prf(rp, vec![9], &mut provider).unwrap();
         let (header, signer) = slot
@@ -160,15 +203,72 @@ mod tests {
             .unwrap();
         HardwareHeader {
             header,
+            backup: backup.then(|| Token {
+                slot: slot
+                    .unlock_prf(slot.admin_id(), rp, &mut provider)
+                    .unwrap()
+                    .add_prf(rp, vec![10], &mut provider)
+                    .unwrap(),
+                public: public.to_vec(),
+            }),
             primary: Token {
                 slot,
                 public: public.to_vec(),
             },
-            backup: None,
             recovery: None,
         }
         .encode(&signer)
         .unwrap()
+    }
+
+    fn reply(key: &EcdsaKeyPair, request: &PasskeyRequest, prf: u8) -> String {
+        let rng = SystemRandom::new();
+        let rp = expected_rp(&request.origin).unwrap();
+        let options: Value = serde_json::from_str(&request.options().unwrap()).unwrap();
+        assert_eq!(options["rpId"], rp);
+        assert_eq!(options["allowCredentials"][0]["id"], "CQ");
+        let client =
+            json!({"type":"webauthn.get","origin":request.origin,"challenge":options["challenge"]})
+                .to_string();
+        let mut auth = super::super::hash(rp.as_bytes()).as_ref().to_vec();
+        auth.extend_from_slice(&[5, 0, 0, 0, 7]);
+        let sig = key
+            .sign(
+                &rng,
+                &[&auth[..], super::super::hash(client.as_bytes()).as_ref()].concat(),
+            )
+            .unwrap();
+        json!({"type":"public-key", "rawId":"CQ", "id":"CQ",
+                "response":{"clientDataJSON": B64.encode(&client), "authenticatorData": B64.encode(auth), "signature": B64.encode(sig.as_ref())},
+                "clientExtensionResults":{"prf":{"results":{"first":B64.encode([prf;32])}}}}).to_string()
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn only_explicit_local_primary_can_sign_until_lock() {
+        let rng = SystemRandom::new();
+        let alg = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let doc = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(alg, doc.as_ref(), &rng).unwrap();
+        let public = key.public_key().as_ref();
+        let origin = "http://localhost:8765";
+        let paired = signed_header(public, "localhost", PrfMode::Passkey, true);
+        assert!(PasskeyRequest::begin_writer(&paired, origin, 6.0).is_err());
+        assert!(PasskeyRequest::begin(&paired, true, origin, 6.0).is_ok());
+        let bytes = header(public, "localhost", PrfMode::Passkey);
+        let read = PasskeyRequest::begin(&bytes, false, origin, 6.0).unwrap();
+        let response = reply(&key, &read, 42);
+        assert!(read.finish(&response).unwrap().writer().is_err());
+        let request = PasskeyRequest::begin_writer(&bytes, origin, 6.0).unwrap();
+        let response = reply(&key, &request, 42);
+        let mut session = request.finish(&response).unwrap();
+        assert_eq!(session.header_hash(), *blake3::hash(&bytes).as_bytes());
+        assert_eq!(
+            session.writer().unwrap().verifying_key().to_bytes(),
+            HardwareHeader::decode(&bytes).unwrap().header.state.admin
+        );
+        session.lock();
+        assert!(session.writer().is_err());
     }
 
     #[test]
@@ -181,39 +281,22 @@ mod tests {
         let bytes = header(public, RP, PrfMode::Passkey);
         let begin =
             |previous| PasskeyRequest::begin(&bytes, false, ORIGIN, f64::from(previous)).unwrap();
-        let reply = |request: &PasskeyRequest, prf| {
-            let options: Value = serde_json::from_str(&request.options().unwrap()).unwrap();
-            assert_eq!(options["rpId"], RP);
-            assert_eq!(options["allowCredentials"][0]["id"], "CQ");
-            let client =
-                json!({"type":"webauthn.get","origin":ORIGIN,"challenge":options["challenge"]})
-                    .to_string();
-            let mut auth = super::super::hash(RP.as_bytes()).as_ref().to_vec();
-            auth.extend_from_slice(&[5, 0, 0, 0, 7]);
-            let sig = key
-                .sign(
-                    &rng,
-                    &[&auth[..], super::super::hash(client.as_bytes()).as_ref()].concat(),
-                )
-                .unwrap();
-            json!({"type":"public-key", "rawId":"CQ", "id":"CQ",
-                "response":{"clientDataJSON": B64.encode(&client), "authenticatorData": B64.encode(auth), "signature": B64.encode(sig.as_ref())},
-                "clientExtensionResults":{"prf":{"results":{"first":B64.encode([prf;32])}}}}).to_string()
-        };
         for count in [-1.0, 0.1, f64::NAN, 4294967296.0] {
             assert!(PasskeyRequest::begin(&bytes, false, ORIGIN, count).is_err());
         }
         let request = begin(6);
-        let response = reply(&request, 42);
+        let response = reply(&key, &request, 42);
         let mut session = request.finish(&response).unwrap();
         assert_eq!(session.counter(), 7);
+        assert!(session.writer().is_err());
+        assert!(PasskeyRequest::begin_writer(&bytes, ORIGIN, 6.0).is_err());
         assert!(session.vault.active_key().is_ok());
         session.lock();
         assert!(session.vault.active_key().is_err());
         assert!(begin(6).finish(&response).is_err());
         for (previous, prf) in [(7, 42), (8, 42), (6, 43)] {
             let request = begin(previous);
-            let response = reply(&request, prf);
+            let response = reply(&key, &request, prf);
             assert!(request.finish(&response).is_err());
         }
         assert!(PasskeyRequest::begin(&bytes, true, ORIGIN, 0.0).is_err());

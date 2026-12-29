@@ -27,9 +27,7 @@ use std::{
 
 pub(crate) use crate::history::safe_name;
 pub use crate::history::{hex, parse_id, FileInfo, Revision};
-use crate::history::{
-    invalid, safe_entry, snapshot_key, validate_heads, Directory, Entry, DOMAIN, LIMIT,
-};
+use crate::history::{invalid, safe_entry, validate_heads, Directory, Entry, LIMIT};
 use zeroize::Zeroizing;
 
 /// Platform boundary: select a registered ES256 key before verifying each assertion.
@@ -729,6 +727,14 @@ impl Repository {
     fn change(&self, name: &str, data: Option<(&mut dyn Read, u64)>) -> io::Result<ObjectId> {
         self.change_expected(name, data, None, &|| Ok(()))
     }
+    fn writer(&self) -> crate::history::edit::Writer<'_, std::path::PathBuf> {
+        crate::history::edit::Writer {
+            store: &self.store,
+            key: &self.key,
+            vault: self.vault,
+            signing: &self.signing,
+        }
+    }
     fn change_expected(
         &self,
         name: &str,
@@ -743,69 +749,19 @@ impl Repository {
         let _lock = self.store.lock("write.lock")?;
         check()?;
         let (history, remaining) = self.scan(&[])?;
-        if history.len() >= LIMIT {
-            return Err(invalid());
-        }
-        let mut heads = history.iter().filter(|r| r.head);
-        let head = heads.next();
-        if heads.next().is_some() {
-            return Err(io::Error::other("conflicting heads require review"));
-        }
-        if let Some(expected) = expected {
-            if head.map(|r| r.snapshot.as_str()) != Some(hex(expected).as_str()) {
-                return Err(invalid());
-            }
-        }
-        let mut d = if let Some(r) = head {
-            let id = parse_id(&r.snapshot)?;
-            let mut d = self.load(id)?;
-            d.parents = vec![id];
-            d
-        } else {
-            Directory {
-                vault: self.vault,
-                signer: self.signing.verifying_key().to_bytes(),
-                generation: 0,
-                timestamp: 0,
-                changed: String::new(),
-                parents: vec![],
-                files: BTreeMap::new(),
-                tombstones: BTreeSet::new(),
-            }
-        };
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| invalid())?
+            .as_secs();
+        let writer = self.writer();
+        let mut d = writer.prepare(&history, expected, timestamp, name)?;
         if expected.is_some() && !d.files.contains_key(name) {
             return Err(io::ErrorKind::NotFound.into());
         }
-        d.timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| invalid())?
-            .as_secs()
-            .max(d.timestamp);
-        d.changed = name.to_owned();
-        d.generation = d.generation.checked_add(1).ok_or_else(invalid)?;
         if let Some((reader, size)) = data {
-            let file_id = match d.files.get(name) {
-                Some(e) => e.version.file_id,
-                None => random()?,
-            };
-            let version = FileVersion {
-                vault_id: self.vault,
-                file_id,
-                generation: d.generation,
-            };
-            let key = Zeroizing::new(random()?);
-            let manifest = self.import_verified(&key, version, reader, size)?;
-            let entry = Entry {
-                version,
-                key: *key,
-                manifest,
-                size,
-            };
-            d.tombstones.remove(name);
-            d.files.insert(name.to_owned(), entry);
+            writer.put(&mut d, name, reader, size)?;
         } else {
-            d.files.remove(name).ok_or(io::ErrorKind::NotFound)?;
-            d.tombstones.insert(name.to_owned());
+            d.remove(name)?;
         }
         self.commit_directory_guarded(d, remaining, check)
     }
@@ -819,19 +775,7 @@ impl Repository {
         check: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<ObjectId> {
         check()?;
-        if d.files.len() + d.tombstones.len() > LIMIT {
-            return Err(invalid());
-        }
-        let mut data = Zeroizing::new(vec![0; 64]);
-        data.extend_from_slice(DOMAIN);
-        serde_json::to_writer(&mut *data, &d)?;
-        if data.len() > MAX_CHUNK || data.len() + crate::HEADER + crate::TAG > remaining {
-            return Err(invalid());
-        }
-        let sig = self.signing.sign(&data[64..]);
-        data[..64].copy_from_slice(&sig.to_bytes());
-        let id = self.store.put(&snapshot_key(&self.key), &data)?;
-        self.load(id)?;
+        let id = self.writer().sign(&d, remaining)?;
         check()?;
         self.publish_head(id, &d)?;
         Ok(id)
