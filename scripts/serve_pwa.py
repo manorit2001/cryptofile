@@ -29,6 +29,10 @@ STATIC_TYPES = {
     "/preview/manifest.webmanifest": "application/manifest+json",
     "/preview/icon-192.png": "image/png",
     "/preview/icon-512.png": "image/png",
+    **{f"/vault/{name}.mjs": "text/javascript" for name in
+       ("drive", "storage", "pairing", "download", "unlock", "ui")},
+    "/vault/pkg/vault_core.js": "text/javascript",
+    "/vault/pkg/vault_core_bg.wasm": "application/wasm",
     "/passkeys.mjs": "text/javascript",
 }
 
@@ -76,11 +80,17 @@ def google_request(url, data, headers):
 
 def drive_get(url, token, limit):
     request = Request(url, headers={"Authorization": "Bearer " + token}, method="GET")
+    return json.loads(drive_bytes(request, limit))
+
+
+def drive_bytes(request, limit):
     with build_opener(NoRedirect()).open(request, timeout=30) as response:
+        if response.status not in {"GET": (200,), "POST": (200, 201), "DELETE": (204,)}[request.get_method()]:
+            raise ValueError()
         body = response.read(limit + 1)
     if len(body) > limit:
         raise ValueError()
-    return json.loads(body)
+    return body
 
 
 def backup_metadata(item):
@@ -98,6 +108,110 @@ def backup_metadata(item):
     return {"id": file_id, "modifiedTime": modified, "size": size}, timestamp.timestamp()
 
 
+VAULT_PREFIX = "/drive/vault"
+FILES = "/drive/v3/files"
+VAULT_ID = re.compile(r"[A-Za-z0-9_-]{1,2048}")
+OBJECT_LIMIT = 4 * 1024 * 1024 + 54
+MAILBOX_LIMIT = 96 * 1024
+
+
+def vault_list(params):
+    query = params.get("q", "")
+    if params == {"spaces": "drive", "pageSize": "1", "q": query, "orderBy": "createdTime desc",
+                  "fields": "files(id),incompleteSearch"} and re.fullmatch(
+            r"name = 'cf-pair-v1-(offer|[0-9a-f]{64})' and trashed = false", query):
+        return MAILBOX_LIMIT
+    expected = {"spaces": "drive", "pageSize": "100", "q": query,
+                "fields": "nextPageToken,incompleteSearch,files(id)"}
+    if params == expected and re.fullmatch(
+            r"trashed = false and mimeType = 'application/vnd\.google-apps\.folder' and "
+            r"appProperties has \{ key='cryptofileVault' and value='[a-f0-9]{32}' \}", query):
+        return 0  # Folder IDs are never media.
+    expected["fields"] = "nextPageToken,incompleteSearch,files(id,name)"
+    if "pageToken" in params:
+        token = params["pageToken"]
+        if not re.fullmatch(r"[^\x00-\x1f\x7f-\x9f]{1,2048}", token):
+            return None
+        expected["pageToken"] = token
+    if params == expected and re.fullmatch(
+            r"trashed = false(?: and \('root' in parents(?: or '[A-Za-z0-9_-]{1,2048}' in parents){0,100}\))?", query):
+        return OBJECT_LIMIT
+    return None
+
+
+def vault_request(session, target, method, body, content_type):
+    path, _, query = target.partition("?")
+    try:
+        pairs = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=5, errors="strict") if query else {}
+    except ValueError:
+        return None
+    if any(len(values) != 1 for values in pairs.values()) or (method != "POST" and body):
+        return None
+    params = {key: values[0] for key, values in pairs.items()}
+    url = "https://www.googleapis.com" + path + ("?" + urlencode(params) if params else "")
+    token = session["token"]
+    headers = {"Authorization": "Bearer " + token}
+    media = session.setdefault("vault_media", {})
+    pending = session.setdefault("vault_pending", set())
+    owned = session.setdefault("vault_owned", set())
+    if method == "GET" and path == "/drive/v3/about" and params == {"fields": "user(permissionId)"}:
+        return {"user": {"permissionId": drive_get(url, token, 65536)["user"]["permissionId"]}}
+    if method == "GET" and path == FILES + "/generateIds" and params == {"count": "1"}:
+        if len(pending) + len(owned) >= 100:
+            return None
+        ids = drive_get(url, token, 65536)["ids"]
+        if not isinstance(ids, list) or len(ids) != 1 or not VAULT_ID.fullmatch(ids[0]):
+            raise ValueError()
+        pending.add(ids[0])
+        return {"ids": ids}
+    if method == "GET" and path == FILES:
+        limit = vault_list(params)
+        if limit is None:
+            return None
+        page = drive_get(url, token, 16384 if limit == MAILBOX_LIMIT else 65536)
+        files = page["files"]
+        if not isinstance(files, list) or len(files) > int(params["pageSize"]) or page.get("incompleteSearch", False) is not False:
+            raise ValueError()
+        visible = []
+        for item in files:
+            if not VAULT_ID.fullmatch(item["id"]):
+                raise ValueError()
+            if limit == OBJECT_LIMIT and not re.fullmatch(r"(?:cf-head-v1-[a-f0-9]{64}-)?[a-f0-9]{64}", item["name"]):
+                continue
+            if limit:
+                if len(media) >= 131072 and item["id"] not in media:
+                    raise ValueError()
+                media[item["id"]] = limit
+            visible.append(item)
+        return {**page, "files": visible}
+    if path.startswith(FILES + "/"):
+        file_id = path[len(FILES) + 1:]
+        if method == "GET" and params == {"alt": "media"} and file_id in media:
+            return drive_bytes(Request(url, headers=headers), media[file_id])
+        if method == "DELETE" and not params and file_id in owned:
+            drive_bytes(Request(url, headers=headers, method="DELETE"), 0)
+            owned.remove(file_id)
+            return b""
+    if method == "POST" and path == "/upload" + FILES and params == {"uploadType": "multipart", "fields": "id"}:
+        match = re.fullmatch(
+            rb'--(cf-[a-f0-9]{32})\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'
+            rb'\{"id":"([A-Za-z0-9_-]{1,2048})","name":"cf-pair-v1-[a-f0-9]{64}"\}\r\n'
+            rb'--\1\r\nContent-Type: application/octet-stream\r\n\r\n.{32}\r\n--\1--\r\n', body, re.S)
+        if not match or content_type != "multipart/related; boundary=" + match[1].decode():
+            return None
+        file_id = match[2].decode()
+        if file_id not in pending:
+            return None
+        headers["Content-Type"] = content_type
+        result = json.loads(drive_bytes(Request(url, data=body, headers=headers), 65536))
+        if result["id"] != file_id:
+            raise ValueError()
+        pending.remove(file_id)
+        owned.add(file_id)
+        return {"id": file_id}
+    return None
+
+
 class App(BaseHTTPRequestHandler):
     def session(self):
         try:
@@ -109,9 +223,11 @@ class App(BaseHTTPRequestHandler):
         return SESSIONS.get(key)
 
     def json_response(self, status, data, cookie=None):
-        body = json.dumps(data).encode()
+        self.respond(status, json.dumps(data).encode(), "application/json", cookie)
+
+    def respond(self, status, body, mime, cookie=None):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if cookie:
@@ -132,6 +248,8 @@ class App(BaseHTTPRequestHandler):
         try:
             length = int(self.headers["Content-Length"])
             limit = 0 if path == "/drive/list" else 256 if path == "/drive/download" else MAX_BACKUP
+            if path.startswith(VAULT_PREFIX + "/"):
+                limit = 4096
             if length < 0 or length > limit:
                 return self.send_error(413)
         except ValueError:
@@ -166,11 +284,22 @@ class App(BaseHTTPRequestHandler):
                     "code_challenge": challenge, "code_challenge_method": "S256",
                 })
                 return self.json_response(200, {"url": url})
-            if path in ("/drive/list", "/drive/download"):
+            if path in ("/drive/list", "/drive/download") or path.startswith(VAULT_PREFIX + "/"):
                 if session.get("expires", 0) <= time.time() or not session.get("token"):
                     session.clear()
                     return self.json_response(401, {"error": "Drive session expired"})
                 try:
+                    if path.startswith(VAULT_PREFIX + "/"):
+                        methods = self.headers.get_all("X-Vault-Method", [])
+                        if len(methods) != 1:
+                            return self.send_error(400)
+                        result = vault_request(session, self.path[len(VAULT_PREFIX):], methods[0], body,
+                                               self.headers.get("Content-Type"))
+                        if result is None:
+                            return self.send_error(400)
+                        if isinstance(result, bytes):
+                            return self.respond(204 if methods[0] == "DELETE" else 200, result, "application/octet-stream")
+                        return self.json_response(200, result)
                     token = session["token"]
                     fields = "id,name,mimeType,trashed,modifiedTime,size"
                     if path == "/drive/list":
@@ -307,7 +436,8 @@ class App(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", STATIC_TYPES[path])
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; "
+        wasm = " 'wasm-unsafe-eval'" if path == "/preview/index.html" else ""
+        self.send_header("Content-Security-Policy", f"default-src 'none'; script-src 'self'{wasm}; "
                          "style-src 'self'; img-src 'self'; manifest-src 'self'; "
                          "worker-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
                          "base-uri 'none'; form-action 'none'")

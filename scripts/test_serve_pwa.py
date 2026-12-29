@@ -6,7 +6,7 @@ import time
 import threading
 import unittest
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import serve_pwa as app
 
@@ -37,6 +37,7 @@ class DriveTest(unittest.TestCase):
         h.update(headers)
         conn.request(method, path, body=body, headers=h)
         response = conn.getresponse()
+        self.headers = response.headers
         data = response.read()
         if response.getheader("Set-Cookie"):
             self.cookie = response.getheader("Set-Cookie").split(";", 1)[0]
@@ -53,6 +54,21 @@ class DriveTest(unittest.TestCase):
                      "/preview/icon-512.png", "/preview/sw.js", "/passkeys.mjs"):
             with self.subTest(path=path):
                 self.assertEqual(self.request("GET", path)[0], 200)
+
+                self.assertEqual("'wasm-unsafe-eval'" in self.headers["Content-Security-Policy"],
+                                 path in ("/preview/", "/preview/index.html"))
+
+    def test_vault_assets(self):
+        paths = [f"/vault/{name}.mjs" for name in ("drive", "storage", "pairing", "download", "unlock", "ui")]
+        paths += ["/vault/pkg/vault_core.js", "/vault/pkg/vault_core_bg.wasm"]
+        # Generated assets need not exist for the offline server tests.
+        with patch.object(app.Path, "is_file", return_value=True), patch.object(app.Path, "read_bytes", return_value=b"asset"):
+            for path in paths:
+                self.assertEqual(self.request("GET", path)[:2], (200, b"asset"))
+                self.assertEqual(self.headers["Content-Type"], "application/wasm" if path.endswith(".wasm") else "text/javascript")
+                self.assertNotIn("wasm-unsafe-eval", self.headers["Content-Security-Policy"])
+            for path in ("/vault/drive.test.mjs", "/vault/pkg/package.json", "/vault/../passkeys.mjs"):
+                self.assertEqual(self.request("GET", path)[0], 404)
 
     def test_reject_non_runtime_assets(self):
         for path in ("/preview/diagnostics.test.mjs", "/preview/browser.test.cjs",
@@ -138,7 +154,7 @@ class DriveTest(unittest.TestCase):
 
     def test_network_response_is_capped_and_redirects_disabled(self):
         class Response(io.BytesIO):
-            pass
+            status = 200
         class Opener:
             def open(self, request, timeout):
                 self.request = request
@@ -149,6 +165,100 @@ class DriveTest(unittest.TestCase):
                 app.drive_get("https://www.googleapis.com/drive/v3/files", "private-token", 10)
             self.assertIsInstance(build.call_args.args[0], app.NoRedirect)
             self.assertEqual(opener.request.get_header("Authorization"), "Bearer private-token")
+
+    def vault(self, path, method="GET", body=b"", content_type=""):
+        return self.request("POST", "/drive/vault" + path, body, Origin=app.ORIGIN,
+                            **{"X-Cryptofile": "1", "X-Vault-Method": method, "Content-Type": content_type})[:2]
+
+    def test_vault_discovery(self):
+        self.connect()
+        files = "/drive/v3/files"
+        with patch.object(app, "drive_get") as get, patch.object(app, "drive_bytes", return_value=b"data") as download:
+            get.return_value = {"user": {"permissionId": "account", "other": "private"}}
+            self.assertEqual(json.loads(self.vault("/drive/v3/about?fields=user(permissionId)")[1]),
+                             {"user": {"permissionId": "account"}})
+            get.return_value = {"files": [{"id": "offer"}]}
+            pairing = ("?spaces=drive&pageSize=1&q=name+%3D+%27cf-pair-v1-offer%27+and+trashed+%3D+false"
+                       "&orderBy=createdTime+desc&fields=files%28id%29%2CincompleteSearch")
+            self.assertEqual(self.vault(files + pairing)[0], 200)
+            self.assertEqual(self.vault(files + "/offer?alt=media"), (200, b"data"))
+            self.assertEqual(download.call_args.args[1], 96 * 1024)
+            folders = {"spaces": "drive", "pageSize": 100, "fields": "nextPageToken,incompleteSearch,files(id)",
+                       "q": "trashed = false and mimeType = 'application/vnd.google-apps.folder' and "
+                            "appProperties has { key='cryptofileVault' and value='" + "f" * 32 + "' }"}
+            get.return_value = {"files": [{"id": "folder"}]}
+            self.assertEqual(self.vault(files + "?" + urlencode(folders))[0], 200)
+            self.assertEqual(self.vault(files + "/folder?alt=media")[0], 400)
+            get.return_value = {"files": [{"id": "obj", "name": "a" * 64}, {"id": "other", "name": "files.locker"}]}
+            query = ("?spaces=drive&pageSize=100&q=trashed+%3D+false+and+%28%27root%27+in+parents+or+%27folder%27+in+parents%29"
+                     "&fields=nextPageToken%2CincompleteSearch%2Cfiles%28id%2Cname%29&pageToken=a%2Bb%2F%3D%26fields%3D%2A")
+            self.assertEqual(json.loads(self.vault(files + query)[1])["files"], [{"id": "obj", "name": "a" * 64}])
+            self.assertEqual(parse_qs(urlsplit(get.call_args.args[0]).query)["pageToken"], ["a+b/=&fields=*"])
+            self.assertEqual(self.vault(files + "/other?alt=media")[0], 400)
+            self.assertEqual(self.vault(files + "/obj?alt=media"), (200, b"data"))
+            self.assertEqual(download.call_args.args[1], 4 * 1024 * 1024 + 54)
+            self.assertEqual(self.headers["Cache-Control"], "no-store")
+
+    def test_vault_reply_ownership(self):
+        self.connect()
+        files = "/drive/v3/files"
+        upload = "/upload" + files + "?uploadType=multipart&fields=id"
+        boundary = "cf-" + "1" * 32
+        mime = "multipart/related; boundary=" + boundary
+        body = (f'--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'
+                '{"id":"new","name":"cf-pair-v1-' + 'f' * 64 + '"}\r\n'
+                f'--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n').encode()
+        body += bytes(range(32)) + f'\r\n--{boundary}--\r\n'.encode()
+        with patch.object(app, "drive_bytes") as network:
+            self.assertEqual(self.vault(upload, "POST", body, mime)[0], 400)
+            network.assert_not_called()
+            network.return_value = b'{"ids":["new"]}'
+            self.assertEqual(self.vault(files + "/generateIds?count=1")[0], 200)
+            self.assertEqual(self.vault(files + "/new", "DELETE")[0], 400)
+            for invalid in (body.replace(b"f" * 64, b"offer"), body.replace(b"\x00", b""),
+                            body.replace(b"\x00", b"xx"), body.replace(b'"new"', b'"new","parents":[]')):
+                self.assertEqual(self.vault(upload, "POST", invalid, mime)[0], 400)
+            self.assertEqual(network.call_count, 1)
+            network.return_value = b'{"id":"other"}'
+            self.assertEqual(self.vault(upload, "POST", body, mime)[0], 502)
+            self.assertEqual(self.vault(files + "/other", "DELETE")[0], 400)
+            network.return_value = b'{"id":"new"}'
+            self.assertEqual(self.vault(upload, "POST", body, mime)[0], 200)
+            self.assertEqual(self.vault(upload, "POST", body, mime)[0], 400)
+            owner = self.cookie
+            self.cookie = None
+            self.request("GET", "/drive/status")
+            app.SESSIONS[self.cookie.split("=", 1)[1]].update(token="second", expires=time.time() + 60)
+            self.assertEqual(self.vault(files + "/new", "DELETE")[0], 400)
+            self.cookie = owner
+            network.side_effect = app.URLError("private-token")
+            self.assertEqual(self.vault(files + "/new", "DELETE")[0], 502)
+            network.side_effect = None
+            network.return_value = b""
+            self.assertEqual(self.vault(files + "/new", "DELETE"), (204, b""))
+            self.assertEqual(network.call_args.args[0].get_method(), "DELETE")
+            self.assertEqual(self.vault(files + "/new", "DELETE")[0], 400)
+
+    def test_vault_rejections(self):
+        about = "/drive/v3/about?fields=user(permissionId)"
+        self.assertEqual(self.vault(about)[0], 403)
+        self.connect()
+        with patch.object(app, "build_opener") as build:
+            for path in (about + "&fields=*", "/drive/v3/files?fields=*", "/drive/v3/files/unknown?alt=media",
+                         "/drive/v3/files/generateIds?count=2", "//evil.example", "/drive/v3/files/../about?fields=user(permissionId)"):
+                self.assertEqual(self.vault(path)[0], 400)
+            self.assertEqual(self.vault(about, "PUT")[0], 400)
+            self.assertEqual(self.vault(about, "GET", b"x")[0], 400)
+            self.assertEqual(self.vault(about, "POST", b"x" * 4097)[0], 413)
+            build.assert_not_called()
+            build.return_value.open.side_effect = app.URLError("private-token")
+            status, data = self.vault(about)
+            self.assertEqual(status, 502)
+            self.assertNotIn(b"private-token", data)
+            self.assertIsInstance(build.call_args.args[0], app.NoRedirect)
+            self.assertEqual(build.return_value.open.call_args.args[0].host, "www.googleapis.com")
+        self.post("/drive/disconnect")
+        self.assertEqual(self.vault(about)[0], 401)
 
     def test_wrong_scope_does_not_connect(self):
         self.request("GET", "/drive/status")
