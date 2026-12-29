@@ -117,33 +117,50 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       button.textContent = 'Download';
       button.onclick = () => operation(() => restore(opened, signal, name),
         'Download failed. Reconnect the original Drive account and check the file is still available.');
-      row.append(label, button);
+      const save = document.createElement('button');
+      save.textContent = 'Save offline';
+      save.onclick = () => operation(() => restore(opened, signal, name, true),
+        'Could not save the encrypted file. Check Drive access and available browser storage.');
+      row.append(label, button, save);
       return row;
     }));
     show('snapshot', `Verified revision ${opened.history[0].generation} · ${files.length} files`);
   }
 
-  async function restore({ session, objects, head, permissionId, inventory }, signal, name) {
+  async function restore({ session, objects, head, permissionId, inventory }, signal, name, saveOffline = false) {
     const id = session.vault_id();
-    const fetchObject = await openDownloads(await connect(signal, id, permissionId), { head: () => head }, id);
-    signal.throwIfAborted();
+    const encrypted = saveOffline ? new Map() : null;
+    let fetchObject;
     async function stage(hash) {
       if (!inventory.has(hash)) throw Error();
-      const bytes = await fetchObject(hash);
+      let bytes = saveOffline ? null : await storage.read(id, hash);
       signal.throwIfAborted();
+      if (!bytes) {
+        fetchObject ??= await openDownloads(await connect(signal, id, permissionId), { head: () => head }, id);
+        bytes = await fetchObject(hash);
+        signal.throwIfAborted();
+      }
       if (objects.add(bytes, false) !== hash) throw Error();
+      encrypted?.set(hash, bytes);
     }
     try {
       await stage(session.file_manifest(objects, head, name));
       for (const hash of new Set(JSON.parse(session.file_chunks(objects, head, name)))) await stage(hash);
       signal.throwIfAborted();
       const bytes = session.restore_snapshot(objects, head, name);
-      try { download(new Blob([bytes]), name); }
-      finally { bytes.fill(0); }
+      try {
+        if (!saveOffline) download(new Blob([bytes]), name);
+      } finally {
+        bytes.fill(0);
+      }
+      if (saveOffline) {
+        await storage.cacheFile(id, head, encrypted, signal);
+        signal.throwIfAborted();
+      }
     } finally {
       if (!signal.aborted) objects.clear_files();
     }
-    message('Downloaded an unencrypted copy.');
+    message(saveOffline ? 'Saved an encrypted copy in this browser.' : 'Downloaded an unencrypted copy.');
   }
 
   $('vault-lock').onclick = lock;

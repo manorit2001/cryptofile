@@ -73,14 +73,21 @@ test('native invitation, primary passkey, verified download and offline reopen',
   await page.waitForSelector('#snapshot:not([hidden]), #status.error');
   assert.match(await page.textContent('#status'), /Verified revision/);
   assert.ok((await page.textContent('#vault-files')).includes(fixture.fileName));
+  const downloadButton = page.getByRole('button', { name: 'Download', exact: true });
+  const saveButton = page.getByRole('button', { name: 'Save offline' });
+  let downloads = 0;
+  page.on('download', () => downloads++);
   async function restore() {
-    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#vault-files button')]);
+    const [download] = await Promise.all([page.waitForEvent('download'), downloadButton.click()]);
     assert.equal(download.suggestedFilename(), fixture.fileName);
     assert.equal(await readFile(await download.path(), 'utf8'), fixture.content);
     await page.getByText('Downloaded an unencrypted copy.').waitFor();
   }
   await restore();
   await restore();
+  await saveButton.click();
+  await page.getByText('Saved an encrypted copy in this browser.').waitFor();
+  assert.equal(downloads, 2);
   await page.click('#vault-lock');
   assert.equal(await page.textContent('#vault-files'), '');
   await page.evaluate(async () => { await navigator.serviceWorker.ready; });
@@ -89,13 +96,39 @@ test('native invitation, primary passkey, verified download and offline reopen',
   const offlinePage = await page.reload();
   assert.ok(offlinePage.fromServiceWorker());
   await page.click('#paired-list button');
-  await page.waitForSelector('#vault-files button');
+  await restore();
+  assert.equal(downloads, 3);
   await page.context().setOffline(false);
   connected = true;
   await restore();
   corrupt = true;
-  await page.click('#vault-files button');
+  await saveButton.click();
   await page.waitForSelector('#status.error');
   assert.equal(await page.textContent('#vault-files'), '');
+  // A rejected refresh must leave the verified copy intact.
+  await page.click('#paired-list button');
+  await restore();
+  assert.equal(downloads, 5);
+  await page.evaluate(({ vaultId, snapshots }) => new Promise((resolve, reject) => {
+    const request = indexedDB.open('cryptofile-vault');
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction('objects', 'readwrite');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => reject(tx.error);
+      const cursor = tx.objectStore('objects').openCursor();
+      cursor.onsuccess = () => {
+        const item = cursor.result;
+        if (!item) return;
+        const [vault, id] = item.key;
+        if (vault === vaultId && !snapshots.includes(id)) item.update(new Blob([new Uint8Array(item.value.size)]));
+        item.continue();
+      };
+    };
+  }), { vaultId: fixture.vaultId, snapshots: fixture.snapshots });
+  await downloadButton.click();
+  await page.waitForSelector('#status.error');
+  assert.equal(await page.textContent('#vault-files'), '');
+  assert.equal(downloads, 5);
   assert.deepEqual(errors, []);
 });
