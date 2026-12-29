@@ -1,6 +1,9 @@
 //! Read-only verification of staged ciphertext against a paired checkpoint.
 use super::*;
-use crate::{webauthn::browser::VaultSession, MAX_OBJECT};
+use crate::{
+    keys::HardwareHeader, pairing_channel::browser::Invitation, webauthn::browser::VaultSession,
+    MAX_OBJECT,
+};
 use wasm_bindgen::prelude::*;
 
 // Allow a complete history plus one maximum-sized file and its manifest.
@@ -88,7 +91,7 @@ impl VaultSession {
     }
 }
 
-fn ids_json(ids: Vec<ObjectId>) -> Result<String, JsError> {
+fn ids_json(ids: impl IntoIterator<Item = ObjectId>) -> Result<String, JsError> {
     Ok(serde_json::to_string(
         &ids.into_iter().map(hex).collect::<Vec<_>>(),
     )?)
@@ -99,6 +102,27 @@ impl VaultSession {
     pub fn vault_id(&mut self) -> Result<String, JsError> {
         let (state, _) = self.vault.active_key()?;
         Ok(format!("{:032x}", u128::from_be_bytes(state.id)))
+    }
+
+    /// Authenticate the invitation's inventory. Callers must still verify the
+    /// reachable history and check downloaded objects against these IDs.
+    pub fn verify_announcement(
+        &mut self,
+        bytes: &[u8],
+        invitation: &Invitation,
+    ) -> Result<String, JsError> {
+        let (state, key) = self.vault.active_key()?;
+        let header = invitation.header();
+        if HardwareHeader::decode(&header)?.header.state != state {
+            return Err(invalid().into());
+        }
+        let signer = VerifyingKey::from_bytes(&state.admin).map_err(|_| invalid())?;
+        let id = parse_id(&invitation.announcement())?;
+        let (head, inventory) = announcement::decode(bytes, id, key, &header, signer)?;
+        if head != parse_id(&invitation.head())? {
+            return Err(invalid().into());
+        }
+        ids_json(inventory)
     }
 
     /// Start with the independently paired head, then follow only returned IDs.
@@ -187,6 +211,66 @@ mod tests {
         let (header, signer) = admin()?.initialize()?;
         let vault = admin()?.open(&header, header.state)?;
         Ok((VaultSession::for_test(vault), signer))
+    }
+
+    #[test]
+    fn announcement_is_bound_to_the_invitation() -> Result<(), JsError> {
+        use crate::pairing_channel::{
+            browser::{Join, Offer},
+            MAGIC,
+        };
+        let (slot, secret) = Admin::provision_recovery()?;
+        let admin = || slot.recover(slot.admin_id(), &secret);
+        let (header, signer) = admin()?.initialize()?;
+        let mut vault = admin()?.open(&header, header.state)?;
+        let header = HardwareHeader {
+            header,
+            primary: crate::keys::Token {
+                slot,
+                public: vec![],
+            },
+            backup: None,
+            recovery: None,
+        }
+        .encode(&signer)?;
+        let head = ObjectId([2; 32]);
+        let other = ObjectId([1; 32]);
+        let body = announcement::encode(head, &BTreeSet::from([head, other]), &header, &signer)?;
+        let (id, mut bytes) =
+            crate::encrypt_chunk(&announcement::key(vault.active_key()?.1), &body)?;
+        let invite = |pin: ObjectId| -> Result<Invitation, JsError> {
+            let package = [
+                MAGIC.as_slice(),
+                blake3::hash(&header).as_bytes(),
+                &pin.0,
+                &id.0,
+                &header,
+            ]
+            .concat();
+            let offer = Offer::create()?;
+            let join = Join::create(&offer.message(), "fixture")?;
+            let message = offer.accept(&join.reply(), "fixture")?.approve(&package)?;
+            join.finish().receive(&message)
+        };
+        let mut unlocked = VaultSession::for_test(vault);
+        let invitation = invite(head)?;
+        assert_eq!(
+            unlocked.verify_announcement(&bytes, &invitation)?,
+            serde_json::to_string(&[hex(other), hex(head)])?
+        );
+        assert!(unlocked
+            .verify_announcement(&bytes, &invite(other)?)
+            .is_err());
+        assert!(session()?
+            .0
+            .verify_announcement(&bytes, &invitation)
+            .is_err());
+        bytes[0] ^= 1;
+        assert!(unlocked.verify_announcement(&bytes, &invitation).is_err());
+        bytes[0] ^= 1;
+        unlocked.lock();
+        assert!(unlocked.verify_announcement(&bytes, &invitation).is_err());
+        Ok(())
     }
 
     #[test]
