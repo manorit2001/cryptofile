@@ -3,6 +3,7 @@ const overhead = 'vault-chunk-v1'.length + 24 + 16;
 const maxObject = overhead + 4 * 1024 * 1024;
 // src/manifest.rs: one MAX_FILE, its manifest and an encrypted checkpoint.
 const maxObjects = 16 + 2;
+const maxHistoryBytes = 32 * 1024 * 1024;
 
 function vaultKey(id) {
   if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) throw new TypeError('Invalid vault ID');
@@ -117,7 +118,7 @@ export async function openVaultStorage(verify) {
         if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected snapshot bytes');
         checkSize(bytes.byteLength);
         size += bytes.byteLength;
-        if (size > 32 * 1024 * 1024 || pending.size >= 4096) throw new RangeError('History too large');
+        if (size > maxHistoryBytes || pending.size >= 4096) throw new RangeError('History too large');
         const copy = new Uint8Array(bytes);
         const id = objectKey(staged.add(copy, true));
         if (!inventory.has(id)) throw new Error('Missing snapshot in signed inventory');
@@ -128,7 +129,9 @@ export async function openVaultStorage(verify) {
       if (latest.snapshot !== head || !Number.isSafeInteger(latest.generation)) {
         throw new Error('Invalid checkpoint');
       }
-      const record = { head, header, permissionId, inventory, generation: latest.generation, ids: [...pending.keys()] };
+      const record = {
+        head, header, permissionId, inventory, historyBytes: size, generation: latest.generation, ids: [...pending.keys()],
+      };
       signal.throwIfAborted();
       await new Promise((resolve, reject) => {
         const tx = db.transaction(['checkpoints', 'objects'], 'readwrite', { durability: 'strict' });
@@ -178,6 +181,46 @@ export async function openVaultStorage(verify) {
       }
       pending.delete(id);
     }
+    return writePaired(vaultId, head, pending, signal, record => {
+      for (const id of ids) {
+        if (!record.inventory.has(id)) throw new Error('Missing object in signed inventory');
+        if (id === head || record.ids.includes(id)) throw new Error('Reserved snapshot ID');
+      }
+    });
+  }
+
+  // Only for a revision produced and verified by Rust, including its signed head.
+  async function commitRevision(vaultId, expectedHead, head, generation, encrypted, signal) {
+    signal.throwIfAborted();
+    vaultKey(vaultId);
+    objectKey(expectedHead);
+    objectKey(head);
+    const pending = encryptedBatch(encrypted, maxObjects);
+    if (!pending.has(head)) throw new Error('Missing checkpoint object');
+    return writePaired(vaultId, expectedHead, pending, signal, async (record, store, heads) => {
+      if (!Number.isSafeInteger(generation) || generation !== record.generation + 1) {
+        throw new Error('Invalid generation');
+      }
+      if (record.ids.length >= 4096) throw new RangeError('History too large');
+      for (const id of pending.keys()) {
+        if (record.inventory.has(id)) throw new Error('Encrypted object collision');
+        record.inventory.add(id);
+      }
+      // Older pairings predate the byte count. Only await requests on this transaction.
+      if (record.historyBytes === undefined) {
+        const snapshots = await Promise.all(record.ids.map(id => result(store.get([vaultId, objectKey(id)]))));
+        record.historyBytes = snapshots.reduce((size, blob) => size + blob.size, 0);
+      }
+      const historyBytes = record.historyBytes + pending.get(head).size;
+      if (!Number.isSafeInteger(historyBytes) || record.historyBytes < 0 || historyBytes > maxHistoryBytes) {
+        throw new RangeError('History too large');
+      }
+      record.ids.push(head);
+      heads.put({ ...record, head, generation, historyBytes }, vaultId);
+    });
+  }
+
+  async function writePaired(vaultId, expectedHead, pending, signal, update) {
     signal.throwIfAborted();
     await new Promise((resolve, reject) => {
       const tx = db.transaction(['checkpoints', 'objects'], 'readwrite', { durability: 'strict' });
@@ -189,20 +232,18 @@ export async function openVaultStorage(verify) {
         if (event.type === 'abort') reject(signal.reason ?? failure ?? tx.error);
         else resolve();
       };
-      const current = tx.objectStore('checkpoints').get(vaultId);
-      current.onsuccess = () => {
+      const heads = tx.objectStore('checkpoints');
+      const current = heads.get(vaultId);
+      current.onsuccess = async () => {
         try {
           const record = current.result;
-          if (pairedHead(record) !== head) throw new Error('Stale checkpoint');
-          for (const id of ids) {
-            if (!record.inventory.has(id)) throw new Error('Missing object in signed inventory');
-            if (id === head || record.ids.includes(id)) throw new Error('Reserved snapshot ID');
-          }
+          if (pairedHead(record) !== expectedHead) throw new Error('Stale checkpoint');
           const store = tx.objectStore('objects');
+          await update(record, store, heads);
           for (const [id, blob] of pending) store.add(blob, [vaultId, id]);
         } catch (error) {
           failure = error;
-          tx.abort();
+          if (!signal.aborted) tx.abort();
         }
       };
     });
@@ -258,5 +299,5 @@ export async function openVaultStorage(verify) {
     return (await result(store.getAllKeys())).map(vaultKey);
   }
 
-  return { checkpoint, read, publish, cacheFile, pairedVaults, installHistory, reopenHistory, acceptCounter, close: () => db.close() };
+  return { checkpoint, read, publish, cacheFile, commitRevision, pairedVaults, installHistory, reopenHistory, acceptCounter, close: () => db.close() };
 }

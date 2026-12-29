@@ -105,7 +105,12 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
     const paired = 'f'.repeat(32);
     const controller = new AbortController();
     const core = { SnapshotObjects: class {
-      add(data) { return data[0] === 1 ? a : b; }
+      ids = [];
+      add(data) {
+        const id = [null, a, b, c, d, extra][data[0]];
+        this.ids.push(id);
+        return id;
+      }
       free() {}
     } };
     let disposed = 0;
@@ -114,6 +119,10 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
       return {
         vault_id: () => paired, dispose: () => disposed++,
         verify_history(objects, head, generation) {
+          if (head === extra) {
+            check(generation === 3 && objects.ids.join() === [a, b, extra].join(), 'wrong history');
+            return JSON.stringify([{ snapshot: head, generation }]);
+          }
           if (head !== b) throw new Error('Wrong pin');
           check(generation === undefined || generation === 2, 'lost generation');
           return JSON.stringify([{ snapshot: head, generation: 2 }]);
@@ -122,7 +131,7 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
     };
     const install = head => restored.installHistory(core, {
       header: () => new Uint8Array([42]), head: () => head,
-    }, () => ({ inventory: new Set([a, b, c, d]), revisions: [bytes(1), bytes(2)] }), unlock, controller.signal);
+    }, () => ({ inventory: new Set([a, b, c, d]), revisions: [bytes(1), bytes(2)] }), unlock, controller.signal, 'account');
     await rejects(install(a), /Wrong pin/);
     check(await restored.checkpoint(paired) === null, 'failed pairing was committed');
     const installed = await install(b);
@@ -140,18 +149,21 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
     await rejects(cache(huge.objects), /Invalid batch/);
     await rejects(cache(new Map([[c, new Uint8Array(53)]])), /object size/);
     await rejects(cache(file, AbortSignal.abort()), /AbortError/);
-    const cancel = new AbortController();
-    const add = IDBObjectStore.prototype.add;
-    IDBObjectStore.prototype.add = function (...args) {
-      const request = add.apply(this, args);
-      request.onsuccess = () => cancel.abort();
-      return request;
-    };
-    try {
-      await rejects(cache(file, cancel.signal), /AbortError/);
-    } finally {
-      IDBObjectStore.prototype.add = add;
+    async function abortAfterAdd(write) {
+      const cancel = new AbortController();
+      const add = IDBObjectStore.prototype.add;
+      IDBObjectStore.prototype.add = function (...args) {
+        const request = add.apply(this, args);
+        request.onsuccess = () => cancel.abort();
+        return request;
+      };
+      try {
+        await rejects(write(cancel.signal), /AbortError/);
+      } finally {
+        IDBObjectStore.prototype.add = add;
+      }
     }
+    await abortAfterAdd(signal => cache(file, signal));
     check(!await restored.read(paired, c) && !await restored.read(paired, d), 'partial file committed');
     await cache(new Map([[d, bytes(4)]]));
     await rejects(cache(new Map([[c, bytes(3)], [d, bytes(5)]])), /collision/);
@@ -172,16 +184,61 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
     check(opened.head === b && opened.history[0].generation === 2, 'lost paired head');
     opened.session.dispose();
     opened.objects.free();
+    const manifest = '6'.repeat(64);
+    const revision = new Map([[extra, bytes(5)], [manifest, bytes(6)]]);
+    const commit = (objects = revision, signal = controller.signal) =>
+      fresh.commitRevision(paired, b, extra, 3, objects, signal);
+    await rejects(fresh.commitRevision(other, a, extra, 3, revision, controller.signal), /Invalid checkpoint/);
+    for (const generation of [2, 4, 3.5]) {
+      await rejects(fresh.commitRevision(paired, b, extra, generation, revision, controller.signal), /generation/);
+    }
+    await rejects(commit(file), /Missing checkpoint/);
+    await rejects(commit(new Map([...huge.objects, ...revision])), /Invalid batch/);
+    await rejects(commit(new Map([...revision, [c, bytes(7)]])), /collision/);
+    await abortAfterAdd(signal => commit(revision, signal));
     const raw = await new Promise(resolve => {
       const request = indexedDB.open('cryptofile-vault');
       request.onsuccess = () => resolve(request.result);
     });
+    async function historySize(historyBytes) {
+      const tx = raw.transaction('checkpoints', 'readwrite');
+      const store = tx.objectStore('checkpoints');
+      const request = store.get(paired);
+      request.onsuccess = () => {
+        const record = request.result;
+        if (historyBytes === undefined) delete record.historyBytes;
+        else record.historyBytes = historyBytes;
+        store.put(record, paired);
+      };
+      await new Promise(resolve => { tx.oncomplete = resolve; });
+    }
+    await historySize(32 * 1024 * 1024);
+    await rejects(commit(), /History too large/);
+    await historySize(undefined); // Pairing saved before history byte counts.
+    check(await fresh.checkpoint(paired) === b && !await fresh.read(paired, extra) &&
+      !await fresh.read(paired, manifest), 'partial revision committed');
+    const second = await openVaultStorage(verify);
+    const losing = '7'.repeat(64);
+    const writing = commit();
+    revision.get(manifest).fill(0);
+    await rejects(second.commitRevision(paired, b, losing, 3, new Map([[losing, bytes(7)]]), controller.signal),
+      /Stale checkpoint/);
+    await writing;
+    check(!await second.read(paired, losing), 'stale revision leaked');
+    const advanced = await second.reopenHistory(core, paired, unlock, controller.signal);
+    check(advanced.head === extra && advanced.permissionId === 'account' && advanced.inventory.size === 6 &&
+      [a, b, c, d, extra, manifest].every(id => advanced.inventory.has(id)), 'lost paired metadata');
+    check((await second.read(paired, manifest))[0] === 6 && (await second.read(paired, c))[0] === 3,
+      'lost or mutated ciphertext');
+    advanced.session.dispose();
+    advanced.objects.free();
+    second.close();
     const tx = raw.transaction('objects', 'readwrite');
     tx.objectStore('objects').put(new Blob([bytes(2)]), [paired, a]);
     await new Promise(resolve => { tx.oncomplete = resolve; });
     raw.close();
     await rejects(reopen(), /Invalid snapshot/);
-    check(disposed === 5, 'unlocked session leaked');
+    check(disposed === 6, 'unlocked session leaked');
     fresh.close();
   });
 });
