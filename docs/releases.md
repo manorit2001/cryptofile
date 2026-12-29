@@ -44,3 +44,4 @@ branch rules require linear history and block force-pushes and deletion.
 
 Use the GitHub Actions environment settings for signing credentials. The
 Windows Google Desktop OAuth credential is separate from Authenticode signing.
+The iOS release requires its Google iOS client ID before the unsigned build.

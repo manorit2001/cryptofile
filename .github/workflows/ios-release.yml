@@ -6,6 +6,8 @@ on:
   workflow_call:
 permissions:
   contents: read
+env:
+  CRYPTOFILE_GOOGLE_IOS_CLIENT_ID: ${{ github.ref == 'refs/heads/preview/windows-desktop' && '123-test.apps.googleusercontent.com' || vars.CRYPTOFILE_GOOGLE_IOS_CLIENT_ID }}
 jobs:
   validate:
     if: >-
@@ -19,6 +21,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Check iOS Drive registration before allocating a Mac
+        run: |
+          if [[ ! $CRYPTOFILE_GOOGLE_IOS_CLIENT_ID =~ ^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$ ]]; then
+            echo '::error::Set the repository variable CRYPTOFILE_GOOGLE_IOS_CLIENT_ID to the Google iOS client ID for org.cryptofile.cryptofile (see docs/oauth.md).'
+            exit 1
+          fi
       - name: Test distribution profile validation without signing credentials
         run: python3 -B -m unittest discover -s scripts -p test_ios_release_validate.py -v
   build:
@@ -37,12 +45,9 @@ jobs:
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - name: Build unsigned app
         working-directory: client
-        env:
-          CRYPTOFILE_GOOGLE_IOS_CLIENT_ID: ${{ github.ref == 'refs/heads/preview/windows-desktop' && '123-test.apps.googleusercontent.com' || vars.CRYPTOFILE_GOOGLE_IOS_CLIENT_ID }}
         run: |
           set -euo pipefail
           id="$CRYPTOFILE_GOOGLE_IOS_CLIENT_ID"
-          [[ $id =~ ^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$ ]]
           flutter pub get --enforce-lockfile
           flutter build ios --release --config-only --no-codesign --no-pub --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
           xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
