@@ -20,7 +20,13 @@ export async function unlockVault(core, storage, header, signal, backup = false)
     session = pending.finish(reply);
     await storage.acceptCounter(rpId, id, session.counter());
     signal.throwIfAborted();
-    signal.addEventListener('abort', () => session.lock(), { once: true });
+    const lock = () => session.lock();
+    signal.addEventListener('abort', lock, { once: true });
+    session.dispose = () => {
+      signal.removeEventListener('abort', lock);
+      session.lock();
+      session.free();
+    };
     return session;
   } catch (error) {
     session?.lock();

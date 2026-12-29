@@ -58,6 +58,11 @@ impl ObjectStorage for &SnapshotObjects {
 
 #[wasm_bindgen]
 impl VaultSession {
+    pub fn vault_id(&mut self) -> Result<String, JsError> {
+        let (state, _) = self.vault.active_key()?;
+        Ok(format!("{:032x}", u128::from_be_bytes(state.id)))
+    }
+
     /// Use the paired head or the latest independently retained checkpoint.
     /// Omit generation only for an invitation that pins the head alone.
     pub fn verify_history(
@@ -118,6 +123,7 @@ mod tests {
     #[test]
     fn paired_head_required_for_reads() -> Result<(), JsError> {
         let (mut session_a, signer) = session()?;
+        assert_eq!(session_a.vault_id()?.len(), 32);
         let (state, key) = session_a.vault.active_key()?;
         let mut objects = SnapshotObjects::new();
         // Rebind the native fixture to the ephemeral test vault and its signer.
@@ -183,6 +189,7 @@ mod tests {
         assert!(session_a.restore_snapshot(&objects, &head, "file").is_err());
         session_a.verify_history(&mut objects, &head, Some(2.0))?;
         session_a.lock();
+        assert!(session_a.vault_id().is_err());
         assert!(session_a.restore_snapshot(&objects, &head, "file").is_err());
         assert!(session_a.verify_history(&mut objects, &head, None).is_err());
         Ok(())
