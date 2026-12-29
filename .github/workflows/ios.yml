@@ -53,6 +53,19 @@ jobs:
           if [[ -n "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" ]]; then
             LC_ALL=C grep -aFq -- "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" build/macos/Build/Products/Release/cryptofile.app/Contents/MacOS/cryptofile
           fi
+      - name: Archive the macOS preview with its framework symlinks
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview/windows-desktop'
+        run: |
+          app=client/build/macos/Build/Products/Release/cryptofile.app
+          test -x "$app/Contents/MacOS/cryptofile"
+          ditto -c -k --keepParent --sequesterRsrc "$app" "$RUNNER_TEMP/cryptofile-macos.zip"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview/windows-desktop'
+        with:
+          name: cryptofile-macos-preview
+          path: ${{ runner.temp }}/cryptofile-macos.zip
+          if-no-files-found: error
+          retention-days: 7
       - name: Verify physical security key PRF requests on iOS 26.4 or later
         working-directory: client
         run: |
