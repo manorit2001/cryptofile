@@ -49,7 +49,28 @@ jobs:
             echo 'Invalid publisher macOS OAuth client ID' >&2
             exit 1
           fi
-          flutter build macos --release --no-pub
+          flutter build macos --release --no-pub --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
           if [[ -n "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" ]]; then
             LC_ALL=C grep -aFq -- "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" build/macos/Build/Products/Release/cryptofile.app/Contents/MacOS/cryptofile
           fi
+      - name: Verify physical security key PRF requests on iOS 26.4 or later
+        working-directory: client
+        run: |
+          rustup target add aarch64-apple-ios-sim x86_64-apple-ios
+          xcrun swift - <<'SWIFT'
+          #if !compiler(>=6.3)
+          #error("Security key PRF tests require Swift 6.3 or later")
+          #endif
+          SWIFT
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          candidates = [(tuple(map(int, runtime.split(".iOS-")[1].split("-"))), d["udid"])
+                        for runtime, phones in devices.items() if ".iOS-" in runtime
+                        for d in phones if d["name"].startswith("iPhone")]
+          version, device = max(candidates)
+          if version < (26, 4): sys.exit("Security key PRF tests require iOS 26.4 or later")
+          print(device)')
+          flutter build ios --simulator --debug --config-only --no-pub --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+          xcodebuild test -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+            -destination "platform=iOS Simulator,id=$device" -only-testing:RunnerTests
