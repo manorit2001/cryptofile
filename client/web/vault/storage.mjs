@@ -18,6 +18,19 @@ function checkSize(size) {
   if (size < overhead || size > maxObject) throw new RangeError('Invalid encrypted object size');
 }
 
+function encryptedBatch(objects, limit) {
+  if (!(objects instanceof Map) || !objects.size || objects.size > limit) throw new RangeError('Invalid batch');
+  const pending = new Map();
+  for (const [id, bytes] of objects) {
+    objectKey(id);
+    if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected encrypted bytes');
+    checkSize(bytes.byteLength);
+    // Snapshot before yielding: neither the producer nor verifier can change what we commit.
+    pending.set(id, new Blob([bytes]));
+  }
+  return pending;
+}
+
 function result(request) {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
@@ -59,15 +72,7 @@ export async function openVaultStorage(verify) {
     vaultKey(vaultId);
     if (expected !== null) objectKey(expected);
     objectKey(checkpoint);
-    if (!(objects instanceof Map) || objects.size > maxObjects) throw new RangeError('Invalid batch');
-    const pending = new Map();
-    for (const [id, bytes] of objects) {
-      objectKey(id);
-      if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected encrypted bytes');
-      checkSize(bytes.byteLength);
-      // Snapshot before yielding: neither the producer nor verifier can change what we commit.
-      pending.set(id, new Blob([bytes]));
-    }
+    const pending = encryptedBatch(objects, maxObjects);
     if (!pending.has(checkpoint)) throw new Error('Missing checkpoint object');
     const verified = await verify({
       vaultId, expected, checkpoint, ids: [...pending.keys()],
@@ -147,12 +152,65 @@ export async function openVaultStorage(verify) {
     }
   }
 
-  async function reopenHistory(core, vaultId, unlock, signal) {
-    const record = await result(db.transaction('checkpoints').objectStore('checkpoints').get(vaultKey(vaultId)));
+  function pairedHead(record) {
     if (!record || !(record.inventory instanceof Set) || !Array.isArray(record.ids) || record.ids.length > 4096 ||
         !Number.isSafeInteger(record.generation) || !(record.header instanceof Uint8Array) ||
         record.header.length > 24576) throw new Error('Invalid checkpoint');
-    const head = objectKey(record.head);
+    return objectKey(record.head);
+  }
+
+  // Rust has already restored this file and authenticated its ciphertext IDs.
+  async function cacheFile(vaultId, head, encrypted, signal) {
+    signal.throwIfAborted();
+    vaultKey(vaultId);
+    objectKey(head);
+    const pending = encryptedBatch(encrypted, maxObjects - 1);
+    const ids = [...pending.keys()];
+    // Blob reads can outlive a transaction. Compare repeats outside it and
+    // use add for new IDs so a racing writer can never be overwritten.
+    for (const [id, blob] of pending) {
+      const existing = await read(vaultId, id);
+      signal.throwIfAborted();
+      if (!existing) continue;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      if (existing.length !== bytes.length || existing.some((byte, i) => byte !== bytes[i])) {
+        throw new Error('Encrypted object collision');
+      }
+      pending.delete(id);
+    }
+    signal.throwIfAborted();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(['checkpoints', 'objects'], 'readwrite', { durability: 'strict' });
+      const abort = () => tx.abort();
+      signal.addEventListener('abort', abort, { once: true });
+      let failure;
+      tx.onabort = tx.oncomplete = event => {
+        signal.removeEventListener('abort', abort);
+        if (event.type === 'abort') reject(signal.reason ?? failure ?? tx.error);
+        else resolve();
+      };
+      const current = tx.objectStore('checkpoints').get(vaultId);
+      current.onsuccess = () => {
+        try {
+          const record = current.result;
+          if (pairedHead(record) !== head) throw new Error('Stale checkpoint');
+          for (const id of ids) {
+            if (!record.inventory.has(id)) throw new Error('Missing object in signed inventory');
+            if (id === head || record.ids.includes(id)) throw new Error('Reserved snapshot ID');
+          }
+          const store = tx.objectStore('objects');
+          for (const [id, blob] of pending) store.add(blob, [vaultId, id]);
+        } catch (error) {
+          failure = error;
+          tx.abort();
+        }
+      };
+    });
+  }
+
+  async function reopenHistory(core, vaultId, unlock, signal) {
+    const record = await result(db.transaction('checkpoints').objectStore('checkpoints').get(vaultKey(vaultId)));
+    const head = pairedHead(record);
     signal.throwIfAborted();
     const session = await unlock(record.header);
     let objects;
@@ -200,5 +258,5 @@ export async function openVaultStorage(verify) {
     return (await result(store.getAllKeys())).map(vaultKey);
   }
 
-  return { checkpoint, read, publish, pairedVaults, installHistory, reopenHistory, acceptCounter, close: () => db.close() };
+  return { checkpoint, read, publish, cacheFile, pairedVaults, installHistory, reopenHistory, acceptCounter, close: () => db.close() };
 }
