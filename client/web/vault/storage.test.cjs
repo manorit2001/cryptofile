@@ -104,10 +104,12 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
     await restored.acceptCounter('example.com', 'primary', 1);
     const paired = 'f'.repeat(32);
     const controller = new AbortController();
+    const branch = '8'.repeat(64);
+    const remote = '9'.repeat(64);
     const core = { SnapshotObjects: class {
       ids = [];
       add(data) {
-        const id = [null, a, b, c, d, extra][data[0]];
+        const id = [null, a, b, c, d, extra, null, null, branch, remote][data[0]];
         this.ids.push(id);
         return id;
       }
@@ -119,6 +121,10 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
       return {
         vault_id: () => paired, dispose: () => disposed++,
         verify_history(objects, head, generation) {
+          if (head === remote) {
+            check(generation === 5 && objects.ids.join() === [a, b, extra, branch, remote].join(), 'wrong remote history');
+            return JSON.stringify([{ snapshot: head, generation }]);
+          }
           if (head === extra) {
             check(generation === 3 && objects.ids.join() === [a, b, extra].join(), 'wrong history');
             return JSON.stringify([{ snapshot: head, generation }]);
@@ -135,6 +141,8 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
     await rejects(install(a), /Wrong pin/);
     check(await restored.checkpoint(paired) === null, 'failed pairing was committed');
     const installed = await install(b);
+    check(installed.header instanceof Uint8Array && installed.header[0] === 42 &&
+      installed.snapshotIds.join() === [a, b].join(), 'missing installed history metadata');
     installed.session.dispose();
     installed.objects.free();
     await rejects(install(b), /Constraint/);
@@ -232,13 +240,40 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
       'lost or mutated ciphertext');
     advanced.session.dispose();
     advanced.objects.free();
+    const additions = new Map([[branch, bytes(8)], [remote, bytes(9)]]);
+    const inventory = new Set([...advanced.inventory, branch, remote, losing]);
+    const pull = (signal = controller.signal, ids = inventory, objects = additions, generation = 5) =>
+      second.commitRemote(paired, extra, remote, generation, objects, ids, signal);
+    await rejects(pull(undefined, undefined, additions, 3), /generation/);
+    await rejects(pull(undefined, new Set([branch, remote])), /inventory/);
+    await rejects(pull(undefined, new Set([...advanced.inventory, remote])), /inventory/);
+    await rejects(pull(undefined, inventory, new Map([...additions, [c, bytes(3)]])), /collision/);
+    await historySize(32 * 1024 * 1024 - 54);
+    await rejects(pull(), /History too large/);
+    await historySize(undefined);
+    await abortAfterAdd(pull);
+    check(await fresh.checkpoint(paired) === extra && !await fresh.read(paired, branch) &&
+      !await fresh.read(paired, remote), 'partial remote history committed');
+    const retry = pull();
+    additions.get(branch).fill(0);
+    inventory.clear();
+    await retry;
+    await rejects(fresh.commitRemote(paired, extra, losing, 4, new Map([[losing, bytes(7)]]),
+      new Set([...advanced.inventory, losing]), controller.signal), /Stale checkpoint/);
+    check(!await fresh.read(paired, losing), 'stale pull leaked');
+    const synced = await reopen();
+    check(synced.header instanceof Uint8Array && synced.header[0] === 42 && synced.permissionId === 'account' &&
+      synced.snapshotIds.join() === [a, b, extra, branch, remote].join() && synced.inventory.has(losing) &&
+      (await fresh.read(paired, c))[0] === 3, 'lost remote metadata or cached file');
+    synced.session.dispose();
+    synced.objects.free();
     second.close();
     const tx = raw.transaction('objects', 'readwrite');
     tx.objectStore('objects').put(new Blob([bytes(2)]), [paired, a]);
     await new Promise(resolve => { tx.oncomplete = resolve; });
     raw.close();
     await rejects(reopen(), /Invalid snapshot/);
-    check(disposed === 6, 'unlocked session leaked');
+    check(disposed === 7, 'unlocked session leaked');
     fresh.close();
   });
 });

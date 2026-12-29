@@ -19,13 +19,15 @@ function checkSize(size) {
   if (size < overhead || size > maxObject) throw new RangeError('Invalid encrypted object size');
 }
 
-function encryptedBatch(objects, limit) {
+function encryptedBatch(objects, limit, remaining = Infinity) {
   if (!(objects instanceof Map) || !objects.size || objects.size > limit) throw new RangeError('Invalid batch');
   const pending = new Map();
   for (const [id, bytes] of objects) {
     objectKey(id);
     if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected encrypted bytes');
     checkSize(bytes.byteLength);
+    remaining -= bytes.byteLength;
+    if (remaining < 0) throw new RangeError('History too large');
     // Snapshot before yielding: neither the producer nor verifier can change what we commit.
     pending.set(id, new Blob([bytes]));
   }
@@ -147,7 +149,7 @@ export async function openVaultStorage(verify) {
         for (const [id, blob] of pending) store.add(blob, [vaultId, id]);
       });
       signal.throwIfAborted();
-      return { session, objects: staged, history, head, permissionId, inventory };
+      return { session, objects: staged, history, head, header, snapshotIds: record.ids, permissionId, inventory };
     } catch (error) {
       staged?.free();
       session.dispose();
@@ -191,31 +193,52 @@ export async function openVaultStorage(verify) {
 
   // Only for a revision produced and verified by Rust, including its signed head.
   async function commitRevision(vaultId, expectedHead, head, generation, encrypted, signal) {
+    return appendHistory(vaultId, expectedHead, head, generation, encrypted, signal, null);
+  }
+
+  // Rust verified the remote history, including any merged branches, and its inventory.
+  async function commitRemote(vaultId, expectedHead, head, generation, encrypted, inventory, signal) {
+    signal.throwIfAborted();
+    if (!(inventory instanceof Set)) throw new TypeError('Invalid inventory');
+    for (const id of inventory) objectKey(id);
+    return appendHistory(vaultId, expectedHead, head, generation, encrypted, signal, new Set(inventory));
+  }
+
+  function appendHistory(vaultId, expectedHead, head, generation, encrypted, signal, inventory) {
     signal.throwIfAborted();
     vaultKey(vaultId);
     objectKey(expectedHead);
     objectKey(head);
-    const pending = encryptedBatch(encrypted, maxObjects);
+    const pending = inventory ? encryptedBatch(encrypted, 4096, maxHistoryBytes) : encryptedBatch(encrypted, maxObjects);
     if (!pending.has(head)) throw new Error('Missing checkpoint object');
     return writePaired(vaultId, expectedHead, pending, signal, async (record, store, heads) => {
-      if (!Number.isSafeInteger(generation) || generation !== record.generation + 1) {
+      if (!Number.isSafeInteger(generation) ||
+          (inventory ? generation <= record.generation : generation !== record.generation + 1)) {
         throw new Error('Invalid generation');
       }
-      if (record.ids.length >= 4096) throw new RangeError('History too large');
+      const snapshots = inventory ? [...pending.keys()] : [head];
+      if (record.ids.length + snapshots.length > 4096) throw new RangeError('History too large');
       for (const id of pending.keys()) {
         if (record.inventory.has(id)) throw new Error('Encrypted object collision');
-        record.inventory.add(id);
+      }
+      if (inventory) {
+        for (const id of [...record.ids, ...snapshots]) {
+          if (!inventory.has(id)) throw new Error('Missing snapshot in signed inventory');
+        }
+        record.inventory = inventory;
+      } else {
+        for (const id of pending.keys()) record.inventory.add(id);
       }
       // Older pairings predate the byte count. Only await requests on this transaction.
       if (record.historyBytes === undefined) {
-        const snapshots = await Promise.all(record.ids.map(id => result(store.get([vaultId, objectKey(id)]))));
-        record.historyBytes = snapshots.reduce((size, blob) => size + blob.size, 0);
+        const blobs = await Promise.all(record.ids.map(id => result(store.get([vaultId, objectKey(id)]))));
+        record.historyBytes = blobs.reduce((size, blob) => size + blob.size, 0);
       }
-      const historyBytes = record.historyBytes + pending.get(head).size;
+      const historyBytes = snapshots.reduce((size, id) => size + pending.get(id).size, record.historyBytes);
       if (!Number.isSafeInteger(historyBytes) || record.historyBytes < 0 || historyBytes > maxHistoryBytes) {
         throw new RangeError('History too large');
       }
-      record.ids.push(head);
+      record.ids.push(...snapshots);
       heads.put({ ...record, head, generation, historyBytes }, vaultId);
     });
   }
@@ -265,7 +288,8 @@ export async function openVaultStorage(verify) {
       }
       signal.throwIfAborted();
       const history = JSON.parse(session.verify_history(objects, head, record.generation));
-      return { session, objects, history, head, permissionId: record.permissionId, inventory: record.inventory };
+      return { session, objects, history, head, header: record.header, snapshotIds: record.ids,
+        permissionId: record.permissionId, inventory: record.inventory };
     } catch (error) {
       objects?.free();
       session.dispose();
@@ -299,5 +323,5 @@ export async function openVaultStorage(verify) {
     return (await result(store.getAllKeys())).map(vaultKey);
   }
 
-  return { checkpoint, read, publish, cacheFile, commitRevision, pairedVaults, installHistory, reopenHistory, acceptCounter, close: () => db.close() };
+  return { checkpoint, read, publish, cacheFile, commitRevision, commitRemote, pairedVaults, installHistory, reopenHistory, acceptCounter, close: () => db.close() };
 }
