@@ -115,6 +115,31 @@ do not claim Apple association support until verification succeeds. If the CDN
 cannot serve the correct association, use hosting that serves the exact origin
 path appropriately over HTTPS without a redirect.
 
+## Physical key interoperability
+
+The same physical key can hold several independent credentials. Test the same
+credential ID, RP ID, user verification and PRF input across clients. A second
+registration on the same key does not demonstrate interoperability.
+
+- **Linux:** the existing direct adapter uses `com.manorit.cryptofile`, a raw
+  salt and a 64-byte ES256 public key. Browser passkey slots use a DNS RP,
+  WebAuthn PRF inputs and a 65-byte uncompressed public key. Preserve both
+  formats. [WebAuthn PRF](https://www.w3.org/TR/webauthn-3/#prf-extension)
+  specifies a domain-separated salt and the user-verified `hmac-secret` result.
+  [libfido2](https://developers.yubico.com/libfido2/Manuals/fido_assert_set_hmac_salt.html)
+  exposes the required request controls. A native adapter for the shared RP
+  still needs credential, challenge, signature, counter and RP checks plus a
+  physical cross-client unlock test. A hosted relay is not a prerequisite of
+  the CTAP2 extension.
+- **Apple:** `client/apple/PasskeyAdapter.swift` requests the
+  [platform provider](https://developer.apple.com/documentation/authenticationservices/asauthorizationplatformpublickeycredentialprovider)
+  for iCloud Keychain. Apple documents a separate
+  [physical security key provider](https://developer.apple.com/documentation/authenticationservices/asauthorizationsecuritykeypublickeycredentialprovider)
+  with PRF support for [registration](https://developer.apple.com/documentation/authenticationservices/asauthorizationsecuritykeypublickeycredentialregistrationrequest/prf-964zl)
+  and [assertion](https://developer.apple.com/documentation/authenticationservices/asauthorizationsecuritykeypublickeycredentialassertionrequest/prf-7pp6b)
+  starting in iOS and macOS 26.4. Platform passkey support on older OS versions
+  does not establish physical YubiKey PRF support.
+
 ## Linux browser development
 
 Run from the repository root with a desktop browser and `xdg-open`:
