@@ -1,6 +1,6 @@
 // Install before navigation. Only the synthetic localhost credential is accepted.
-export async function installPasskey(page, { credential }) {
-  await page.addInitScript(({ id, pkcs8, prf, salt }) => {
+export async function installPasskey(page, { credential, backupCredential }) {
+  await page.addInitScript(credentials => {
     if (location.hostname !== 'localhost' || window !== window.top) return;
     const encode = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
       .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
@@ -13,12 +13,14 @@ export async function installPasskey(page, { credential }) {
       const data = bytes[0] & 128 ? [0, ...bytes] : bytes;
       return [2, data.length, ...data];
     }
-    const key = crypto.subtle.importKey('pkcs8', decode(pkcs8), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
     Object.defineProperty(PublicKeyCredential, 'getClientCapabilities', {
       value: async () => ({ 'extension:prf': true }), configurable: true,
     });
     Object.defineProperty(navigator.credentials, 'get', { configurable: true, async value({ publicKey, signal }) {
       signal?.throwIfAborted();
+      const requested = encode(publicKey.allowCredentials[0].id);
+      const { id, pkcs8, prf, salt } = credentials.find(item => item.id === requested);
+      const key = crypto.subtle.importKey('pkcs8', decode(pkcs8), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
       if (publicKey.rpId !== 'localhost' || publicKey.userVerification !== 'required' ||
           publicKey.allowCredentials.length !== 1 || encode(publicKey.allowCredentials[0].id) !== id ||
           encode(publicKey.extensions.prf.eval.first) !== salt || publicKey.challenge.byteLength !== 32) {
@@ -45,5 +47,5 @@ export async function installPasskey(page, { credential }) {
         }, clientExtensionResults: { prf: { results: { first: prf } } } }),
       };
     } });
-  }, credential);
+  }, [credential, backupCredential].filter(Boolean));
 }

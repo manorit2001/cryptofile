@@ -272,9 +272,19 @@ export async function openVaultStorage(verify) {
     });
   }
 
-  async function reopenHistory(core, vaultId, unlock, signal) {
+  async function pairedRecord(vaultId) {
     const record = await result(db.transaction('checkpoints').objectStore('checkpoints').get(vaultKey(vaultId)));
-    const head = pairedHead(record);
+    pairedHead(record);
+    return record;
+  }
+
+  async function pairedHeader(vaultId) {
+    return (await pairedRecord(vaultId)).header;
+  }
+
+  async function reopenHistory(core, vaultId, unlock, signal) {
+    const record = await pairedRecord(vaultId);
+    const head = record.head;
     signal.throwIfAborted();
     const session = await unlock(record.header);
     let objects;
@@ -323,5 +333,5 @@ export async function openVaultStorage(verify) {
     return (await result(store.getAllKeys())).map(vaultKey);
   }
 
-  return { checkpoint, read, publish, cacheFile, commitRevision, commitRemote, pairedVaults, installHistory, reopenHistory, acceptCounter, close: () => db.close() };
+  return { checkpoint, read, publish, cacheFile, commitRevision, commitRemote, pairedVaults, pairedHeader, installHistory, reopenHistory, acceptCounter, close: () => db.close() };
 }

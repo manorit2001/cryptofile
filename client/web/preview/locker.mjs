@@ -21,7 +21,7 @@ function show(page, text) {
 }
 function idle() {
   clearTimeout(timer);
-  if (session || setup || active || incoming || vaults?.active()) timer = setTimeout(lock, 300000);
+  if (session || setup || active || incoming || vaults?.active() || $('paired-list').querySelector('input:focus, details[open]')) timer = setTimeout(lock, 300000);
 }
 function lock() {
   vaults?.lock();

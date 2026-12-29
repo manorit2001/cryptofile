@@ -4,7 +4,7 @@ import { connectDrive } from './drive.mjs';
 import { openDownloads } from './download.mjs';
 import { joinVault } from './pairing.mjs';
 import { openVaultStorage } from './storage.mjs';
-import { unlockVault } from './unlock.mjs';
+import { recoverVault, unlockVault, verifyBackup } from './unlock.mjs';
 
 export async function setupVaults({ $, run, show, message, lock, download }) {
   await init();
@@ -15,7 +15,8 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     localProxy: true, signal, vaultId, permissionId,
     bindAccount: () => confirm('Use the connected Google Drive account for this pairing?'),
   });
-  const unlock = (signal, writer = false) => header => unlockVault(core, storage, header, signal, false, writer);
+  const unlock = (signal, writer = false, evidence) => header =>
+    unlockVault(core, storage, header, signal, false, writer, evidence);
 
   async function checkpoint(action, { session, head }, signal, next) {
     const response = await fetch('/vault/checkpoint', {
@@ -37,7 +38,10 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       signal.throwIfAborted();
       // Finish only accepts the exact reserved head or an already committed one.
       await checkpoint(paired ? 'pair' : 'finish', opened, signal);
-      if (current === opened) $('edit-vault').hidden = false;
+      if (current === opened) {
+        $('drill-proof').hidden = !core.has_backup(opened.header);
+        $('edit-vault').hidden = false;
+      }
     } catch {
       if (!signal.aborted && current === opened) message('Read-only snapshot. Local writer checkpoint unavailable.');
     }
@@ -48,8 +52,9 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     current?.objects.free();
     current?.session.dispose();
     controller = join = account = current = undefined;
-    $('edit-vault').hidden = $('local-edits').hidden = true;
+    $('drill-proof').hidden = $('edit-vault').hidden = $('local-edits').hidden = true;
     $('vault-import').value = '';
+    for (const details of $('paired-list').querySelectorAll('details')) details.open = false;
     $('pair-code').textContent = '';
     $('vault-revision').replaceChildren();
     $('vault-files').replaceChildren();
@@ -71,18 +76,51 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
 
   async function list() {
     const ids = await storage.pairedVaults();
-    $('paired-list').replaceChildren(...ids.map(id => {
-      const button = document.createElement('button');
-      button.textContent = `Open vault ${id.slice(0, 8)}`;
-      button.onclick = () => operation(async () => {
-        const { signal } = controller = new AbortController();
-        const opened = await storage.reopenHistory(core, id, unlock(signal), signal);
-        display(opened, signal);
-        await enableWriterOption(opened, signal);
-      }, 'Could not verify the saved vault. Check the enrolled passkey and local storage.');
-      button.disabled = !!controller;
-      return button;
+    const rows = await Promise.all(ids.map(async id => {
+      const row = document.createElement('div');
+      function action(text, mode, input, parent = row) {
+        const button = document.createElement('button');
+        button.textContent = text;
+        button.disabled = !!controller;
+        button.onclick = () => operation(async () => {
+          const { signal } = controller = new AbortController();
+          const secret = input && new TextEncoder().encode(input.value);
+          for (const field of $('paired-list').querySelectorAll('input')) field.value = '';
+          try {
+            const opened = await storage.reopenHistory(core, id, header => secret
+              ? recoverVault(core, header, secret, signal)
+              : unlockVault(core, storage, header, signal, mode === 'backup'), signal);
+            opened.recoveryOnly = mode !== 'primary';
+            display(opened, signal);
+            if (mode === 'primary') await enableWriterOption(opened, signal);
+          } finally {
+            secret?.fill(0);
+          }
+        }, 'Could not verify the saved vault. Check the enrolled credential and local storage.');
+        parent.append(button);
+      }
+      action(`Open vault ${id.slice(0, 8)}`, 'primary');
+      try {
+        const header = await storage.pairedHeader(id);
+        if (core.has_backup(header)) action('Open with backup passkey', 'backup');
+        if (location.hostname === 'localhost' && core.has_recovery(header)) {
+          const details = document.createElement('details');
+          const summary = document.createElement('summary');
+          summary.textContent = 'Use offline recovery key';
+          const input = document.createElement('input');
+          input.type = 'password';
+          input.autocomplete = 'off';
+          input.maxLength = 64;
+          input.setAttribute('aria-label', '64-digit hexadecimal recovery key');
+          details.append(summary, input);
+          details.ontoggle = () => { if (!details.open) input.value = ''; };
+          row.append(details);
+          action('Recover read-only', 'recovery', input, details);
+        }
+      } catch { /* A damaged checkpoint must not hide other vaults. */ }
+      return row;
     }));
+    $('paired-list').replaceChildren(...rows);
   }
 
   $('pair').onclick = () => operation(async () => {
@@ -138,7 +176,21 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     const { signal } = controller;
     const original = current;
     await checkpoint('check', original, signal);
-    const opened = await storage.reopenHistory(core, original.session.vault_id(), unlock(signal, true), signal);
+    let evidence, opened;
+    if (core.has_backup(original.header)) {
+      const [file] = $('drill-receipt').files;
+      const files = Array.from($('drill-copy').files);
+      if (!files.length || file?.size !== 64) return message('Select the native backup folder and its matching vault receipt.', true);
+      $('drill-receipt').value = $('drill-copy').value = '';
+      const receipt = new Uint8Array(await file.arrayBuffer());
+      const drill = await verifyBackup(core, storage, original.header, files, signal);
+      evidence = { receipt, drill };
+    }
+    try {
+      opened = await storage.reopenHistory(core, original.session.vault_id(), unlock(signal, true, evidence), signal);
+    } finally {
+      if (evidence?.drill) evidence.drill.free();
+    }
     try {
       if (original.head !== opened.head || original.session.header_id() !== opened.session.header_id()) throw Error();
       await checkpoint('check', opened, signal);
@@ -216,7 +268,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       return;
     }
     current = opened;
-    $('edit-vault').hidden = true;
+    $('drill-proof').hidden = $('edit-vault').hidden = true;
     $('vault-history').hidden = opened.history.length < 2;
     $('vault-revision').replaceChildren(...opened.history.map(({ generation, changed }, index) =>
       new Option(`${index ? '' : 'Latest · '}${generation} · ${changed}`, String(index))));
@@ -239,12 +291,14 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       const button = document.createElement('button');
       button.textContent = 'Download';
       button.onclick = () => operation(() => restore(opened, signal, name),
-        'Download failed. Reconnect the original Drive account and check the file is still available.');
+        opened.recoveryOnly ? 'Recovery requires a verified copy saved offline in this browser.' :
+          'Download failed. Reconnect the original Drive account and check the file is still available.');
       const save = document.createElement('button');
       save.textContent = 'Save offline';
       save.onclick = () => operation(() => restore(opened, signal, name, true),
         'Could not save the encrypted file. Check Drive access and available browser storage.');
-      row.append(label, button, save);
+      row.append(label, button);
+      if (!opened.recoveryOnly) row.append(save);
       if (opened.writable && index !== 0) {
         const recover = document.createElement('button');
         recover.textContent = 'Restore to latest';
@@ -272,10 +326,11 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       for (const action of row.querySelectorAll('button')) action.disabled = true;
       return row;
     }));
-    show('snapshot', `Verified revision ${generation} · ${files.length} files`);
+    show('snapshot', opened.recoveryOnly ? `Read-only recovery · Saved revision ${generation} · Freshness unknown` :
+      `Verified revision ${generation} · ${files.length} files`);
   }
 
-  async function restore({ session, objects, head, permissionId, inventory }, signal, name, saveOffline = false, recover) {
+  async function restore({ session, objects, head, permissionId, inventory, recoveryOnly }, signal, name, saveOffline = false, recover) {
     const id = session.vault_id();
     const encrypted = saveOffline ? new Map() : null;
     let fetchObject;
@@ -284,6 +339,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       let bytes = await storage.read(id, hash);
       signal.throwIfAborted();
       if (!bytes) {
+        if (recoveryOnly) throw Error();
         fetchObject ??= await openDownloads(await connect(signal, id, permissionId), { head: () => head }, id);
         bytes = await fetchObject(hash);
         encrypted?.set(hash, bytes);

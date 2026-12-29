@@ -65,6 +65,11 @@
       <button class="secondary" id="vault-lock">Lock vault</button>
       <h1>Vault snapshot</h1>
       <p>Save offline keeps an encrypted copy in this browser. Downloads are unencrypted. Enable local edits to sync changes with Drive.</p>
+      <div id="drill-proof" hidden>
+        <p>To edit or sync, verify a separate native backup with the backup passkey, then confirm with the primary passkey.</p>
+        <label>Backup folder<input type="file" id="drill-copy" webkitdirectory multiple></label>
+        <label>Native vault receipt (recovery-verified-v2)<input type="file" id="drill-receipt"></label>
+      </div>
       <button id="edit-vault" hidden>Enable local edits</button>
       <div id="local-edits" hidden>
         <p>Changes stay in this browser until you sync. Clearing site data can erase them. Keep an independent copy.</p>

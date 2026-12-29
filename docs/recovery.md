@@ -5,6 +5,23 @@ Windows hardware vaults need `header-v2` and the complete backup. Use the
 restore with an explicitly provisioned offline key; it cannot unlock a
 hardware-only vault or certify that an offline copy is current.
 
+## Paired browser vaults (localhost development only)
+
+For an already paired vault, choose **Open with backup passkey** or **Use
+offline recovery key**. For the latter, enter the native 64-digit
+hexadecimal key. Both paths are read-only. Only files previously saved in this
+browser can be downloaded. Recovery checks the signed local history; it
+cannot establish whether a newer revision exists. Downloaded copies are
+unencrypted. Lock the vault when finished.
+
+For a vault with two passkeys, editing and Drive sync require a fresh
+check of a separate native backup folder and the matching live vault's
+`recovery-verified-v2` receipt from a successful native drill. Select both,
+verify the backup passkey, then confirm with the primary passkey. The
+browser checks the header, probe, revision history and file contents
+locally. The proof is consumed on this attempt. Backups with redundancy
+layouts or exceeding the browser staging limits require the native app.
+
 ## Legacy recovery-only CLI
 
 Use disposable data and private directories. Build with `cargo build --locked
