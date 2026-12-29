@@ -31,7 +31,7 @@ jobs:
         run: python3 -B -m unittest discover -s scripts -p test_ios_release_validate.py -v
   build:
     needs: validate
-    runs-on: macos-latest
+    runs-on: ${{ github.ref == 'refs/heads/preview/windows-desktop' && 'macos-15-intel' || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
