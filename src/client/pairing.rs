@@ -65,8 +65,10 @@ impl Channel {
         let mut comparison = [0; 12];
         output.fill(&mut comparison);
         let code = comparison
-            .chunks_exact(2)
-            .map(|p| format!("{:02X}{:02X}", p[0], p[1]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[a, b]| format!("{a:02X}{b:02X}"))
             .collect::<Vec<_>>()
             .join(" ");
         Ok(Self {
