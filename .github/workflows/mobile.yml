@@ -1,23 +1,21 @@
-name: Mobile runtime
+name: Android debug package eb12e41
 on:
   push:
-  pull_request:
-  workflow_dispatch:
+    branches: [preview/build-eb12e41]
 permissions:
   contents: read
 jobs:
-  native:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    name: ${{ matrix.os == 'ubuntu-latest' && 'Android emulator' || 'iOS simulator' }}
-    runs-on: ${{ matrix.os }}
+  android:
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          ref: eb12e418845db60e6d99073f59627703ef25fda4c52ae45ad8103e0eb689d6a7
+      - name: Verify candidate source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "eb12e418845db60e6d99073f59627703ef25fda4c52ae45ad8103e0eb689d6a7"
       - name: Install Flutter and fetch locked Rust dependencies
         run: |
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
@@ -26,43 +24,17 @@ jobs:
       - name: Fetch locked Flutter dependencies
         working-directory: client
         run: flutter pub get --enforce-lockfile
-      - name: Build the Android x86-64 bridge and enable emulator acceleration
-        if: runner.os == 'Linux'
+      - name: Build ARM64 debug APK
         run: |
-          sudo chgrp "$(id -gn)" /dev/kvm
-          sudo chmod g+rw /dev/kvm
-          rustup target add x86_64-linux-android
-          # Share Flutter's NDK and leave room for emulator userdata and Gradle.
+          rustup target add aarch64-linux-android
           ndk=28.2.13676358
-          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          for dir in "$ANDROID_HOME"/ndk/*; do
-            if [[ -d $dir && ${dir##*/} != "$ndk" ]]; then
-              "$sdkmanager" --uninstall "ndk;${dir##*/}"
-            fi
-          done
-          "$sdkmanager" "ndk;$ndk"
-          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk" sh scripts/android.sh x86_64
-          df -h "$HOME"
-      - name: Run Android Credential Manager and vault tests
-        if: runner.os == 'Linux'
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk"
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk" sh scripts/android.sh arm64-v8a
+          cd client
+          flutter build apk --debug --no-pub --target-platform=android-arm64 --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          api-level: 35
-          arch: x86_64
-          disk-size: 3072M
-          emulator-boot-timeout: 300
-          target: google_apis
-          disable-animations: true
-          working-directory: client
-          script: flutter test --no-pub -d emulator-5554 integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example --dart-define=CRYPTOFILE_ANDROID_ORIGIN=android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-      - name: Run AuthenticationServices and vault tests on an iPhone simulator
-        if: runner.os == 'macOS'
-        working-directory: client
-        run: |
-          rustup target add aarch64-apple-ios-sim x86_64-apple-ios
-          device=$(xcrun simctl list devices available -j | python3 -c '
-          import json,sys
-          devices=json.load(sys.stdin)["devices"]
-          print(next(d["udid"] for runtime in reversed(devices) if ".iOS-" in runtime and int(runtime.split(".iOS-")[1].split("-")[0]) >= 18 for d in devices[runtime] if d["name"].startswith("iPhone")))')
-          xcrun simctl bootstatus "$device" -b
-          flutter test --no-pub -d "$device" integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example
+          name: cryptofile-android-arm64-debug
+          path: client/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7

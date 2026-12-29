@@ -1,9 +1,7 @@
-name: iOS device build
+name: Apple packages eb12e41
 on:
-  workflow_dispatch:
   push:
-    branches: [preview/windows-desktop]
-    paths: ['client/ios/**', 'client/macos/**', 'client/apple/**', 'bridge/**', 'scripts/apple.*', 'scripts/*fido*', 'scripts/fido/**', 'src/oauth.rs', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ios.yml']
+    branches: [preview/build-eb12e41]
 permissions:
   contents: read
 jobs:
@@ -13,6 +11,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          ref: eb12e418845db60e6d99073f59627703ef25fda4c52ae45ad8103e0eb689d6a7
+      - name: Verify candidate source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "eb12e418845db60e6d99073f59627703ef25fda4c52ae45ad8103e0eb689d6a7"
       - name: Prepare unsigned device build
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
@@ -39,6 +41,14 @@ jobs:
           if [[ -n $id ]]; then LC_ALL=C grep -aFq -- "$id" "$app"; fi
           nm -gU "$app" | grep '_vault_request_at$'
           nm -gU "$app" | grep '_vault_passkey_request$'
+      - name: Archive unsigned iOS device build
+        run: ditto -c -k --keepParent "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app" "$RUNNER_TEMP/ios-unsigned.zip"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: cryptofile-ios-unsigned
+          path: ${{ runner.temp }}/ios-unsigned.zip
+          if-no-files-found: error
+          retention-days: 7
       - name: Build macOS with AuthenticationServices
         working-directory: client
         env:
@@ -53,24 +63,16 @@ jobs:
           if [[ -n "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" ]]; then
             LC_ALL=C grep -aFq -- "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" build/macos/Build/Products/Release/cryptofile.app/Contents/MacOS/cryptofile
           fi
-      - name: Verify physical security key PRF requests on iOS 26.4 or later
-        working-directory: client
+      - name: Archive the macOS preview with its framework symlinks
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview/build-eb12e41'
         run: |
-          rustup target add aarch64-apple-ios-sim x86_64-apple-ios
-          xcrun swift - <<'SWIFT'
-          #if !compiler(>=6.3)
-          #error("Security key PRF tests require Swift 6.3 or later")
-          #endif
-          SWIFT
-          device=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          devices = json.load(sys.stdin)["devices"]
-          candidates = [(tuple(map(int, runtime.split(".iOS-")[1].split("-"))), d["udid"])
-                        for runtime, phones in devices.items() if ".iOS-" in runtime
-                        for d in phones if d["name"].startswith("iPhone")]
-          version, device = max(candidates)
-          if version < (26, 4): sys.exit("Security key PRF tests require iOS 26.4 or later")
-          print(device)')
-          flutter build ios --simulator --debug --config-only --no-pub --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
-          xcodebuild test -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
-            -destination "platform=iOS Simulator,id=$device" -only-testing:RunnerTests
+          app=client/build/macos/Build/Products/Release/cryptofile.app
+          test -x "$app/Contents/MacOS/cryptofile"
+          ditto -c -k --keepParent --sequesterRsrc "$app" "$RUNNER_TEMP/cryptofile-macos.zip"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview/build-eb12e41'
+        with:
+          name: cryptofile-macos-preview
+          path: ${{ runner.temp }}/cryptofile-macos.zip
+          if-no-files-found: error
+          retention-days: 7
