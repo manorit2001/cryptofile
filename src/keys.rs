@@ -14,6 +14,7 @@ use web_time::Instant;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
+pub(crate) const HEADER_LIMIT: usize = 24576;
 type Key = [u8; 32];
 pub type Secret = Zeroizing<Key>;
 const IDLE: Duration = Duration::from_secs(300);

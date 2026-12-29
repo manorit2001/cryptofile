@@ -2,35 +2,7 @@
 use super::{sync::sync_error, *};
 use crate::sync::{Drive, Queue};
 
-const MAGIC: &[u8; 8] = b"CFPAIR01";
-const PREFIX_LEN: usize = MAGIC.len() + 3 * 32;
-const MAX_PACKAGE: usize = 64 * 1024;
-
-struct Package<'a> {
-    header: &'a [u8],
-    head: ObjectId,
-    announcement: ObjectId,
-}
-
-impl<'a> Package<'a> {
-    fn parse(bytes: &'a [u8]) -> io::Result<Self> {
-        if !(PREFIX_LEN + 1..MAX_PACKAGE).contains(&bytes.len()) || !bytes.starts_with(MAGIC) {
-            return Err(invalid());
-        }
-        let (pins, header) = bytes.split_at(PREFIX_LEN);
-        let [header_pin, head, announcement] = pins[MAGIC.len()..].as_chunks::<32>().0 else {
-            return Err(invalid());
-        };
-        if header.len() > HEADER_LIMIT || blake3::hash(header).as_bytes() != header_pin {
-            return Err(invalid());
-        }
-        Ok(Self {
-            header,
-            head: ObjectId(*head),
-            announcement: ObjectId(*announcement),
-        })
-    }
-}
+use crate::pairing_channel::{Package, MAGIC, MAX_PACKAGE, PREFIX_LEN};
 
 impl Repository {
     pub(crate) fn pairing_drive(&self, token: &str) -> Drive {

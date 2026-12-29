@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     keys::{random, PrfMode},
-    pairing_channel::{label, Channel},
+    pairing_channel::{label, offer_key, Channel, TTL},
     repository::Authenticator,
     sync::Drive,
 };
@@ -12,11 +12,10 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
-const TTL: Duration = Duration::from_secs(600);
 static STATE: Mutex<Option<Pair>> = Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 struct Pair {
@@ -99,13 +98,7 @@ fn join(
     let time = now()?;
     let public = offers
         .iter()
-        .find_map(|bytes| {
-            let (date, key) = bytes.split_at_checked(8)?;
-            let issued = u64::from_be_bytes(date.try_into().ok()?);
-            (issued <= time.saturating_add(60) && time.saturating_sub(issued) < TTL.as_secs())
-                .then(|| key.try_into().ok())
-                .flatten()
-        })
+        .find_map(|bytes| offer_key(bytes, time))
         .ok_or_else(invalid)?;
     let secret = StaticSecret::from(random::<32>()?);
     let reply = PublicKey::from(&secret);
