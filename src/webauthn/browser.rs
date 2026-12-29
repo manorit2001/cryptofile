@@ -29,6 +29,38 @@ fn expected_rp(origin: &str) -> Result<&'static str, JsError> {
     Err(failed())
 }
 
+/// Select a signed wrapped header from Drive's digest-to-bytes map.
+#[wasm_bindgen]
+pub fn select_drive_header(vault_id: &str, headers: &js_sys::Map) -> Result<Vec<u8>, JsError> {
+    let invalid = || JsError::new("Invalid Drive header selection");
+    if vault_id.len() != 32
+        || !vault_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        || headers.size() as usize > HardwareHeader::DRIVE_LIMIT
+    {
+        return Err(invalid());
+    }
+    let vault = u128::from_str_radix(vault_id, 16)
+        .map_err(|_| invalid())?
+        .to_be_bytes();
+    let mut candidates = Vec::new();
+    for key in headers.keys() {
+        let key = key.map_err(|_| invalid())?;
+        let value = headers.get(&key);
+        let bytes = value.dyn_ref::<js_sys::Uint8Array>().ok_or_else(invalid)?;
+        if bytes.length() as usize > HEADER_LIMIT {
+            return Err(invalid());
+        }
+        let bytes = bytes.to_vec();
+        if key != blake3::hash(&bytes).to_hex().as_str() {
+            return Err(invalid());
+        }
+        candidates.push((HardwareHeader::decode(&bytes)?, bytes));
+    }
+    Ok(HardwareHeader::select_drive(&vault, candidates)?)
+}
+
 #[wasm_bindgen]
 pub fn has_backup(header: &[u8]) -> Result<bool, JsError> {
     Ok(HardwareHeader::decode(header)?.backup.is_some())
@@ -322,6 +354,91 @@ mod tests {
         .encode(&signer)
         .unwrap();
         (bytes, signer)
+    }
+
+    fn drive_headers(headers: &[&[u8]]) -> js_sys::Map {
+        let map = js_sys::Map::new();
+        for &bytes in headers {
+            let key = blake3::hash(bytes).to_hex();
+            map.set(&key.as_str().into(), &js_sys::Uint8Array::from(bytes));
+        }
+        map
+    }
+
+    #[test]
+    fn drive_selection_accepts_enrollment_and_rotation() -> Result<(), JsError> {
+        let (backup, signer) = signed_header(&[4; 65], RP, PrfMode::Passkey, true);
+        let mut h = HardwareHeader::decode(&backup)?;
+        let state = h.header.state;
+        let id = format!("{:032x}", u128::from_be_bytes(state.id));
+        let unlock = || {
+            h.primary
+                .slot
+                .unlock_prf(state.admin, RP, &mut Fixture(PrfMode::Passkey))
+        };
+        h.recovery = Some(unlock()?.add_recovery()?.0);
+        let recovery = h.encode(&signer)?;
+        h.header = unlock()?.rotated_header(&h.header, state)?;
+        let rotated = h.encode(&signer)?;
+        let mut original = HardwareHeader::decode(&backup)?;
+        original.backup = None;
+        let primary = original.encode(&signer)?;
+        let select = |headers: &[&[u8]]| select_drive_header(&id, &drive_headers(headers));
+        assert_eq!(select(&[&recovery, &primary, &backup])?, recovery);
+        assert_eq!(select(&[&rotated, &recovery])?, rotated);
+        original.primary.public[0] ^= 1;
+        assert!(select(&[&original.encode(&signer)?, &backup]).is_err());
+        let (other, other_signer) = signed_header(&[4; 65], RP, PrfMode::Passkey, false);
+        let mut other = HardwareHeader::decode(&other)?;
+        other.header.state.id = state.id;
+        assert!(select(&[&rotated, &other.encode(&other_signer)?]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn drive_selection_bounds_candidates() -> Result<(), JsError> {
+        let (bytes, signer) = signed_header(&[4; 65], RP, PrfMode::Passkey, false);
+        let mut h = HardwareHeader::decode(&bytes)?;
+        let id = format!("{:032x}", u128::from_be_bytes(h.header.state.id));
+        let map = js_sys::Map::new();
+        for epoch in 1..=65 {
+            h.header.state.epoch = epoch;
+            let bytes = h.encode(&signer)?;
+            map.set(
+                &blake3::hash(&bytes).to_hex().as_str().into(),
+                &js_sys::Uint8Array::from(bytes.as_slice()),
+            );
+            if epoch == 64 {
+                assert_eq!(select_drive_header(&id, &map)?, bytes);
+            }
+        }
+        assert!(select_drive_header(&id, &map).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn drive_selection_rejects_tampering_and_invalid_metadata() -> Result<(), JsError> {
+        let mut bytes = header(&[4; 65], RP, PrfMode::Passkey);
+        let state = HardwareHeader::decode(&bytes)?.header.state;
+        let id = format!("{:032x}", u128::from_be_bytes(state.id));
+        let map = drive_headers(&[&bytes]);
+        for invalid in [
+            "",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "00000000000000000000000000000000",
+        ] {
+            assert!(select_drive_header(invalid, &map).is_err());
+        }
+        map.set(
+            &"0".repeat(64).into(),
+            &js_sys::Uint8Array::from(bytes.as_slice()),
+        );
+        assert!(select_drive_header(&id, &map).is_err());
+        bytes[0] ^= 1;
+        assert!(select_drive_header(&id, &drive_headers(&[&bytes])).is_err());
+        assert!(select_drive_header(&id, &drive_headers(&[])).is_err());
+        assert!(select_drive_header(&id, &drive_headers(&[&vec![0; HEADER_LIMIT + 1]])).is_err());
+        Ok(())
     }
 
     fn reply(key: &EcdsaKeyPair, request: &PasskeyRequest, prf: u8) -> String {

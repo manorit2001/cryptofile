@@ -89,53 +89,16 @@ impl Repository {
         let headers = drive
             .announcements(&crate::sync::drive_header_prefix(vault), check)
             .map_err(sync_error)?;
-        if headers.len() > 64 {
+        if headers.len() > HardwareHeader::DRIVE_LIMIT {
             return Err(invalid());
         }
         let mut candidates = Vec::new();
         for (id, remote) in headers {
             check()?;
             let bytes = drive.retrieve_header(id, &remote).map_err(sync_error)?;
-            let h = HardwareHeader::decode(&bytes)?;
-            if h.header.state.id != *vault {
-                return Err(invalid());
-            }
-            h.prf_mode()?;
-            candidates.push((h, bytes));
+            candidates.push((HardwareHeader::decode(&bytes)?, bytes));
         }
-        let index = candidates
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, (h, _))| {
-                (
-                    h.header.state.epoch,
-                    h.backup.is_some(),
-                    h.recovery.is_some(),
-                )
-            })
-            .map(|(i, _)| i)
-            .ok_or(io::ErrorKind::NotFound)?;
-        let (newest, bytes) = candidates.swap_remove(index);
-        // Enrollment may append slots without advancing the epoch. Every earlier
-        // header must be a strict subset with all common fields unchanged.
-        for (older, _) in candidates {
-            if older.header.state.epoch != newest.header.state.epoch {
-                continue;
-            }
-            let added = (older.backup.is_none() && newest.backup.is_some())
-                || (older.recovery.is_none() && newest.recovery.is_some());
-            if !added
-                || serde_json::to_vec(&older.header)? != serde_json::to_vec(&newest.header)?
-                || serde_json::to_vec(&older.primary)? != serde_json::to_vec(&newest.primary)?
-                || (older.backup.is_some()
-                    && serde_json::to_vec(&older.backup)? != serde_json::to_vec(&newest.backup)?)
-                || (older.recovery.is_some()
-                    && serde_json::to_vec(&older.recovery)?
-                        != serde_json::to_vec(&newest.recovery)?)
-            {
-                return Err(invalid());
-            }
-        }
+        let bytes = HardwareHeader::select_drive(vault, candidates)?;
         check()?;
         Ok(bytes)
     }
