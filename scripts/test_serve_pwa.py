@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 import json
@@ -60,12 +61,15 @@ class DriveTest(unittest.TestCase):
         self.assertTrue(json.loads(self.request("GET", "/drive/status")[1])["writerEnabled"])
         return Path(directory.name)
 
-    def checkpoint(self, action, head="b" * 64, **extra):
+    def checkpoint(self, action, head="b" * 64, *, expected_remote=None, **extra):
         data = {"vault": "0" * 32, "header": "a" * 64, "head": head, "action": action, **extra}
         status, body, _ = self.request("POST", "/vault/checkpoint", json.dumps(data), Origin=app.ORIGIN,
                                        **{"X-Cryptofile": "1", "Content-Type": "application/json"})
         if status == 200:
-            self.assertEqual(json.loads(body), {"ok": True})
+            expected = {"ok": True}
+            if expected_remote is not None:
+                expected["remote"] = expected_remote
+            self.assertEqual(json.loads(body), expected)
         return status
 
     def test_checkpoint_configuration(self):
@@ -109,6 +113,55 @@ class DriveTest(unittest.TestCase):
         self.assertCountEqual(results, [200, 409])
         self.assertEqual(self.checkpoint("finish", candidates[results.index(409)]), 409)
         self.assertEqual(self.checkpoint("finish", candidates[results.index(200)]), 200)
+
+    def test_remote_checkpoint(self):
+        self.enable_checkpoints()
+        old, local, pulled = (c * 64 for c in "bcd")
+        self.assertEqual(self.checkpoint("pair"), 200)
+        self.assertEqual(self.checkpoint("remote", expected_remote=old), 200)
+        self.assertEqual(self.checkpoint("remote", next=old), 400)
+        self.assertEqual(self.checkpoint("synced"), 400)
+        self.assertEqual(self.checkpoint("pull"), 400)
+        self.assertEqual(self.checkpoint("prepare", next=local), 200)
+        self.assertEqual(self.checkpoint("remote"), 409)
+        self.assertEqual(self.checkpoint("synced", next=old), 409)
+        self.assertEqual(self.checkpoint("finish", local), 200)
+        self.assertEqual(self.checkpoint("remote"), 409)
+        self.assertEqual(self.checkpoint("remote", local, header=old), 409)
+        self.assertEqual(self.checkpoint("remote", local, expected_remote=old), 200)
+        self.assertEqual(self.checkpoint("synced", next=old), 409)
+        self.assertEqual(self.checkpoint("synced", local, next=local), 409)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: self.checkpoint("synced", local, next=old), range(2)))
+        self.assertCountEqual(results, [200, 409])
+        self.assertEqual(self.checkpoint("remote", local, expected_remote=local), 200)
+        self.assertEqual(self.checkpoint("pull", local, next=pulled), 200)
+        self.assertEqual(self.checkpoint("remote", local), 409)
+        self.assertEqual(self.checkpoint("synced", local, next=local), 409)
+        self.assertEqual(self.checkpoint("finish", old), 409)
+        app.SESSIONS.clear()
+        self.request("GET", "/drive/status")
+        self.assertEqual(self.checkpoint("finish", pulled), 200)
+        self.assertEqual(self.checkpoint("finish", pulled), 200)
+        self.assertEqual(self.checkpoint("remote", pulled, expected_remote=pulled), 200)
+        self.assertEqual(self.checkpoint("synced", pulled, next=local), 409)
+
+    def test_checkpoint_migration_does_not_guess_remote(self):
+        self.enable_checkpoints()
+        path = app.checkpoint_path()
+        path.touch(mode=0o600)
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        with db:
+            db.execute("CREATE TABLE checkpoints (vault TEXT PRIMARY KEY, header TEXT, head TEXT, pending TEXT)")
+            db.execute("INSERT INTO checkpoints VALUES (?, ?, ?, NULL)", ("0" * 32, "a" * 64, "b" * 64))
+        self.assertEqual(self.checkpoint("pair"), 200)
+        self.assertEqual(self.checkpoint("remote"), 409)
+        self.assertEqual(self.checkpoint("synced", next="b" * 64), 409)
+        self.assertEqual(self.checkpoint("pull", next="c" * 64), 409)
+        self.assertEqual(self.checkpoint("prepare", next="c" * 64), 200)
+        self.assertEqual(self.checkpoint("finish", "c" * 64), 200)
+        self.assertEqual(self.checkpoint("remote", "c" * 64), 409)
 
     def test_checkpoint_invalid(self):
         directory = self.enable_checkpoints()

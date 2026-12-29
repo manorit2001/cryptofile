@@ -294,11 +294,11 @@ def checkpoint(path, body):
         return result
 
     data = json.loads(body.decode("utf-8"), object_pairs_hook=unique_fields)
-    if not isinstance(data, dict) or data.get("action") not in ("pair", "check", "prepare", "finish"):
+    if not isinstance(data, dict) or data.get("action") not in ("pair", "check", "prepare", "finish", "remote", "synced", "pull"):
         raise ValueError
     action = data["action"]
     fields = {"vault": 32, "header": 64, "head": 64}
-    if action == "prepare":
+    if action in ("prepare", "pull", "synced"):
         fields["next"] = 64
     if data.keys() != fields.keys() | {"action"}:
         raise ValueError
@@ -317,24 +317,43 @@ def checkpoint(path, body):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS checkpoints (vault TEXT PRIMARY KEY, "
-                   "header TEXT NOT NULL, head TEXT NOT NULL, pending TEXT)")
-        row = db.execute("SELECT header, head, pending FROM checkpoints WHERE vault=?", (vault,)).fetchone()
+                   "header TEXT NOT NULL, head TEXT NOT NULL, pending TEXT, remote TEXT, "
+                   "pull INTEGER NOT NULL DEFAULT 0)")
+        # An older local head may already include unpublished edits.
+        columns = {column[1] for column in db.execute("PRAGMA table_info(checkpoints)")}
+        if "remote" not in columns:
+            db.execute("ALTER TABLE checkpoints ADD COLUMN remote TEXT")
+        if "pull" not in columns:
+            db.execute("ALTER TABLE checkpoints ADD COLUMN pull INTEGER NOT NULL DEFAULT 0")
+        row = db.execute("SELECT header, head, pending, remote, pull FROM checkpoints WHERE vault=?", (vault,)).fetchone()
         if row is None:
             if action != "pair":
                 return False
-            db.execute("INSERT INTO checkpoints VALUES (?, ?, ?, NULL)", (vault, header, head))
+            db.execute("INSERT INTO checkpoints (vault, header, head, remote) VALUES (?, ?, ?, ?)", (vault, header, head, head))
             return True
-        if row[0] != header:
+        stored_header, local, pending, remote, pulling = row
+        if stored_header != header:
             return False
-        if action == "finish" and row[2] == head:
-            db.execute("UPDATE checkpoints SET head=?, pending=NULL WHERE vault=?", (head, vault))
+        if action == "finish" and pending == head:
+            db.execute("UPDATE checkpoints SET head=?, pending=NULL, remote=?, pull=0 WHERE vault=?",
+                       (head, head if pulling else remote, vault))
             return True
-        if row[1] != head or row[2] is not None:
+        if local != head or pending is not None:
             return False
-        if action == "prepare":
+        if action in ("remote", "synced", "pull"):
+            if not isinstance(remote, str) or not re.fullmatch(r"[a-f0-9]{64}", remote):
+                return False
+            if action == "remote":
+                return remote
+            if action == "synced":
+                if data["next"] != remote:
+                    return False
+                db.execute("UPDATE checkpoints SET remote=? WHERE vault=?", (head, vault))
+                return True
+        if action in ("prepare", "pull"):
             if data["next"] == head:
                 return False
-            db.execute("UPDATE checkpoints SET pending=? WHERE vault=?", (data["next"], vault))
+            db.execute("UPDATE checkpoints SET pending=?, pull=? WHERE vault=?", (data["next"], action == "pull", vault))
         return True
 
 
@@ -402,6 +421,8 @@ class App(BaseHTTPRequestHandler):
                     return self.send_error(400)
                 except (OSError, sqlite3.Error):
                     return self.send_error(503)
+                if isinstance(ok, str):
+                    return self.json_response(200, {"ok": True, "remote": ok})
                 return self.json_response(200 if ok else 409, {"ok": ok})
             if path == "/diagnostics/clear":
                 DIAGNOSTICS.clear()
