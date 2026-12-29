@@ -5,12 +5,12 @@ const assert = require('node:assert/strict');
 const core = require(process.env.VAULT_WASM_NODE);
 const { test } = require('node:test');
 
-test('native invitation, primary passkey, verified download and reopen without Drive', async t => {
+test('native invitation, primary passkey, verified download and offline reopen', async t => {
   const fixture = JSON.parse(await readFile(process.env.CF_BROWSER_FIXTURE, 'utf8'));
   const { installPasskey } = await import('./browser_fixture.mjs');
   const browser = await chromium.launch();
   t.after(() => browser.close());
-  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 360, height: 720 } });
+  const page = await browser.newPage({ viewport: { width: 360, height: 720 } });
   const errors = [];
   page.on('pageerror', e => errors.push(e.name));
   page.setDefaultTimeout(8000);
@@ -83,10 +83,14 @@ test('native invitation, primary passkey, verified download and reopen without D
   await restore();
   await page.click('#vault-lock');
   assert.equal(await page.textContent('#vault-files'), '');
+  await page.evaluate(async () => { await navigator.serviceWorker.ready; });
   connected = false;
-  await page.reload();
+  await page.context().setOffline(true);
+  const offlinePage = await page.reload();
+  assert.ok(offlinePage.fromServiceWorker());
   await page.click('#paired-list button');
   await page.waitForSelector('#vault-files button');
+  await page.context().setOffline(false);
   connected = true;
   await restore();
   corrupt = true;

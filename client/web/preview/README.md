@@ -39,7 +39,8 @@ account on both devices, start a pairing offer on the native device and choose
 source. Continue in the browser and verify the primary passkey.
 
 The paired snapshot is read-only. Its signed history is retained in IndexedDB;
-to reopen, select the vault and verify the passkey. Downloading a file needs
+after the service worker caches the browser bindings, you can reopen the file
+list offline with a locally available passkey. Downloading a file needs
 the original Drive account. The downloaded copy is plaintext. Browser storage
 can be cleared or rolled back independently of the source. Keep the source
 vault and recovery material. Legacy `.locker` backups remain separate.
