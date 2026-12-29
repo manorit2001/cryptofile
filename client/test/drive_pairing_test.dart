@@ -2,12 +2,13 @@ import 'dart:async';
 import 'package:cryptofile/main.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart' show TextField;
+import 'package:material_ui/material_ui.dart' show AppLifecycleState, TextField;
 import 'package:path/path.dart' as p;
 
 void main() {
   const code = 'ABCD 1234 5678 ABCD EFFF 0001';
   final root = p.absolute('new-paired-vault');
+  final id = 'ab' * 16;
   final header = 'ab' * 32;
   Future<void> tap(WidgetTester tester, String text) async {
     final button = find.text(text);
@@ -19,7 +20,7 @@ void main() {
     await tester.pump();
   }
 
-  for (final mode in ['owner', 'desktop', 'mobile']) {
+  for (final mode in ['owner', 'desktop', 'mobile', 'invite', 'empty']) {
     final owner = mode == 'owner', desktop = mode == 'desktop';
     for (final cancel in [true, false]) {
       testWidgets('Drive pairing mode=$mode cancel=$cancel', (tester) async {
@@ -56,7 +57,7 @@ void main() {
                   'enrollment_available': true,
                   'drive_available': true,
                   'google_configured': true,
-                  'mobile_oauth': mode == 'mobile',
+                  'mobile_oauth': !owner && !desktop,
                 };
               }
               expect(path, root);
@@ -82,8 +83,17 @@ void main() {
               switch (request['op']) {
                 case 'pair-begin':
                   return {'ok': true, 'url': 'google-drive-file'};
-                case 'pair-join':
+                case 'pair-list':
                   joined.complete();
+                  return {
+                    'ok': true,
+                    'vaults': [
+                      if (mode != 'empty') ...['00' * 16, id],
+                    ],
+                  };
+                case 'pair-select':
+                  return {'ok': true, 'ready': true};
+                case 'pair-invite':
                   return {'ok': true, 'code': code};
                 case 'pair-check':
                 case 'pair-receive':
@@ -132,10 +142,10 @@ void main() {
               root,
             );
           }
-          await tester.ensureVisible(find.text('Find device on Google Drive'));
+          await tester.ensureVisible(find.text('Find vaults on Google Drive'));
           await tester.runAsync(() async {
             joined = Completer<void>();
-            await tester.tap(find.text('Find device on Google Drive'));
+            await tester.tap(find.text('Find vaults on Google Drive'));
             await joined.future.timeout(const Duration(seconds: 3));
           });
           await tester.pump();
@@ -143,8 +153,50 @@ void main() {
           await tester.pump();
           expect(requests, [
             if (!desktop) {'op': 'pair-begin'},
-            {'op': 'pair-join', if (!desktop) 'data': 'callback'},
+            {'op': 'pair-list', if (!desktop) 'data': 'callback'},
           ]);
+          if (mode == 'empty') {
+            expect(find.textContaining('No vaults found'), findsOneWidget);
+          } else {
+            expect(find.text(id), findsOneWidget);
+          }
+          if (mode == 'mobile' || desktop) {
+            if (cancel) {
+              if (desktop) {
+                tester.binding.handleAppLifecycleStateChanged(
+                  AppLifecycleState.paused,
+                );
+                await tester.pump();
+                tester.binding.handleAppLifecycleStateChanged(
+                  AppLifecycleState.resumed,
+                );
+                await tester.runAsync(
+                  () => Future<void>.delayed(Duration.zero),
+                );
+                await tester.pump();
+              } else {
+                await tap(tester, 'Cancel');
+              }
+              expect(find.text(id), findsNothing);
+              expect(requests.last, {'op': 'pair-cancel'});
+              return;
+            }
+            await tap(tester, id);
+            expect(requests.sublist(requests.length - 2), [
+              {'op': 'pair-select', 'data': id},
+              {'op': 'pair-finish', 'hardware': 'primary'},
+            ]);
+            expect(find.text('Lock'), findsOneWidget);
+            if (desktop) {
+              expect(find.text('Create offline backup'), findsOneWidget);
+              expect(find.text('Add file'), findsNothing);
+            } else {
+              expect(find.text('Add file'), findsOneWidget);
+            }
+            return;
+          }
+          await tap(tester, 'Pair with another device');
+          expect(requests.last, {'op': 'pair-invite'});
         }
         expect(find.text(code), findsOneWidget);
         if (cancel) {
@@ -162,10 +214,6 @@ void main() {
           expect(requests.last, {'op': 'pair-finish', 'hardware': 'primary'});
           expect(find.textContaining('Reconnect Google Drive'), findsOneWidget);
           expect(find.text('Lock'), findsOneWidget);
-          if (desktop) {
-            expect(find.text('Create offline backup'), findsOneWidget);
-            expect(find.text('Add file'), findsNothing);
-          }
         }
       });
     }
