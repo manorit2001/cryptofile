@@ -117,6 +117,8 @@ VAULT_ID = re.compile(r"[A-Za-z0-9_-]{1,2048}")
 MEDIA_LIMIT = 131072
 OBJECT_LIMIT = 4 * 1024 * 1024 + 54
 MAILBOX_LIMIT = 96 * 1024
+HEADER_LIMIT = 24576
+HEADER_PATH = re.compile(VAULT_PREFIX + r"/headers/([a-f0-9]{32})/([a-f0-9]{64})")
 OBJECT_PATH = re.compile(VAULT_PREFIX + r"/objects/([a-f0-9]{32})/((?:cf-head-v1-[a-f0-9]{64}-)?[a-f0-9]{64})")
 
 
@@ -145,9 +147,12 @@ def vault_list(params):
     if params == expected and query == "trashed = false and mimeType = 'application/vnd.google-apps.folder'":
         return 0
     expected["fields"] = "nextPageToken,incompleteSearch,files(id,name)"
-    if params == expected and re.fullmatch(
-            r"trashed = false(?: and \('root' in parents(?: or '[A-Za-z0-9_-]{1,2048}' in parents){0,100}\))?", query):
-        return OBJECT_LIMIT
+    parents = r" and \('root' in parents(?: or '[A-Za-z0-9_-]{1,2048}' in parents){0,100}\)"
+    if params == expected:
+        if re.fullmatch(r"trashed = false(?:" + parents + r")?", query):
+            return OBJECT_LIMIT
+        if re.fullmatch("trashed = false" + parents + r" and name contains 'cf-header-v1-[a-f0-9]{32}-'", query):
+            return HEADER_LIMIT
     return None
 
 
@@ -204,9 +209,13 @@ def vault_request(session, target, method, body, content_type):
                 if isinstance(vault, str) and re.fullmatch(r"[a-f0-9]{32}", vault):
                     visible.append({"appProperties": {"cryptofileVault": vault}})
             return result
+        if limit == HEADER_LIMIT:
+            prefix = params["q"].split("'")[-2]
         for item in files:
             if not VAULT_ID.fullmatch(item["id"]):
                 raise ValueError()
+            if limit == HEADER_LIMIT and not re.fullmatch(prefix + r"[a-f0-9]{64}", item["name"]):
+                continue
             if limit == OBJECT_LIMIT and not re.fullmatch(r"(?:cf-head-v1-[a-f0-9]{64}-)?[a-f0-9]{64}", item["name"]):
                 continue
             if limit:
@@ -243,7 +252,7 @@ def vault_request(session, target, method, body, content_type):
     return None
 
 
-def upload_object(session, vault, name, body):
+def upload_object(session, vault, name, body, limit):
     media = session.setdefault("vault_media", {})
     if len(media) >= MEDIA_LIMIT:
         raise ValueError()
@@ -287,7 +296,7 @@ def upload_object(session, vault, name, body):
     result = json.loads(drive_bytes(Request(url, data=data, headers=headers), 65536))
     if "error" in result or result["id"] != ids[0]:
         raise ValueError()
-    media[ids[0]] = OBJECT_LIMIT
+    media[ids[0]] = limit
     return {"id": ids[0]}
 
 
@@ -419,11 +428,12 @@ class App(BaseHTTPRequestHandler):
             return self.send_error(400)
         path = urlsplit(self.path).path
         upload = OBJECT_PATH.fullmatch(self.path)
+        header = HEADER_PATH.fullmatch(self.path)
         try:
             length = int(self.headers["Content-Length"])
             limit = 0 if path == "/drive/list" else 256 if path == "/drive/download" else MAX_BACKUP
             if path == "/vault/checkpoint" or path.startswith(VAULT_PREFIX + "/"):
-                limit = OBJECT_LIMIT if upload else 4096
+                limit = OBJECT_LIMIT if upload else HEADER_LIMIT if header else 4096
             if length < 0 or length > limit:
                 return self.send_error(413)
         except ValueError:
@@ -481,13 +491,22 @@ class App(BaseHTTPRequestHandler):
                 try:
                     if path.startswith(VAULT_PREFIX + "/"):
                         methods = self.headers.get_all("X-Vault-Method", [])
-                        if upload:
-                            if (methods != ["POST"] or not session.get("vault_account")
-                                    or self.headers.get_all("X-Vault-Account") != [session["vault_account"]]
+                        accounts = self.headers.get_all("X-Vault-Account", [])
+                        if (accounts or upload or header) and accounts != [session.get("vault_account")]:
+                            return self.send_error(400)
+                        if upload or header:
+                            if (methods != ["POST"]
                                     or self.headers.get_all("Content-Type") != ["application/octet-stream"]
-                                    or len(body) != length or length < 54 or not body.startswith(b"vault-chunk-v1")):
+                                    or len(body) != length or not body):
                                 return self.send_error(400)
-                            return self.json_response(200, upload_object(session, *upload.groups(), body))
+                            if header:
+                                vault, digest = header.groups()
+                                name = f"cf-header-v1-{vault}-{digest}"
+                            else:
+                                if length < 54 or not body.startswith(b"vault-chunk-v1"):
+                                    return self.send_error(400)
+                                vault, name = upload.groups()
+                            return self.json_response(200, upload_object(session, vault, name, body, limit))
                         if len(methods) != 1:
                             return self.send_error(400)
                         result = vault_request(session, self.path[len(VAULT_PREFIX):], methods[0], body,
