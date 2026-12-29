@@ -408,6 +408,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    if (Platform.isMacOS) recentVaults.addListener(_syncBookmarks);
     if (widget.root == null) unawaited(recentVaults.load());
     repo.text = widget.root ?? '';
     WidgetsBinding.instance.addObserver(this);
@@ -423,8 +424,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
   }
 
+  void _syncBookmarks() => unawaited(syncVaultBookmarks(recentVaults.paths));
+
   @override
   void dispose() {
+    if (Platform.isMacOS) {
+      recentVaults.removeListener(_syncBookmarks);
+      unawaited(releaseVaultBookmark());
+    }
     epoch++;
     cancelDriveAuthorization();
     finishSetupStep(false);
@@ -483,6 +490,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   void lock() => setState(() {
+    if (Platform.isMacOS) unawaited(releaseVaultBookmark());
     cancelDriveAuthorization();
     finishSetupStep(false);
     if (widget.transport == nativeRequest) lockNative();
@@ -650,6 +658,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       message = '';
     });
     try {
+      if (Platform.isMacOS &&
+          secret == null &&
+          recentVaults.paths.contains(repo.text)) {
+        final root = repo.text;
+        await restoreVaultBookmark(root);
+        if (!mounted || token != epoch || repo.text != root) return;
+      }
       await task(token);
     } catch (e) {
       _actionFailed(e);
@@ -1019,16 +1034,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }) => input(
     field,
     label,
-    suffix: defaultTargetPlatform == TargetPlatform.windows
+    suffix: desktopPicker
         ? IconButton(
             tooltip: suggested == null
                 ? 'Browse folders'
                 : 'Choose parent folder',
             icon: const Icon(Icons.folder_open_outlined),
             onPressed: () => run((token) async {
-              final selected = await const DiagnosticChannel(
-                'cryptofile/folders',
-              ).invokeMethod<String>('choose');
+              final selected = await pickFolder();
               if (!mounted ||
                   token != epoch ||
                   selected == null ||
@@ -1834,7 +1847,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             'Choose a file to encrypt. The original stays where it is.',
           ),
           input(path, 'File to import'),
-          if (Platform.isWindows) browse(save: false),
+          if (desktopPicker) browse(save: false),
           FilledButton(
             onPressed: () => run((token) async {
               if (alreadyStored(p.basename(path.text))) return;
@@ -2005,7 +2018,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               title: const Text('Replace contents'),
               children: [
                 input(replacement, 'Replacement file path'),
-                if (Platform.isWindows)
+                if (desktopPicker)
                   OutlinedButton(
                     onPressed: () => run((token) async {
                       final file = await pickFile(save: false);
@@ -2085,7 +2098,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               'Lock and choose a document destination before unlocking to export through Android.',
             ),
           input(path, 'Save unencrypted copy to'),
-          if (Platform.isWindows) browse(save: true),
+          if (desktopPicker) browse(save: true),
           FilledButton(
             onPressed: () => run((token) async {
               await vault.transfer(

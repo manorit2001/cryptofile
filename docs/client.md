@@ -140,15 +140,17 @@ Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Rel
 - An independent recovery key on a hardware vault allows restoration. Use the
   explicit read-only backup mode for a moved copy or missing checkpoint. Verify
   the snapshot ID independently. Legacy recovery-only vaults retain write access.
-  Other platforms still create legacy vaults; losing their only key loses access.
-- Import with the Windows file dialog or by absolute source path, or enter a UTF-8 note and a filename. Notes
+- On Windows, Linux and macOS, browse for a vault folder or a file to import,
+  replace or export. You can also enter an accessible absolute path. On macOS,
+  recent vaults use security-scoped bookmarks to reopen selected folders.
+- To add a UTF-8 note, enter the text and a filename. Notes
   travel in memory as base64 to Rust. Import leaves the original intact.
 - Select a generation to inspect its file names and sizes. Verification checks
   that snapshot locally. Refresh clears the verification indicator. Upload and
   remote verification status are unknown unless separately checked.
 - Select a file for a metadata preview and explicitly export to a new absolute
-  path outside the vault. **Export creates plaintext.** The client checks the
-  resolved parent directory before export. Use trusted local directories;
+  path outside the vault on desktop. **Export creates plaintext.** The desktop
+  client checks the resolved parent directory before export. Use trusted local directories;
   this check cannot prevent concurrent filesystem changes.
 - The current vault session locks after five minutes of inactivity (optionally
   one), on Flutter hidden/paused events or on manual lock. Lock ends the unlocked

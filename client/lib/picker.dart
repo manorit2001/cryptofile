@@ -3,11 +3,53 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:file_selector_linux/file_selector_linux.dart';
+import 'package:flutter/foundation.dart';
+
+import 'diagnostics.dart';
+
+const _folders = DiagnosticChannel('cryptofile/folders');
+
+bool get desktopPicker => const {
+  TargetPlatform.windows,
+  TargetPlatform.linux,
+  TargetPlatform.macOS,
+}.contains(defaultTargetPlatform);
+
+Future<String?> pickFolder() => defaultTargetPlatform == TargetPlatform.linux
+    ? FileSelectorLinux().getDirectoryPath()
+    : _folders.invokeMethod<String>('choose');
+
+Future<void> syncVaultBookmarks(List<String> paths) async {
+  try {
+    await _folders.invokeMethod<void>('syncBookmarks', paths);
+  } catch (_) {
+    // History is optional; the user can always select the folder again.
+  }
+}
+
+Future<void> releaseVaultBookmark() => restoreVaultBookmark(null);
+
+Future<void> restoreVaultBookmark(String? path) async {
+  try {
+    await _folders.invokeMethod<void>('restoreBookmark', path);
+  } catch (_) {
+    // A missing or expired grant requires selecting the folder again.
+  }
+}
 
 Future<String?> pickFile({required bool save}) async {
+  if (defaultTargetPlatform == TargetPlatform.linux) {
+    final selector = FileSelectorLinux();
+    return save
+        ? (await selector.getSaveLocation())?.path
+        : (await selector.openFile())?.path;
+  }
+  if (defaultTargetPlatform == TargetPlatform.macOS) {
+    return _folders.invokeMethod<String>(save ? 'save' : 'open');
+  }
   if (!Platform.isWindows) {
-    throw UnsupportedError('File selection requires Windows');
+    throw UnsupportedError('File selection requires a desktop');
   }
   return Isolate.run(() {
     final dialogs = DynamicLibrary.open('comdlg32.dll');
