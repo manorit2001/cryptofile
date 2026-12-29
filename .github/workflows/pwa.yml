@@ -3,6 +3,7 @@ on:
   push:
     paths: &files
       - 'client/web/preview/**'
+      - 'client/web/vault/**'
       - 'client/web/passkeys.mjs'
       - 'scripts/serve_pwa.py'
       - 'scripts/test_serve_pwa.py'
@@ -28,6 +29,8 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/pwa" --no-audit --no-fund playwright@1.58.2
           "$RUNNER_TEMP/pwa/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Check encrypted vault storage in Chromium
+        run: NODE_PATH="$RUNNER_TEMP/pwa/node_modules" node --test client/web/vault/storage.test.cjs
       - name: Exercise the local locker and mocked Drive flow
         run: |
           python3 -B scripts/serve_pwa.py &

@@ -1,12 +1,59 @@
 //! Drive pairing channel shared by browser and native transports.
-use crate::keys::{random, Secret};
+use crate::{
+    keys::{random, Secret, HEADER_LIMIT},
+    ObjectId,
+};
 use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305};
 use std::io;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid request")
+}
+
+pub(crate) const TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub(crate) fn offer_key(bytes: &[u8], now: u64) -> Option<[u8; 32]> {
+    let (date, key) = bytes.split_at_checked(8)?;
+    let issued = u64::from_be_bytes(date.try_into().ok()?);
+    if issued > now.saturating_add(60) || now.saturating_sub(issued) >= TTL.as_secs() {
+        return None;
+    }
+    key.try_into().ok()
+}
+
+pub(crate) const MAGIC: &[u8; 8] = b"CFPAIR01";
+pub(crate) const PREFIX_LEN: usize = MAGIC.len() + 3 * 32;
+pub(crate) const MAX_PACKAGE: usize = 64 * 1024;
+
+pub(crate) struct Package<'a> {
+    pub(crate) header: &'a [u8],
+    pub(crate) head: ObjectId,
+    pub(crate) announcement: ObjectId,
+}
+
+impl<'a> Package<'a> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> io::Result<Self> {
+        if !(PREFIX_LEN + 1..MAX_PACKAGE).contains(&bytes.len()) || !bytes.starts_with(MAGIC) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let (pins, header) = bytes.split_at(PREFIX_LEN);
+        let [header_pin, head, announcement] = pins[MAGIC.len()..].as_chunks::<32>().0 else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        if header.len() > HEADER_LIMIT || blake3::hash(header).as_bytes() != header_pin {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            header,
+            head: ObjectId(*head),
+            announcement: ObjectId(*announcement),
+        })
+    }
 }
 
 pub struct Channel {
@@ -77,6 +124,16 @@ mod tests {
     use super::*;
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    #[test]
+    fn offer_has_a_fixed_size_and_validity_window() {
+        let bytes = [1000u64.to_be_bytes().as_slice(), &[1; 32]].concat();
+        assert_eq!(offer_key(&bytes, 940), Some([1; 32]));
+        assert_eq!(offer_key(&bytes, 1599), Some([1; 32]));
+        assert!(offer_key(&bytes, 939).is_none());
+        assert!(offer_key(&bytes, 1600).is_none());
+        assert!(offer_key(&bytes[..39], 1000).is_none());
+    }
 
     #[test]
     fn invitation_requires_matching_devices_roles_and_account() -> io::Result<()> {

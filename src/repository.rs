@@ -110,7 +110,7 @@ impl HardwareHeader {
 }
 const LEGACY: &str = "header-v1";
 const HARDWARE: &str = "header-v2";
-const HEADER_LIMIT: usize = 24576;
+use crate::keys::HEADER_LIMIT;
 
 fn read_header(root: &Path) -> io::Result<(&'static str, Vec<u8>)> {
     let name = match (

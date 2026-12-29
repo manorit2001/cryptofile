@@ -35,6 +35,10 @@ jobs:
           cargo +stable install wasm-bindgen-cli --version 0.2.131 --locked --root "$RUNNER_TEMP/vault-wbg"
           export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="$RUNNER_TEMP/vault-wbg/bin/wasm-bindgen-test-runner"
           cargo +stable test --locked -p vault-core --lib --target wasm32-unknown-unknown
+          cargo +stable build --locked -p vault-core --lib --target wasm32-unknown-unknown
+          "$RUNNER_TEMP/vault-wbg/bin/wasm-bindgen" --target nodejs --out-dir "$RUNNER_TEMP/vault-node" \
+            target/wasm32-unknown-unknown/debug/vault_core.wasm
+          VAULT_WASM_NODE="$RUNNER_TEMP/vault-node/vault_core.js" node --test client/web/vault/*.test.mjs
       - name: Exercise Drive on a disposable macOS Keychain
         if: runner.os == 'macOS'
         run: |
