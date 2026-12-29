@@ -45,18 +45,25 @@ async function read(response, limit, signal) {
 
 // One immutable token per connection. Rust must bind a new account explicitly
 // and verify all downloaded objects and mailbox messages before using them.
-export async function connectDrive({ accessToken, permissionId, bindAccount, signal, vaultId }) {
+export async function connectDrive({ accessToken, localProxy = false, permissionId, bindAccount, signal, vaultId }) {
   requireValid(vaultId === undefined || (typeof vaultId === 'string' && /^[a-f0-9]{32}$/.test(vaultId)));
-  requireValid(typeof accessToken === 'string' && /^[A-Za-z0-9._~+/-]+=*$/.test(accessToken));
+  if (localProxy) requireValid(accessToken === undefined && location.hostname === 'localhost');
+  else requireValid(typeof accessToken === 'string' && /^[A-Za-z0-9._~+/-]+=*$/.test(accessToken));
   if (permissionId === undefined) requireValid(typeof bindAccount === 'function');
   else remoteId(permissionId);
   const owned = new Set();
 
   async function request(path, { method = 'GET', body, headers = {}, statuses = [200] } = {}) {
     signal?.throwIfAborted();
-    headers.Authorization = `Bearer ${accessToken}`;
-    const response = await fetch(base + path, {
-      method, headers, body, signal, redirect: 'error', credentials: 'omit', cache: 'no-store',
+    if (localProxy) {
+      headers['X-Cryptofile'] = '1';
+      headers['X-Vault-Method'] = method;
+    } else {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
+    const response = await fetch((localProxy ? '/drive/vault' : base) + path, {
+      method: localProxy ? 'POST' : method, headers, body, signal, redirect: 'error',
+      credentials: localProxy ? 'same-origin' : 'omit', cache: 'no-store',
     });
     if (!statuses.includes(response.status)) {
       await response.body?.cancel().catch(() => {});
@@ -221,6 +228,7 @@ export async function connectDrive({ accessToken, permissionId, bindAccount, sig
 
   return Object.freeze({
     permissionId: account,
+    vaultId,
     async discover(names) {
       const wanted = new Set();
       for (const name of names) {
