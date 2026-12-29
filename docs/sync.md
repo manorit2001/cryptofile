@@ -1,5 +1,21 @@
 # Experimental Drive replication
 
+### Discoverable hardware vaults
+
+A successful native replica sync publishes the signed hardware header under
+`cf-header-v1-<vault ID>-<header digest>` and checks its readback. Sync an
+older vault once from a trusted device to add this file. Snapshot-only exports
+and older Drive copies may still require pairing. Drive can see the vault ID,
+credential IDs, public keys, slot configuration and epoch. The header wraps the
+secret keys. File contents, filenames and history remain encrypted. No backup
+verification receipt is uploaded by this step.
+
+On a fresh device without a checkpoint, Drive is trusted for completeness and
+freshness only. A missing newer history cannot be detected on that first open.
+The credential and signed history must still verify. Existing local checkpoints
+must never be replaced through discovery.
+
+
 `vault_core::sync` is a blocking, single-writer library. Use synthetic data and a
 private persistent Store directory, separate for each vault and Drive account.
 The caller must authenticate the snapshot, its complete dependency list and the
