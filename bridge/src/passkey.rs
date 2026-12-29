@@ -1,12 +1,10 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ciborium::value::Value as Cbor;
-use ring::{
-    digest::{digest, SHA256},
-    rand::{SecureRandom, SystemRandom},
-    signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1},
-};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
-use std::{io, io::Cursor};
+use std::io;
+use vault_core::webauthn;
+#[cfg(any(windows, test))]
+pub(super) use vault_core::webauthn::{auth_data, extensions, registration_key};
 use vault_core::{
     keys::{PrfMode, Secret, VerifiedPrf},
     repository::Authenticator,
@@ -18,138 +16,6 @@ use vault_core::diagnostics::event;
 fn reject() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
-fn hash(bytes: &[u8]) -> ring::digest::Digest {
-    digest(&SHA256, bytes)
-}
-fn decode(value: &Value, max: usize) -> io::Result<Vec<u8>> {
-    let s = value.as_str().ok_or_else(reject)?;
-    decode_str(s, max)
-}
-fn decode_str(s: &str, max: usize) -> io::Result<Vec<u8>> {
-    if s.len() > (max * 4).div_ceil(3) {
-        return Err(reject());
-    }
-    let bytes = URL_SAFE_NO_PAD.decode(s).map_err(|_| reject())?;
-    if bytes.len() > max || URL_SAFE_NO_PAD.encode(&bytes) != s {
-        return Err(reject());
-    }
-    Ok(bytes)
-}
-fn cbor(input: &mut Cursor<&[u8]>) -> io::Result<Cbor> {
-    ciborium::de::from_reader_with_recursion_limit(input, 16).map_err(|_| reject())
-}
-fn map_get<'a>(v: &'a Cbor, key: &Cbor) -> io::Result<&'a Cbor> {
-    let Cbor::Map(m) = v else {
-        return Err(reject());
-    };
-    let mut found = m.iter().filter(|(k, _)| k == key);
-    let value = &found.next().ok_or_else(reject)?.1;
-    if found.next().is_some() {
-        return Err(reject());
-    }
-    Ok(value)
-}
-fn integer(n: i64) -> Cbor {
-    Cbor::Integer(n.into())
-}
-fn cose(v: &Cbor) -> io::Result<Vec<u8>> {
-    for (k, n) in [(1, 2), (3, -7), (-1, 1)] {
-        if map_get(v, &integer(k))? != &integer(n) {
-            return Err(reject());
-        }
-    }
-    let mut out = vec![4];
-    for k in [-2, -3] {
-        let Cbor::Bytes(b) = map_get(v, &integer(k))? else {
-            return Err(reject());
-        };
-        if b.len() != 32 {
-            return Err(reject());
-        }
-        out.extend_from_slice(b);
-    }
-    Ok(out)
-}
-pub(super) fn auth_data<'a>(bytes: &'a [u8], rp: &str, create: bool) -> io::Result<&'a [u8]> {
-    if bytes.len() < 37 || bytes.len() > 8192 || bytes[..32] != *hash(rp.as_bytes()).as_ref() {
-        return Err(reject());
-    }
-    let flags = bytes[32];
-    if flags & 5 != 5 || (flags & 0x10 != 0 && flags & 8 == 0) || (flags & 0x40 != 0) != create {
-        return Err(reject());
-    }
-    Ok(bytes)
-}
-pub(super) fn registration_key(
-    data: &[u8],
-    offset: usize,
-    require_hmac: bool,
-) -> io::Result<Vec<u8>> {
-    let mut cursor = Cursor::new(data.get(offset..).ok_or_else(reject)?);
-    let public = cose(&cbor(&mut cursor)?)?;
-    let offset = offset + cursor.position() as usize;
-    if require_hmac {
-        let extension = extension_map(data, offset)?.ok_or_else(reject)?;
-        if map_get(&extension, &Cbor::Text("hmac-secret".into()))? != &Cbor::Bool(true) {
-            return Err(reject());
-        }
-    } else {
-        extensions(data, offset)?;
-    }
-    Ok(public)
-}
-pub(super) fn extensions(data: &[u8], offset: usize) -> io::Result<()> {
-    extension_map(data, offset).map(|_| ())
-}
-fn extension_map(data: &[u8], offset: usize) -> io::Result<Option<Cbor>> {
-    if data[32] & 0x80 == 0 {
-        if offset != data.len() {
-            return Err(reject());
-        }
-    } else {
-        let mut cursor = Cursor::new(data.get(offset..).ok_or_else(reject)?);
-        let extension = cbor(&mut cursor)?;
-        if !matches!(extension, Cbor::Map(_)) || cursor.position() as usize != data.len() - offset {
-            return Err(reject());
-        }
-        return Ok(Some(extension));
-    }
-    Ok(None)
-}
-fn client(
-    response: &Value,
-    origin: &str,
-    challenge: &[u8; 32],
-    create: bool,
-) -> io::Result<Vec<u8>> {
-    let raw = decode(&response["response"]["clientDataJSON"], 8192)?;
-    let data: Value = serde_json::from_slice(&raw).map_err(|_| reject())?;
-    if data["type"]
-        != if create {
-            "webauthn.create"
-        } else {
-            "webauthn.get"
-        }
-        || data["origin"] != origin
-        || decode(&data["challenge"], 32)? != challenge
-        || !(data.get("crossOrigin").is_none() || data["crossOrigin"] == false)
-        || data.get("topOrigin").is_some()
-    {
-        return Err(reject());
-    }
-    Ok(raw)
-}
-fn credential(response: &Value) -> io::Result<Vec<u8>> {
-    if response["type"] != "public-key" {
-        return Err(reject());
-    }
-    let id = decode(&response["rawId"], 1023)?;
-    if id.is_empty() || decode(&response["id"], 1023)? != id {
-        return Err(reject());
-    }
-    Ok(id)
-}
-
 pub(crate) struct Passkey<'a> {
     rp: &'a str,
     origin: &'a str,
@@ -244,34 +110,7 @@ impl Authenticator for Passkey<'_> {
             },
             None,
         );
-        let id = credential(&result)?;
-        if id == exclude {
-            return Err(reject());
-        }
-        client(&result, self.origin, &challenge, true)?;
-        let att = decode(&result["response"]["attestationObject"], 16384)?;
-        let mut cursor = Cursor::new(att.as_slice());
-        let object = cbor(&mut cursor)?;
-        if cursor.position() as usize != att.len()
-            || map_get(&object, &Cbor::Text("fmt".into()))? != &Cbor::Text("none".into())
-        {
-            return Err(reject());
-        }
-        if !matches!(map_get(&object, &Cbor::Text("attStmt".into()))?, Cbor::Map(m) if m.is_empty())
-        {
-            return Err(reject());
-        }
-        let Cbor::Bytes(data) = map_get(&object, &Cbor::Text("authData".into()))? else {
-            return Err(reject());
-        };
-        let data = auth_data(data, rp, true)?;
-        if data.len() < 55
-            || u16::from_be_bytes([data[53], data[54]]) as usize != id.len()
-            || data.get(55..55 + id.len()) != Some(id.as_slice())
-        {
-            return Err(reject());
-        }
-        let public = registration_key(data, 55 + id.len(), false)?;
+        let (id, public) = webauthn::registration(&result, rp, self.origin, &challenge, exclude)?;
         self.setup.registered(backup, exclude);
         Ok((id, public))
     }
@@ -296,46 +135,22 @@ impl VerifiedPrf for Passkey<'_> {
     ) -> io::Result<Secret> {
         self.check_rp(rp)?;
         self.setup.before_assertion()?;
-        if id.is_empty() || id.len() > 1023 || self.public.len() != 65 {
+        if self.public.len() != 65 {
             return Err(reject());
         }
-        let mut result = self.request("get", json!({"rpId":rp,"challenge":URL_SAFE_NO_PAD.encode(challenge),"allowCredentials":[{"type":"public-key","id":URL_SAFE_NO_PAD.encode(id)}],"userVerification":"required","extensions":{"prf":{"eval":{"first":URL_SAFE_NO_PAD.encode(salt)}}}}))?;
-        if credential(&result)? != id {
-            event("passkey.get", "credential_mismatch", None);
-            return Err(reject());
-        }
-        let client = client(&result, self.origin, challenge, false)?;
-        let auth = decode(&result["response"]["authenticatorData"], 8192)?;
-        let auth = auth_data(&auth, rp, false)?;
-        extensions(auth, 37)?;
-        let signature = decode(&result["response"]["signature"], 80)?;
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &self.public)
-            .verify(&[auth, hash(&client).as_ref()].concat(), &signature)
-            .map_err(|_| {
-                event("passkey.get", "invalid_signature", None);
-                reject()
-            })?;
-        let first = result["clientExtensionResults"]["prf"]["results"]
-            .as_object_mut()
-            .and_then(|v| v.remove("first"))
-            .ok_or_else(|| {
-                event("passkey.get", "prf_missing", None);
-                reject()
-            })?;
-        let Value::String(encoded) = first else {
-            return Err(reject());
-        };
-        let encoded = Zeroizing::new(encoded);
-        let prf = Zeroizing::new(decode_str(&encoded, 32)?);
-        Ok(Secret::new(
-            prf.as_slice().try_into().map_err(|_| reject())?,
-        ))
+        let options = webauthn::assertion_options(rp, id, salt, challenge)?;
+        let result = self.request("get", options)?;
+        let (secret, _) =
+            webauthn::verify_assertion(result, rp, self.origin, id, &self.public, challenge, 0)?;
+        Ok(secret)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ciborium::value::Value as Cbor;
+    use ring::digest::{digest, SHA256};
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
     #[test]
@@ -364,7 +179,7 @@ mod tests {
         let key = EcdsaKeyPair::from_pkcs8(alg, doc.as_ref(), &rng).unwrap();
         let public = key.public_key().as_ref();
         let mut auth = vec![0; 55];
-        auth[..32].copy_from_slice(hash(b"vault.example").as_ref());
+        auth[..32].copy_from_slice(digest(&SHA256, b"vault.example").as_ref());
         auth[32] = 0x45;
         auth[54] = 1;
         auth.push(9);
@@ -406,12 +221,12 @@ mod tests {
         wrong_challenge[0] ^= 1;
         let client = json!({"type":"webauthn.get","origin":"https://vault.example","challenge":URL_SAFE_NO_PAD.encode(challenge)}).to_string();
         let mut auth = vec![0; 37];
-        auth[..32].copy_from_slice(hash(b"vault.example").as_ref());
+        auth[..32].copy_from_slice(digest(&SHA256, b"vault.example").as_ref());
         auth[32] = 0x1d;
         let sig = key
             .sign(
                 &rng,
-                &[auth.as_slice(), hash(client.as_bytes()).as_ref()].concat(),
+                &[auth.as_slice(), digest(&SHA256, client.as_bytes()).as_ref()].concat(),
             )
             .unwrap();
         let response = json!({"type":"public-key","id":URL_SAFE_NO_PAD.encode([9]),"rawId":URL_SAFE_NO_PAD.encode([9]),"response":{"clientDataJSON":URL_SAFE_NO_PAD.encode(client),"authenticatorData":URL_SAFE_NO_PAD.encode(&auth),"signature":URL_SAFE_NO_PAD.encode(sig.as_ref())},"clientExtensionResults":{"prf":{"results":{"first":URL_SAFE_NO_PAD.encode([42; 32])}}}});

@@ -30,6 +30,7 @@ pub mod redundancy;
 pub mod repository;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sync;
+pub mod webauthn;
 pub use manifest::{FileVersion, MAX_FILE};
 
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
