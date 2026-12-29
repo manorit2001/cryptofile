@@ -43,12 +43,29 @@ inventory independently and reconcile remote objects before relying on them.
 
 ### Open the same vault on another device
 
+1. Sync the original vault with a version that publishes the wrapped header.
+2. Choose **Open from Google Drive** on the new device. Use a new folder on
+   desktop or the empty private vault location on mobile. Sign in to the same
+   account, select the vault ID and use the enrolled primary credential.
+3. After the verified download, connect Drive for ongoing native sync. If a
+   second key is enrolled, verify a fresh backup before editing or syncing.
+
+Folder IDs help locate candidates. The app verifies the signed header,
+credential and signed history before creating a local checkpoint. Conflicting
+heads block setup. On first open, Drive is trusted to show all current revisions:
+if it hides a newer one, an older valid history can appear current. Existing
+checkpoints retain rollback protection. For an independent starting version,
+use the owner-assisted option below.
+
+#### Pair with another device
+
 1. On the unlocked owner device, finish two-way sync with one current version.
    In **Google Drive**, choose **Add device** and authorize with an enrolled
    credential. Keep this device unlocked.
 2. On the new device choose **Open from Google Drive**. On desktop choose a
    new local folder. On mobile the app uses its empty private vault location.
-   Sign in to the same Google account. Start only one pairing at a time.
+   Sign in to the same Google account and choose **Pair with another device**.
+   Start only one pairing at a time.
 3. Choose **Check for device** on the owner. Compare all six groups on the
    two screens. Cancel if any group differs or either screen is unavailable.
    Confirm the match on the owner first, then on the new device. Use the

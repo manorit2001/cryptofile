@@ -134,12 +134,12 @@ registration on the same key does not demonstrate interoperability.
   the CTAP2 extension.
 - **Apple:** `client/apple/PasskeyAdapter.swift` requests the
   [platform provider](https://developer.apple.com/documentation/authenticationservices/asauthorizationplatformpublickeycredentialprovider)
-  for iCloud Keychain. Apple documents a separate
+  for iCloud Keychain. Builds with Swift 6.3 or later also offer the
   [physical security key provider](https://developer.apple.com/documentation/authenticationservices/asauthorizationsecuritykeypublickeycredentialprovider)
   with PRF support for [registration](https://developer.apple.com/documentation/authenticationservices/asauthorizationsecuritykeypublickeycredentialregistrationrequest/prf-964zl)
   and [assertion](https://developer.apple.com/documentation/authenticationservices/asauthorizationsecuritykeypublickeycredentialassertionrequest/prf-7pp6b)
-  starting in iOS and macOS 26.4. Platform passkey support on older OS versions
-  does not establish physical YubiKey PRF support.
+  starting in iOS and macOS 26.4. Earlier systems use the platform provider.
+  Physical YubiKey interoperability still needs verification.
 
 ## Linux browser development
 
