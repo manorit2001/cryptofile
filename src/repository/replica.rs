@@ -248,6 +248,9 @@ impl Repository {
 }
 
 #[cfg(test)]
+mod browser_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[derive(Default)]
