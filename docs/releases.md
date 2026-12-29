@@ -42,6 +42,7 @@ branch rules require linear history and block force-pushes and deletion.
   uses an App Store distribution profile and is not a direct-install download;
   App Store Connect or TestFlight distribution is separate.
 
-Use the GitHub Actions environment settings for signing credentials. The
-Windows Google Desktop OAuth credential is separate from Authenticode signing.
+Use the GitHub Actions environment settings for signing credentials. Configure
+[Drive authorization](oauth.md) separately. Each desktop build accepts its own
+Google Desktop client ID and matching secret. Without an ID, Drive is disabled.
 The iOS release requires its Google iOS client ID before the unsigned build.

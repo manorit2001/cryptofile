@@ -39,13 +39,27 @@ pub struct Config<'a> {
 }
 
 // Mobile requires the native redirect flow; never send it through desktop loopback.
+fn desktop_credentials() -> (Option<&'static str>, Option<&'static str>) {
+    match std::env::consts::OS {
+        "windows" => (
+            option_env!("CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID"),
+            option_env!("CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET"),
+        ),
+        "linux" => (
+            option_env!("CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID"),
+            option_env!("CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET"),
+        ),
+        "macos" => (
+            option_env!("CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID"),
+            option_env!("CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET"),
+        ),
+        _ => (None, None),
+    }
+}
+
 pub(crate) fn desktop_client() -> Option<&'static str> {
-    let client_id = match std::env::consts::OS {
-        "windows" => option_env!("CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID"),
-        "linux" => option_env!("CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID"),
-        "macos" => option_env!("CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID"),
-        _ => None,
-    }?;
+    let (client_id, _) = desktop_credentials();
+    let client_id = client_id?;
     Config { client_id }.validate().ok()?;
     Some(client_id)
 }
@@ -417,13 +431,14 @@ enum Grant<'a> {
 }
 fn token_fields<'a>(
     client_id: &'a str,
-    client_secret: Option<&'a str>,
+    desktop: (Option<&'a str>, Option<&'a str>),
     grant: &[(&'a str, &'a str)],
     kind: Grant<'_>,
 ) -> Vec<(&'a str, &'a str)> {
     let mut fields = vec![("client_id", client_id)];
-    if !matches!(kind, Grant::Session) {
-        if let Some(secret) = client_secret.filter(|secret| !secret.is_empty()) {
+    let (desktop_id, secret) = desktop;
+    if !matches!(kind, Grant::Session) && desktop_id == Some(client_id) {
+        if let Some(secret) = secret.filter(|secret| valid(secret)) {
             fields.push(("client_secret", secret));
         }
     }
@@ -433,13 +448,7 @@ fn token_fields<'a>(
 
 fn exchange(config: Config<'_>, grant: &[(&str, &str)], kind: Grant<'_>) -> Result<Tokens, Error> {
     let start = Instant::now();
-    // Use the build-time credential only with its matching Windows registration.
-    let secret = if cfg!(windows) && desktop_client() == Some(config.client_id) {
-        option_env!("CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET")
-    } else {
-        None
-    };
-    let fields = token_fields(config.client_id, secret, grant, kind);
+    let fields = token_fields(config.client_id, desktop_credentials(), grant, kind);
     let bytes = Zeroizing::new(
         post(TOKEN, &fields)?
             .into_with_config()
@@ -557,6 +566,7 @@ mod tests {
     #[test]
     fn desktop_token_requests_send_configured_secret_for_both_grants() {
         let secret = Some("test-desktop-secret");
+        let desktop = (Some("desktop"), secret);
         let code = [
             ("grant_type", "authorization_code"),
             ("code_verifier", "verifier"),
@@ -566,18 +576,23 @@ mod tests {
             (&code[..], Grant::Desktop),
             (&refresh[..], Grant::Refresh("token")),
         ] {
-            let fields = token_fields("desktop", secret, grant, kind);
+            let fields = token_fields("desktop", desktop, grant, kind);
             assert!(fields.contains(&("client_secret", "test-desktop-secret")));
             assert_eq!(&fields[2..], grant);
         }
-        assert_eq!(
-            token_fields("mobile", secret, &code, Grant::Session).len(),
-            3
-        );
-        assert_eq!(
-            token_fields("desktop", Some(""), &code, Grant::Desktop).len(),
-            3
-        );
+        for fields in [
+            token_fields("desktop", desktop, &code, Grant::Session),
+            token_fields("other", desktop, &code, Grant::Desktop),
+            token_fields("desktop", (None, secret), &code, Grant::Desktop),
+            token_fields(
+                "desktop",
+                (Some("desktop"), Some("")),
+                &code,
+                Grant::Desktop,
+            ),
+        ] {
+            assert!(!fields.iter().any(|(name, _)| *name == "client_secret"));
+        }
     }
 
     #[test]

@@ -1,6 +1,10 @@
 name: Linux signed release
 on:
   workflow_call:
+    secrets:
+      CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET:
+        description: Linux Desktop OAuth client secret, required when its client ID is set
+        required: false
 permissions:
   contents: read
 defaults:
@@ -29,10 +33,16 @@ jobs:
       - name: Build Rust CLI and bridge with direct CTAP2 support
         env:
           CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID }}
+          CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET: ${{ vars.CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID != '' && secrets.CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET || '' }}
         run: |
+          if [[ -n "$CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID" && -z "$CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET" ]]; then
+            echo 'Missing CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET for configured CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID' >&2
+            exit 1
+          fi
           cargo +stable build --release --workspace --locked --features vault-bridge/ctap2
           if [[ -n "$CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID" ]]; then
             LC_ALL=C grep -aFq -- "$CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID" target/release/libvault_bridge.so
+            LC_ALL=C grep -aFq -- "$CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET" target/release/libvault_bridge.so
           fi
       - name: Build and archive Flutter bundle
         working-directory: client

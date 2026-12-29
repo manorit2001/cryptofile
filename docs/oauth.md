@@ -1,22 +1,26 @@
 # Google Drive authorization
 
-The publisher registers a Google Desktop OAuth client per desktop platform,
-enables Drive, and supplies the public client ID to Cargo at build time via
-`CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID`, `CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID`, or
-`CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID`. The Windows preview reads the matching
-Actions repository variable; the Linux check build and macOS build do likewise.
-Configured builds check that the public ID is present in the resulting native
-library or application. Missing configuration disables Drive. Hosts also
-need protected token storage. Mobile never uses the desktop loopback callback.
+The publisher registers a Google **Desktop app** client per desktop platform
+and enables Drive. Configure each release with the matching pair from that
+registration:
 
-Connect Google Drive opens the system browser on request. Authorization uses
-PKCE S256, random state, an IPv4 loopback callback and only `drive.file`.
-The Windows registration requires its matching desktop client secret for
-both code exchange and refresh. Set `CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET`
-as a GitHub Actions repository secret for the Windows preview build. The
-credential is embedded in the desktop app and cannot be kept confidential;
-use the secret from the **Desktop app** registration, never one from a web
-client. PKCE is still required. See [Google's installed-app OAuth documentation](https://developers.google.com/identity/protocols/oauth2/native-app).
+| Platform | Actions repository variable | Actions repository secret |
+| --- | --- | --- |
+| Windows | `CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID` | `CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET` |
+| Linux | `CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID` | `CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET` |
+| macOS | `CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID` | `CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET` |
+
+For local builds, supply the same pair as environment variables to Cargo (or
+to the Flutter macOS build that invokes Cargo). Leave the ID unset to build
+without Drive. Releases with an ID require its secret and check that the native
+artifact contains both. Hosts also need protected token storage.
+
+Connect Google Drive opens the system browser on request. Desktop authorization
+uses PKCE S256, random state, an IPv4 loopback callback and only `drive.file`.
+The matching desktop secret is sent to Google's token endpoint for both code
+exchange and refresh. It is embedded in the desktop app and cannot be kept
+confidential; never use a Web client secret. Mobile uses its native flows
+without this desktop credential. See [Google's installed-app OAuth documentation](https://developers.google.com/identity/protocols/oauth2/native-app).
 
 Windows uses current-user DPAPI. Linux uses libsecret and the default Secret
 Service collection; macOS uses the default Keychain. Unlock the store before

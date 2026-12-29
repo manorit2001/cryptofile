@@ -22,10 +22,14 @@ jobs:
   macos:
     needs: checks
     uses: ./.github/workflows/macos-release.yml
+    secrets:
+      CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET }}
 
   linux:
     needs: checks
     uses: ./.github/workflows/linux-release.yml
+    secrets:
+      CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET }}
 
   android:
     needs: checks

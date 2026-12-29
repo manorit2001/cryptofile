@@ -1,6 +1,10 @@
 name: Signed macOS release
 on:
   workflow_call:
+    secrets:
+      CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET:
+        description: macOS Desktop OAuth client secret, required when its client ID is set
+        required: false
 permissions:
   contents: read
 jobs:
@@ -28,12 +32,17 @@ jobs:
         working-directory: client
         env:
           CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID }}
+          CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET: ${{ vars.CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID != '' && secrets.CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET || '' }}
           PASSKEY_RP: ${{ vars.CRYPTOFILE_PASSKEY_RP }}
         run: |
           set -euo pipefail
           id="$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID"
           if [[ -n $id && ! $id =~ ^[A-Za-z0-9-]{1,128}\.apps\.googleusercontent\.com$ ]]; then
             echo 'Invalid publisher macOS OAuth client ID' >&2
+            exit 1
+          fi
+          if [[ -n "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" && -z "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET" ]]; then
+            echo 'Missing CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET for configured CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID' >&2
             exit 1
           fi
           options=()
@@ -54,7 +63,10 @@ jobs:
             grep -q ' _vault_request_at$' "$RUNNER_TEMP/bridge-symbols"
             grep -q ' _vault_passkey_request$' "$RUNNER_TEMP/bridge-symbols"
           done
-          if [[ -n $id ]]; then LC_ALL=C grep -aFq -- "$id" "$bin"; fi
+          if [[ -n $id ]]; then
+            LC_ALL=C grep -aFq -- "$id" "$bin"
+            LC_ALL=C grep -aFq -- "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET" "$bin"
+          fi
           ditto -c -k --keepParent --sequesterRsrc "$app" "$RUNNER_TEMP/unsigned-macos.zip"
           echo "passkey-rp=${PASSKEY_RP:-native}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
