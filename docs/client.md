@@ -199,7 +199,7 @@ if you cancel. A failed write can leave a partial copy. Transfers through the
 picker are capped at 4 MiB. Providers can store data remotely. Choose a trusted
 destination.
 
-For Windows pairing, open a separate copy on the recipient PC. Exchange the
+For Windows peer access, open a separate copy on the recipient PC. Exchange the
 header fingerprint and snapshot ID independently of the copy. Send the device
 request to the owner and compare the full confirmation code on a trusted channel.
 The owner approves with fresh hardware verification. Keep the returned grant to
@@ -230,6 +230,11 @@ The list contains no credentials or file contents. If a save fails the app warns
 that previously saved paths may remain. Mobile uses one app-private vault root.
 
 ## Drive and browser boundaries
+
+To open an existing native vault on another device, use **Add device** on
+the synced owner and **Open from Google Drive** on the new device. Compare
+the two screens and confirm with the enrolled primary credential. See the
+[setup instructions](sync.md#open-the-same-vault-on-another-device).
 
 Open **Google Drive** to connect an account, start two-way sync,
 and check or resume it manually. See [sync](sync.md) for eligibility, full-copy

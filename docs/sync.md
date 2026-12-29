@@ -25,13 +25,41 @@ inventory independently and reconcile remote objects before relying on them.
 
 ## Native two-way sync (experimental)
 
-On a second supported desktop, use the official backup workflow to create a
-separate full backup, then register it as an owner copy using the primary hardware
-key and the current header fingerprint and sole head ID obtained directly from
-the owner. Registration refuses existing checkpoints. Keep the original backup
-separate. A one-key hardware vault can enroll and sync without a backup drill;
-once a second hardware key is enrolled, complete a fresh drill for the current
-header before using the copy.
+### Open the same vault on another device
+
+1. On the unlocked owner device, finish two-way sync with one current version.
+   In **Google Drive**, choose **Add device** and authorize with an enrolled
+   credential. Keep this device unlocked.
+2. On the new device choose **Open from Google Drive**. On desktop choose a
+   new local folder. On mobile the app uses its empty private vault location.
+   Sign in to the same Google account. Start only one pairing at a time.
+3. Choose **Check for device** on the owner. Compare all six groups on the
+   two screens. Cancel if any group differs or either screen is unavailable.
+   Confirm the match on the owner first, then on the new device. Use the
+   original primary credential there. Both devices need compatible credentials,
+   transports and app builds with Drive enabled. Accept the invitation within ten
+   minutes. The download can finish later. Locking cancels setup.
+4. The new device verifies and opens the full history, including deleted files.
+   Connect Drive separately to enable ongoing sync. With a second hardware
+   key, verify a fresh backup on the new device before editing or syncing.
+
+The comparison authenticates an ephemeral X25519 exchange bound to the Drive
+account and both device keys. The owner sends the wrapped header, its hash,
+the current head and the matching announcement digest in an encrypted message.
+Drive can hide or replay files. The comparison and live owner approval establish
+which version to use at approval time; they cannot establish whether another
+copy has unpublished edits. The new device verifies the signed announcement,
+all dependencies and ancestry before publishing its checkpoint and header.
+The setup sign-in grants no ongoing sync access to the app. Public pairing
+messages and an encrypted invitation can remain in Drive after setup; the
+session keys are never saved. A Drive login alone cannot unlock the vault.
+
+The existing manual desktop workflow remains available: make a separate full
+backup and register the copy with the primary credential and the current header
+fingerprint and sole head ID obtained independently from the owner. Keep the
+original backup separate. Both workflows refuse existing checkpoints.
+
+### Sync enrolled copies
 
 Open **Google Drive**, connect the same Google account on each
 enrolled copy and explicitly start two-way sync. Native uploads go into a Drive
@@ -42,12 +70,10 @@ for recovery. The first check runs immediately; use
 history**, including deleted content. A hardware authorization opens the session.
 On desktop, automatic checks are attempted after saves and every two minutes while
 unlocked, when AC power is confirmed on Windows, Linux or macOS. Battery or
-unknown power skips automatic checks. Mobile uses manual checks and requires an
-already enrolled owner copy; registering another owner copy requires desktop
-setup. Eligibility also requires a hardware-unlocked owner, any required
-current-header backup drill, and no blocking edit or review. Confirm the selected
-account and exchange the header fingerprint and head ID independently through a
-trusted channel. Drive access does not replace the primary credential: losing it
+unknown power skips automatic checks. Mobile uses manual checks. Eligibility
+also requires a hardware-unlocked owner, any required current-header backup
+drill, and no blocking edit or review. Confirm the selected account. Drive
+access does not replace the primary credential: losing it
 without a backup key or offline recovery key permanently prevents unlock.
 
 Before adding either fallback key, sync existing copies and stop sync. Adding a key

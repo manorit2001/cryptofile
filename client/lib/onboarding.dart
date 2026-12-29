@@ -485,6 +485,31 @@ extension _Onboarding on _HomeState {
           ),
         ),
       ],
+      if (!creating &&
+          pending == null &&
+          !justCreated &&
+          !offlineRestore &&
+          driveReady &&
+          hardwareReady)
+        ExpansionTile(
+          leading: const Icon(Icons.devices),
+          title: const Text('Open from Google Drive'),
+          children: [
+            const Text(
+              'On the synced device, choose Add device. Sign in with the same Google account and have your primary credential ready. Setup expires after 10 minutes.',
+            ),
+            if (widget.root == null)
+              folder(
+                pairDestination,
+                'New vault folder',
+                suggested: 'Cryptofile Vault',
+              ),
+            FilledButton(
+              onPressed: () => run((token) => pairDrive(token, owner: false)),
+              child: const Text('Find device on Google Drive'),
+            ),
+          ],
+        ),
       if (widget.runtimeConfig &&
           pending == null &&
           !justCreated &&
@@ -494,7 +519,7 @@ extension _Onboarding on _HomeState {
               ? driveUnavailable
               : creating
               ? 'Select Open vault to restore a Drive backup. Connect after setup to upload.'
-              : 'Unlock to connect Drive. Manual sync requires an enrolled hardware vault. Restore a recovery kit on desktop.',
+              : 'Unlock a local vault to connect Drive, or open a synced vault from another device. Recovery kits require desktop.',
         ),
       if (recoverySetup != null)
         TextButton(onPressed: lock, child: const Text('Cancel and lock')),

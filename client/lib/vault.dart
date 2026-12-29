@@ -190,6 +190,18 @@ class Vault {
       if (!unlock && (autoScrub || autoUpload) && headerPin != null)
         'header': headerPin,
     });
+    return _versions(result, unlock: unlock);
+  }
+
+  Future<List<Version>> finishPair() async {
+    final result = await transport(repo, {
+      'op': 'pair-finish',
+      'hardware': 'primary',
+    });
+    return _versions(result, unlock: true);
+  }
+
+  List<Version> _versions(Map<String, dynamic> result, {required bool unlock}) {
     maintenance = result['maintenance'] as String?;
     maintenancePending = result['pending'] as int?;
     if (unlock) {

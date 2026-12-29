@@ -17,6 +17,7 @@ import 'vault.dart';
 part 'workspace.dart';
 
 part 'onboarding.dart';
+part 'drive_pairing.dart';
 
 void _actionFailed(Object error) {
   diagnostics.event(DiagnosticEvent.actionFailed);
@@ -180,6 +181,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   List<String> peerFiles = [];
   bool pairingOpen = false;
   final recoveryKit = TextEditingController(),
+      pairDestination = TextEditingController(),
       driveDestination = TextEditingController(),
       recoveryPin = TextEditingController();
   String? inventoryPin;
@@ -460,6 +462,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       pairData,
       pairCode,
       recoveryKit,
+      pairDestination,
       driveDestination,
       recoveryPin,
     ]) {
@@ -470,7 +473,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (choosingDocument &&
+    if (((pairingTarget && authorizingDrive) || choosingDocument) &&
         secret == null &&
         state != AppLifecycleState.detached) {
       return;
@@ -482,6 +485,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
   }
 
+  bool pairingTarget = false;
+  DialogRoute<bool>? pairingDialog;
+
   void cancelDriveAuthorization() {
     if (!authorizingDrive) return;
     authorizingDrive = false;
@@ -491,6 +497,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   void lock() => setState(() {
     if (Platform.isMacOS) unawaited(releaseVaultBookmark());
     cancelDriveAuthorization();
+    final dialog = pairingDialog;
+    if (dialog != null && dialog.isActive) {
+      dialog.navigator?.removeRoute(dialog);
+    }
     finishSetupStep(false);
     if (widget.transport == nativeRequest) lockNative();
     epoch++;
@@ -538,6 +548,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       pairData,
       pairCode,
       recoveryKit,
+      pairDestination,
       driveDestination,
       recoveryPin,
     ]) {
@@ -582,6 +593,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   void arm() {
+    if (pairingTarget && secret == null) return;
     timer?.cancel();
     timer = Timer(Duration(minutes: shortLock ? 1 : 5), lock);
   }
@@ -720,6 +732,56 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
   }
 
+  void applySession(
+    Vault session,
+    List<Version> result,
+    String candidate,
+    String? hardware,
+  ) {
+    if (secret == null &&
+        widget.root == null &&
+        !offlineRestore &&
+        !session.recoveryOnly) {
+      unawaited(recentVaults.remember(repo.text));
+    }
+    justCreated = false;
+    syncHeader = session.header;
+    // Drive identity alone does not grant Windows peer or file permissions.
+    ownerPin = Platform.isWindows || !widget.runtimeConfig
+        ? session.header
+        : null;
+    pairingOutput = null;
+    peerFiles = [];
+    pairData.clear();
+    pairCode.clear();
+    pairingOpen = false;
+    scrubDue = session.scrubDue;
+    driveConfigured = session.driveConfigured;
+    if (secret == null) driveConnected = session.driveConnected;
+    hasRecoveryKey = session.hasRecoveryKey;
+    needsBackupKey = session.needsBackupKey;
+    canAddRecovery = session.canAddRecovery;
+    needsDrill = session.needsDrill;
+    recoveryOnly = session.recoveryOnly;
+    hardwareRole ??= hardware;
+    secret = session.handle ?? candidate;
+    pending = null;
+    key.clear();
+    review = null;
+    confirmBranch = null;
+    search.clear();
+    destination.clear();
+    editedNote.clear();
+    replacement.clear();
+    adding = null;
+    versions = result;
+    selected = result.firstOrNull;
+    inventoryPin = null;
+    restore = null;
+    verified = null;
+    path.clear();
+  }
+
   Future<void> refresh(
     int token, [
     String? hardware,
@@ -818,48 +880,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       message = 'Recovery confirmed. Use your primary key to unlock.';
       return;
     }
-    if (secret == null &&
-        widget.root == null &&
-        !offlineRestore &&
-        !session.recoveryOnly) {
-      unawaited(recentVaults.remember(repo.text));
-    }
-    justCreated = false;
-    syncHeader = session.header;
-    // Drive identity alone does not grant Windows peer or file permissions.
-    ownerPin = Platform.isWindows || !widget.runtimeConfig
-        ? session.header
-        : null;
-    pairingOutput = null;
-    peerFiles = [];
-    pairData.clear();
-    pairCode.clear();
-    pairingOpen = false;
-    scrubDue = session.scrubDue;
-    driveConfigured = session.driveConfigured;
-    if (secret == null) driveConnected = session.driveConnected;
-    hasRecoveryKey = session.hasRecoveryKey;
-    needsBackupKey = session.needsBackupKey;
-    canAddRecovery = session.canAddRecovery;
-    needsDrill = session.needsDrill;
-    recoveryOnly = session.recoveryOnly;
-    hardwareRole ??= hardware;
-    secret = session.handle ?? candidate;
-    pending = null;
-    key.clear();
-    review = null;
-    confirmBranch = null;
-    search.clear();
-    destination.clear();
-    editedNote.clear();
-    replacement.clear();
-    adding = null;
-    versions = result;
-    selected = result.firstOrNull;
-    inventoryPin = null;
-    restore = null;
-    verified = null;
-    path.clear();
+    applySession(session, result, candidate, hardware);
     if (!fromSync) arm();
     if (afterWrite && syncNow != null) {
       if (mobileOAuth) {
@@ -1374,22 +1395,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     if (mobileOAuth) {
                       final url = await vault.beginDrive(privilegedCredential);
                       if (!mounted || t != epoch) return;
-                      authorizingDrive = true;
-                      String? callbackUrl;
-                      try {
-                        callbackUrl = await oauth.invokeMethod<String>(
-                          'authorize',
-                          url,
-                        );
-                      } finally {
-                        if (t == epoch) authorizingDrive = false;
-                      }
-                      if (!mounted ||
-                          t != epoch ||
-                          callbackUrl == null ||
-                          callbackUrl.isEmpty) {
-                        return;
-                      }
+                      final callbackUrl = await authorizeDrive(t, url);
+                      if (callbackUrl == null) return;
                       await vault.finishDrive(
                         privilegedCredential,
                         callbackUrl,
@@ -1426,6 +1433,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             const Text(
               'Finish file actions, transfers or review and select the current version before syncing.',
             ),
+          if (replicaSupported &&
+              driveConnected == true &&
+              !conflict &&
+              version?.head == true)
+            OutlinedButton(
+              onPressed: syncBlocked
+                  ? null
+                  : () => run((token) => pairDrive(token, owner: true)),
+              child: const Text('Add device'),
+            ),
           if (syncNow != null) ...[
             FilledButton(
               onPressed: syncBlocked
@@ -1448,11 +1465,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           else ...[
             if (mobileOAuth)
               const Text(
-                'Manual sync only. Connect the same Google account on an already enrolled copy of this vault. Adding another owner copy requires desktop setup.',
+                'Manual sync only. Connect the same Google account on an already enrolled copy of this vault. After syncing, use Add device to set up another copy.',
               )
             else
               const Text(
-                'First device: connect Drive and start sync. On another supported desktop, register a separate full backup as an owner copy, then connect the same Google account. A restored snapshot stays read-only.',
+                'First device: connect Drive and start sync. After syncing, use Add device or register a separate full backup on another supported desktop. A restored snapshot stays read-only.',
               ),
             if (!mobileOAuth && version != null && version.head) ...[
               const Text(
