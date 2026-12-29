@@ -138,7 +138,9 @@ jobs:
       - name: Build portable Windows preview
         working-directory: client
         run: |
-          flutter build windows --release --no-pub "--dart-define=CRYPTOFILE_PASSKEY_RP=$env:CRYPTOFILE_PASSKEY_RP"
+          flutter build windows --release "--dart-define=CRYPTOFILE_PASSKEY_RP=$env:CRYPTOFILE_PASSKEY_RP"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git diff --exit-code -- pubspec.lock
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($file in 'vault_bridge.dll','vault.exe') {
             Copy-Item "..\target\release\$file" build\windows\x64\runner\Release
