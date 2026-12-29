@@ -56,7 +56,7 @@ impl FileVersion {
     }
 }
 
-impl Store {
+impl<B: crate::ObjectStorage> Store<B> {
     /// Store immutable chunks, then publish their encrypted manifest. Keep the
     /// returned ID and version in trusted storage. Use a random per-file key.
     pub fn put_file(
@@ -100,6 +100,7 @@ impl Store {
         Ok((id, digest.finalize()))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn rekey_file(
         &self,
         source: (&[u8; 32], FileVersion, ObjectId),
@@ -173,7 +174,7 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::fs;

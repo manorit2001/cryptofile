@@ -4,20 +4,30 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
     KeyInit, XChaCha20Poly1305,
 };
+use std::io;
+use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
+    io::{Read, Write},
+    path::Path,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use tempfile::NamedTempFile;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod client;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod diagnostics;
 pub mod keys;
 mod manifest;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod oauth;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod redundancy;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod repository;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sync;
 pub use manifest::{FileVersion, MAX_FILE};
 
@@ -32,16 +42,25 @@ const HEADER: usize = PREFIX.len() + NONCE;
 )]
 pub struct ObjectId(pub [u8; 32]);
 
-pub struct Store(PathBuf);
+/// Storage for immutable ciphertext. Bound reads to `MAX_OBJECT` before allocation.
+pub trait ObjectStorage {
+    fn read_object(&self, id: ObjectId) -> io::Result<Vec<u8>>;
+    fn write_object(&self, id: ObjectId, bytes: &[u8]) -> io::Result<()>;
+}
+
+pub const MAX_OBJECT: usize = HEADER + TAG + MAX_CHUNK;
+pub struct Store<B = PathBuf>(B);
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "chunk verification failed")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Publish only complete data, without replacing an existing destination.
 pub fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     publish_guarded(path, |f| f.write_all(bytes), || Ok(()))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn publish_guarded(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
@@ -61,6 +80,7 @@ fn publish_guarded(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
         fs::create_dir_all(&root)?;
@@ -82,63 +102,96 @@ impl Store {
     }
 
     fn path(&self, id: ObjectId) -> PathBuf {
-        self.0
-            .join(blake3::Hash::from_bytes(id.0).to_hex().as_str())
+        object_path(&self.0, id)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn object_path(root: &Path, id: ObjectId) -> PathBuf {
+    root.join(blake3::Hash::from_bytes(id.0).to_hex().as_str())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ObjectStorage for PathBuf {
+    fn read_object(&self, id: ObjectId) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        File::open(object_path(self, id))?
+            .take((MAX_OBJECT + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn write_object(&self, id: ObjectId, bytes: &[u8]) -> io::Result<()> {
+        publish(&object_path(self, id), bytes)
+    }
+}
+
+impl<B: ObjectStorage> Store<B> {
+    pub fn from_storage(storage: B) -> Self {
+        Self(storage)
     }
 
     /// Caller supplies a random per-file key. Never pass a password directly.
     pub fn put(&self, key: &[u8; 32], plain: &[u8]) -> io::Result<ObjectId> {
-        if plain.len() > MAX_CHUNK {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let mut nonce = [0; NONCE];
-        getrandom::getrandom(&mut nonce).map_err(|_| io::Error::other("entropy unavailable"))?;
-        let cipher = XChaCha20Poly1305::new(key.into());
-        let sealed = cipher
-            .encrypt(
-                (&nonce).into(),
-                Payload {
-                    msg: plain,
-                    aad: PREFIX,
-                },
-            )
-            .map_err(|_| invalid())?;
-        let bytes = [PREFIX, &nonce, &sealed].concat();
-        let id = ObjectId(*blake3::hash(&bytes).as_bytes());
-        publish(&self.path(id), &bytes)?;
+        let (id, bytes) = encrypt_chunk(key, plain)?;
+        self.0.write_object(id, &bytes)?;
         Ok(id)
     }
 
     /// The expected ID must come from an independently authenticated manifest.
     pub fn get(&self, key: &[u8; 32], id: ObjectId) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        File::open(self.path(id))?
-            .take((HEADER + TAG + MAX_CHUNK + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        Self::decrypt_chunk(key, id, &bytes)
-    }
-
-    pub(crate) fn decrypt_chunk(key: &[u8; 32], id: ObjectId, bytes: &[u8]) -> io::Result<Vec<u8>> {
-        const LIMIT: usize = HEADER + TAG + MAX_CHUNK;
-        if !(HEADER + TAG..=LIMIT).contains(&bytes.len())
-            || !bytes.starts_with(PREFIX)
-            || blake3::hash(bytes).as_bytes() != &id.0
-        {
-            return Err(invalid());
-        }
-        XChaCha20Poly1305::new(key.into())
-            .decrypt(
-                (&bytes[PREFIX.len()..HEADER]).into(),
-                Payload {
-                    msg: &bytes[HEADER..],
-                    aad: PREFIX,
-                },
-            )
-            .map_err(|_| invalid())
+        decrypt_chunk(key, id, &self.0.read_object(id)?)
     }
 }
 
-#[cfg(test)]
+/// Encrypt one object with a random nonce and a per-file key.
+pub fn encrypt_chunk(key: &[u8; 32], plain: &[u8]) -> io::Result<(ObjectId, Vec<u8>)> {
+    if plain.len() > MAX_CHUNK {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let nonce = keys::random::<NONCE>()?;
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let sealed = cipher
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: plain,
+                aad: PREFIX,
+            },
+        )
+        .map_err(|_| invalid())?;
+    let bytes = [PREFIX, &nonce, &sealed].concat();
+    let id = ObjectId(*blake3::hash(&bytes).as_bytes());
+    Ok((id, bytes))
+}
+
+/// Authenticate an object against an independently trusted ID.
+pub fn decrypt_chunk(key: &[u8; 32], id: ObjectId, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    if !(HEADER + TAG..=MAX_OBJECT).contains(&bytes.len())
+        || !bytes.starts_with(PREFIX)
+        || blake3::hash(bytes).as_bytes() != &id.0
+    {
+        return Err(invalid());
+    }
+    XChaCha20Poly1305::new(key.into())
+        .decrypt(
+            (&bytes[PREFIX.len()..HEADER]).into(),
+            Payload {
+                msg: &bytes[HEADER..],
+                aad: PREFIX,
+            },
+        )
+        .map_err(|_| invalid())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Store {
+    pub(crate) fn decrypt_chunk(key: &[u8; 32], id: ObjectId, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        decrypt_chunk(key, id, bytes)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     #[test]
@@ -196,6 +249,72 @@ mod tests {
             let plain = vec![1; size];
             assert_eq!(s.get(&key, s.put(&key, &plain)?)?, plain);
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod interoperability {
+    use super::*;
+    use std::{cell::RefCell, collections::HashMap};
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    #[derive(Default)]
+    pub(crate) struct Memory {
+        objects: RefCell<HashMap<ObjectId, Vec<u8>>>,
+    }
+
+    impl ObjectStorage for Memory {
+        fn read_object(&self, id: ObjectId) -> io::Result<Vec<u8>> {
+            self.objects
+                .borrow()
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+        fn write_object(&self, id: ObjectId, bytes: &[u8]) -> io::Result<()> {
+            assert!(self
+                .objects
+                .borrow_mut()
+                .insert(id, bytes.to_vec())
+                .is_none());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn native_v1_objects() -> io::Result<()> {
+        let store = Store::from_storage(Memory::default());
+        let version = FileVersion {
+            vault_id: [1; 16],
+            file_id: [2; 16],
+            generation: 3,
+        };
+        let key = [4; 32];
+        // Captured from Store::put_file on native with synthetic data.
+        let manifest = include_bytes!("fixtures/manifest.v1");
+        let chunk = include_bytes!("fixtures/chunk.v1");
+        let id = ObjectId(*blake3::hash(manifest).as_bytes());
+        store.0.write_object(id, manifest)?;
+        store
+            .0
+            .write_object(ObjectId(*blake3::hash(chunk).as_bytes()), chunk)?;
+        assert_eq!(store.restore_file(&key, version, id)?, b"native fixture");
+        assert!(store
+            .restore_file(
+                &key,
+                FileVersion {
+                    generation: 4,
+                    ..version
+                },
+                id
+            )
+            .is_err());
+        let new = store.put_file(&key, version, b"new")?;
+        assert_eq!(store.restore_file(&key, version, new)?, b"new");
+        store.0.objects.borrow_mut().get_mut(&new).unwrap()[HEADER] ^= 1;
+        assert!(store.restore_file(&key, version, new).is_err());
         Ok(())
     }
 }

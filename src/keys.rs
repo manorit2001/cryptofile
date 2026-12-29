@@ -6,10 +6,11 @@ use chacha20poly1305::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+use std::{io, time::Duration};
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -150,9 +151,11 @@ fn signing(master: &Key) -> SigningKey {
     SigningKey::from_bytes(&derive("cryptofile admin signing v1", master))
 }
 impl Slot {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prf_mode(&self) -> io::Result<PrfMode> {
         self.credential.as_ref().map(|c| c.mode).ok_or_else(invalid)
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn credential_id(&self) -> io::Result<&[u8]> {
         self.credential
             .as_ref()
@@ -270,6 +273,7 @@ impl Admin {
     pub fn create_vault(self) -> io::Result<Header> {
         self.header(random()?, 1)
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn initialize(self) -> io::Result<(Header, SigningKey)> {
         Ok((self.header(random()?, 1)?, signing(&self.master)))
     }
@@ -295,6 +299,7 @@ impl Admin {
         }
         header.wrapped.open(VAULT, &self.master, trusted)
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn repository_keys(
         self,
         header: &Header,
@@ -471,7 +476,7 @@ impl Vault {
     }
     pub fn put_file(
         &mut self,
-        store: &Store,
+        store: &Store<impl crate::ObjectStorage>,
         version: FileVersion,
         plain: &[u8],
     ) -> io::Result<(ObjectId, FileKey)> {
@@ -482,7 +487,7 @@ impl Vault {
     }
     pub fn restore_file(
         &mut self,
-        store: &Store,
+        store: &Store<impl crate::ObjectStorage>,
         version: FileVersion,
         id: ObjectId,
         file: &FileKey,
@@ -496,6 +501,8 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
     fn roundtrip<T: Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
         serde_json::from_slice(&encode(value).unwrap()).unwrap()
     }
@@ -517,8 +524,7 @@ mod tests {
         let grant = admin()?.approve(&header, state, roundtrip(&original), original.code()?)?;
         let restored = Device::from_secret(device.secret());
         let mut peer = restored.unlock(state, original, &roundtrip(&grant))?;
-        let dir = tempfile::tempdir()?;
-        let store = Store::open(dir.path())?;
+        let store = Store::from_storage(crate::interoperability::Memory::default());
         let version = FileVersion {
             vault_id: state.id,
             file_id: [9; 16],
@@ -550,9 +556,13 @@ mod tests {
         assert!(peer
             .restore_file(&store, version, new_id, &new_key)
             .is_err());
-        peer.last -= IDLE;
-        assert!(peer.restore_file(&store, version, object, &file).is_err());
-        assert!(peer.key.is_none());
+        // The browser's monotonic clock may be younger than IDLE.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            peer.last -= IDLE;
+            assert!(peer.restore_file(&store, version, object, &file).is_err());
+            assert!(peer.key.is_none());
+        }
         owner.lock();
         assert!(owner.put_file(&store, version, b"locked").is_err());
         Ok(())
@@ -580,11 +590,15 @@ mod tests {
         assert!(admin()?
             .approve(&header, state, weak, weak.code()?)
             .is_err());
-        let mut expired = admin()?;
-        expired.verified -= IDLE;
-        assert!(expired
-            .approve(&header, state, request, request.code()?)
-            .is_err());
+        // The browser's monotonic clock may be younger than IDLE.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut expired = admin()?;
+            expired.verified -= IDLE;
+            assert!(expired
+                .approve(&header, state, request, request.code()?)
+                .is_err());
+        }
         let mut grant = admin()?.approve(&header, state, request, request.code()?)?;
         assert!(device
             .unlock(state, device.request(state)?, &grant)
