@@ -1,3 +1,4 @@
+import { syncVault, SyncError } from './sync.mjs';
 import init, * as core from './pkg/vault_core.js';
 import { connectDrive } from './drive.mjs';
 import { openDownloads } from './download.mjs';
@@ -22,8 +23,11 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       headers: { 'Content-Type': 'application/json', 'X-Cryptofile': '1' },
       body: JSON.stringify({ action, vault: session.vault_id(), header: session.header_id(), head, next }),
     });
-    if (!response.ok || (await response.json()).ok !== true) throw Error();
+    if (!response.ok) throw Error();
+    const result = await response.json();
+    if (result.ok !== true) throw Error();
     signal.throwIfAborted();
+    return result;
   }
 
   async function enableWriterOption(opened, signal, paired = false) {
@@ -58,7 +62,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       catch (error) {
         if (controller && controller === owner && !controller.signal.aborted) {
           lock();
-          message(error.name === 'NotAllowedError' ? 'Passkey verification cancelled.' : failure, true);
+          message(error instanceof SyncError ? error.message : error.name === 'NotAllowedError' ? 'Passkey verification cancelled.' : failure, true);
         }
       }
     }, failure, 'file_operation_failed');
@@ -147,6 +151,17 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     opened.writable = true;
     display(opened, signal);
   }, 'Local editing requires the primary passkey, a matching checkpoint and a supported backup configuration.');
+
+  $('vault-sync').onclick = () => operation(async () => {
+    const { signal } = controller;
+    const opened = current;
+    const drive = await connect(signal, opened.session.vault_id(), opened.permissionId);
+    const result = await syncVault(core, storage, drive, opened, checkpoint, signal,
+      latest => confirm(`Publish revision ${latest.generation} (${latest.files.length} files) and its encrypted history to Drive?`));
+    signal.throwIfAborted();
+    display(opened, signal);
+    message(result);
+  }, 'Drive sync could not be verified. Reopen the vault and retry with the original account.');
 
   async function change(kind, name, file, target = '') {
     const { signal } = controller;

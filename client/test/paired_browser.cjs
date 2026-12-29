@@ -30,6 +30,14 @@ test('native invitation, primary passkey, verified download and offline reopen',
     files.set(hash, Buffer.from(data, 'base64url'));
     return { id: hash, name: hash === fixture.announcement ? prefix + hash : hash };
   });
+  function publishNative(update) {
+    for (const [hash, data] of Object.entries(update.objects)) {
+      if (files.has(hash)) continue;
+      files.set(hash, Buffer.from(data, 'base64url'));
+      listing.push({ id: hash, name: hash === update.announcement ? prefix + hash : hash });
+    }
+  }
+  let uploaded = 0, interrupt = false;
   let sender, connected = true, corrupt = false;
   page.on('dialog', dialog => dialog.type() === 'prompt' ? dialog.accept('renamed.txt') : dialog.accept());
   await page.route(`${origin}/drive/**`, async route => {
@@ -45,6 +53,24 @@ test('native invitation, primary passkey, verified download and offline reopen',
     assert.equal(req.headers().authorization, undefined);
     const method = req.headers()['x-vault-method'];
     const path = url.pathname.slice('/drive/vault'.length);
+    if (path.startsWith('/objects/')) {
+      assert.equal(method, 'POST');
+      assert.equal(req.headers()['x-vault-account'], account);
+      const [, , vault, name] = path.split('/');
+      assert.equal(vault, fixture.vaultId);
+      const bytes = req.postDataBuffer();
+      const id = core.object_id(bytes);
+      assert.ok(name === id || name === prefix + id);
+      assert.ok(!files.has(id));
+      files.set(id, bytes);
+      listing.push({ id, name });
+      uploaded++;
+      if (interrupt) {
+        interrupt = false;
+        return route.abort(); // Drive committed the object, but the response was lost.
+      }
+      return route.fulfill({ json: { id } });
+    }
     if (path === '/drive/v3/about') return route.fulfill({ json: { user: { permissionId: account } } });
     if (path === '/drive/v3/files/generateIds') return route.fulfill({ json: { ids: ['reply'] } });
     if (path === '/upload/drive/v3/files') {
@@ -126,6 +152,29 @@ test('native invitation, primary passkey, verified download and offline reopen',
     await page.click('#edit-vault');
     await page.waitForSelector('#vault-import:enabled:visible, #status.error');
     assert.ok(await page.isVisible('#vault-import'), await page.textContent('#status'));
+    const sync = async expected => {
+      await page.click('#vault-sync');
+      await page.waitForFunction(() => document.querySelector('#status').classList.contains('error') ||
+        /Received and verified|Drive is up to date/.test(document.querySelector('#status').textContent));
+      assert.match(await page.textContent('#status'), expected);
+    };
+    const reopenWriter = async () => {
+      await page.click('#paired-list button');
+      await page.click('#edit-vault');
+      await page.waitForSelector('#vault-sync:enabled:visible');
+    };
+    publishNative(fixture.updates[0]);
+    await sync(/could not be verified/i); // Corrupted announcement.
+    assert.equal(uploaded, 0);
+    corrupt = false;
+    await reopenWriter();
+    await sync(/Received and verified revision 2/);
+    fixture.content = fixture.updates[0].content;
+    await restore();
+    await saveButton.click();
+    await page.getByText('Saved an encrypted copy in this browser.').waitFor();
+    await sync(/Drive is up to date/);
+    assert.equal(uploaded, 0);
     await page.evaluate(async vaultId => {
       const request = indexedDB.open('cryptofile-vault');
       await new Promise((resolve, reject) => {
@@ -191,6 +240,28 @@ test('native invitation, primary passkey, verified download and offline reopen',
     await page.waitForSelector('#vault-files li');
     assert.equal(await page.locator('#vault-files li').count(), 1);
     console.log('Local signed add, replace, rename, reopen and delete passed');
+    interrupt = true;
+    await sync(/could not be verified/i);
+    assert.equal(uploaded, 1);
+    assert.ok(!listing.at(-1).name.startsWith(prefix));
+    await reopenWriter();
+    await sync(/Drive is up to date/);
+    assert.ok(uploaded > 1);
+    const published = listing.pop();
+    assert.ok(published.name.startsWith(prefix));
+    const count = uploaded;
+    await sync(/missing the last synced revision/);
+    assert.equal(uploaded, count);
+    listing.push(published);
+    await reopenWriter();
+    await sync(/Drive is up to date/);
+    assert.equal(uploaded, count);
+    publishNative(fixture.updates[1]);
+    await sync(/Conflicting revisions/);
+    assert.equal(uploaded, count);
+    await page.click('#paired-list button');
+    await restore();
+    console.log('Native pull, signed browser push, idempotent retry, rollback and conflict rejection passed');
   }
   const beforeCorruption = downloads;
   await page.evaluate(vaultId => new Promise((resolve, reject) => {

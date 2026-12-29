@@ -59,7 +59,17 @@ CRYPTOFILE_BROWSER_CHECKPOINTS="$HOME/.cryptofile-preview-pins" python3 scripts/
 
 Select **Enable local edits** and verify the primary passkey again. Add or
 replace files up to 64 MiB, rename or delete them. The browser retains the new
-signed revisions locally. Drive and the original device do not receive them.
+signed revisions locally.
+
+With the original account connected, choose **Sync with Drive** on the latest
+revision. This checks signed history and reads back encrypted objects, so it
+can transfer the entire history. Confirm publication to share local revisions,
+including earlier file versions. Run sync on the other device to receive them.
+If the remote history is ahead, sync advances the local vault without replacing
+local edits. If both devices edited independently, resolve the conflict on a
+native device. Missing previously synced history stops sync. A pre-sync server
+checkpoint without a recorded Drive head cannot safely enable sync.
+
 Export important files separately. Browser storage eviction can erase local edits.
 Backup-enrolled vaults stay read-only pending support for native drill receipts.
 

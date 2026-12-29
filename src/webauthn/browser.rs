@@ -119,6 +119,7 @@ impl PasskeyRequest {
             .slot
             .open_passkey(&self.header.header, prf, self.writer)?;
         Ok(VaultSession {
+            identity: Default::default(),
             vault,
             counter,
             header_hash: self.header_hash,
@@ -128,6 +129,7 @@ impl PasskeyRequest {
 
 #[wasm_bindgen]
 pub struct VaultSession {
+    pub(crate) identity: std::rc::Rc<()>,
     pub(crate) vault: Vault,
     counter: u32,
     header_hash: [u8; 32],
@@ -145,6 +147,7 @@ impl VaultSession {
         Self {
             vault,
             counter: 0,
+            identity: Default::default(),
             header_hash: [0; 32],
         }
     }
