@@ -496,7 +496,7 @@ extension _Onboarding on _HomeState {
           title: const Text('Open from Google Drive'),
           children: [
             const Text(
-              'On the synced device, choose Add device. Sign in with the same Google account and have your primary credential ready. Setup expires after 10 minutes.',
+              'Sign in to Google Drive, choose a vault and unlock it with your primary credential. Setup expires after 10 minutes.',
             ),
             if (widget.root == null)
               folder(
@@ -506,7 +506,7 @@ extension _Onboarding on _HomeState {
               ),
             FilledButton(
               onPressed: () => run((token) => pairDrive(token, owner: false)),
-              child: const Text('Find device on Google Drive'),
+              child: const Text('Find vaults on Google Drive'),
             ),
           ],
         ),
@@ -519,7 +519,7 @@ extension _Onboarding on _HomeState {
               ? driveUnavailable
               : creating
               ? 'Select Open vault to restore a Drive backup. Connect after setup to upload.'
-              : 'Unlock a local vault to connect Drive, or open a synced vault from another device. Recovery kits require desktop.',
+              : 'Unlock a local vault to connect Drive, or open a synced vault from Drive. Recovery kits require desktop.',
         ),
       if (recoverySetup != null)
         TextButton(onPressed: lock, child: const Text('Cancel and lock')),

@@ -486,7 +486,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   bool pairingTarget = false;
-  DialogRoute<bool>? pairingDialog;
+  DialogRoute<Object>? pairingDialog;
 
   void cancelDriveAuthorization() {
     if (!authorizingDrive) return;
@@ -1101,6 +1101,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   );
 
   String get pickerHint {
+    if (Platform.isLinux &&
+        const String.fromEnvironment('CRYPTOFILE_PASSKEY_RP') ==
+            'cryptofile-app.github.io') {
+      return 'Use a physical security key directly, without a browser. Enter its PIN, then touch the key.';
+    }
     if (creating && passkeyAvailable && !passkeys) {
       return 'Use your security key directly. The system passkey picker is off.';
     }
@@ -1111,7 +1116,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
     if (passkeyAvailable) {
       if (Platform.isIOS || Platform.isMacOS) {
-        return 'Choose a platform passkey in the Apple prompt. Your provider must support PRF. External keys use a separate flow where available.';
+        return 'Choose a passkey in the Apple prompt. Your provider must support PRF. Security keys require iOS or macOS 26.4 or later.';
       }
       return 'Choose a provider in the system prompt. Available options depend on your device. Vaults require passkey PRF support.';
     }

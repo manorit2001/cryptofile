@@ -67,6 +67,44 @@ extension _DrivePairing on _HomeState {
     }
   }
 
+  Future<String?> chooseDriveVault(List<String> ids) async {
+    final dialog = DialogRoute<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('Choose a Drive vault'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (ids.isEmpty)
+              const Text('No vaults found on this Google account.'),
+            for (final id in ids)
+              ListTile(
+                title: Text(id),
+                onTap: () => Navigator.pop(context, id),
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, 'invite'),
+            child: const Text('Pair with another device'),
+          ),
+        ],
+      ),
+    );
+    pairingDialog = dialog;
+    try {
+      return await Navigator.of(context).push(dialog);
+    } finally {
+      pairingDialog = null;
+    }
+  }
+
   Future<void> pairDrive(int token, {required bool owner}) async {
     final root = owner ? repo.text : widget.root ?? pairDestination.text.trim();
     final transport = widget.transport;
@@ -101,6 +139,7 @@ extension _DrivePairing on _HomeState {
     var complete = false;
     try {
       Map<String, dynamic> result;
+      var compareCodes = owner;
       if (owner) {
         await request('pair-offer', {
           'hardware': hardwareRole!,
@@ -109,7 +148,7 @@ extension _DrivePairing on _HomeState {
         do {
           if (!active()) return;
           if (!await pairPrompt(
-            'On the new device, choose Open from Google Drive and sign in with the same account. Check when its code appears. Setup expires after 10 minutes.',
+            'On the new device, choose Open from Google Drive and sign in with the same account. Choose Pair with another device. Check when its code appears. Setup expires after 10 minutes.',
             'Check for device',
           )) {
             return;
@@ -124,41 +163,57 @@ extension _DrivePairing on _HomeState {
           callback = await authorizeDrive(token, url);
           if (callback == null) return;
         }
-        result = await request('pair-join', {'data': ?callback});
-      }
-      final code = result['code'];
-      if (code is! String ||
-          !RegExp(r'^[A-F0-9]{4}( [A-F0-9]{4}){5}$').hasMatch(code)) {
-        throw const VaultError();
-      }
-      if (owner) {
-        if (!await pairPrompt(
-          'Compare every group on both devices. Approve access to this vault only if all six match. Otherwise cancel.',
-          'Codes match',
-          code: code,
-        )) {
-          return;
+        final ids = (await request('pair-list', {'data': ?callback}))['vaults'];
+        final validId = RegExp(r'^[0-9a-f]{32}$');
+        if (ids is! List ||
+            ids.any((id) => id is! String || !validId.hasMatch(id))) {
+          throw const VaultError();
         }
-        await request('pair-send');
-        message = 'Device approved. Finish setup on the new device.';
-      } else {
-        var waiting = false;
-        do {
-          if (!active()) return;
+        if (!active()) return;
+        final selection = await chooseDriveVault(ids.cast<String>());
+        if (selection == null) return;
+        compareCodes = selection == 'invite';
+        result = compareCodes
+            ? await request('pair-invite')
+            : await request('pair-select', {'data': selection});
+      }
+      if (compareCodes) {
+        final code = result['code'];
+        if (code is! String ||
+            !RegExp(r'^[A-F0-9]{4}( [A-F0-9]{4}){5}$').hasMatch(code)) {
+          throw const VaultError();
+        }
+        if (owner) {
           if (!await pairPrompt(
-            '${waiting ? 'Waiting for approval. ' : ''}Choose Check for device on the other device. Compare all six groups on both screens. If they match, approve there first, then continue here with your primary credential. Otherwise cancel.',
+            'Compare every group on both devices. Approve access to this vault only if all six match. Otherwise cancel.',
             'Codes match',
             code: code,
           )) {
             return;
           }
-          result = await request('pair-receive');
-          waiting = result['waiting'] == true;
-        } while (waiting);
+          await request('pair-send');
+          message = 'Device approved. Finish setup on the new device.';
+        } else {
+          var waiting = false;
+          do {
+            if (!active()) return;
+            if (!await pairPrompt(
+              '${waiting ? 'Waiting for approval. ' : ''}Choose Check for device on the other device. Compare all six groups on both screens. If they match, approve there first, then continue here with your primary credential. Otherwise cancel.',
+              'Codes match',
+              code: code,
+            )) {
+              return;
+            }
+            result = await request('pair-receive');
+            waiting = result['waiting'] == true;
+          } while (waiting);
+        }
+      }
+      if (!owner) {
         if (result['ready'] != true) throw const VaultError();
         final session = Vault(root, transport);
         unlockingHardware = true;
-        // The accepted invitation can take longer to download than to approve.
+        // The vault download can outlast the setup window.
         timer?.cancel();
         final versions = await session.finishPair();
         if (!active()) return;
@@ -180,7 +235,7 @@ extension _DrivePairing on _HomeState {
       if (active()) {
         message = owner
             ? 'Could not add the device. Sync one current version to Drive and try again within 10 minutes.'
-            : 'Could not open the vault. Check the account, primary credential and new folder, then restart setup on the other device.';
+            : 'Could not open the vault. Check the account, primary credential and new folder, then try again.';
       }
     } finally {
       if (!complete) {

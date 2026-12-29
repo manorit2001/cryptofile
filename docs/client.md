@@ -231,18 +231,19 @@ that previously saved paths may remain. Mobile uses one app-private vault root.
 
 ## Drive and browser boundaries
 
-To open an existing native vault on another device, use **Add device** on
-the synced owner and **Open from Google Drive** on the new device. Compare
-the two screens and confirm with the enrolled primary credential. See the
-[setup instructions](sync.md#open-the-same-vault-on-another-device).
+Choose **Open from Google Drive**, sign in, select the vault ID and use the
+primary credential. The first download trusts Drive to show the latest signed
+history. For an independent check against the owner, choose **Pair with another
+device**. See the [setup instructions](sync.md#open-the-same-vault-on-another-device).
 
 Open **Google Drive** to connect an account, start two-way sync,
 and check or resume it manually. See [sync](sync.md) for eligibility, full-copy
 enrollment, scheduling and recovery. Sync includes all history, including deleted
 content; it is not a substitute for an independently verified offline backup.
 
-The browser preview uses a separate `.locker` format, incompatible with native
-vaults and native Drive replication. Browser Drive can upload after local changes,
+The browser preview uses the shared Rust core for native vaults. Browser writes
+are limited to development. The legacy `.locker` format remains separate from
+native vaults and replication. Legacy Drive can upload after local changes,
 but importing a remote backup is explicit, not background two-way sync. Restore
 a browser backup into an empty profile, or confirm replacement of an existing
 locker after recovery-key verification. Replacement removes all local files;
