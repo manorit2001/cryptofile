@@ -122,10 +122,12 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
     };
     const install = head => restored.installHistory(core, {
       header: () => new Uint8Array([42]), head: () => head,
-    }, [bytes(1), bytes(2)], unlock, controller.signal);
+    }, () => ({ inventory: new Set([a, b]), revisions: [bytes(1), bytes(2)] }), unlock, controller.signal);
     await rejects(install(a), /Wrong pin/);
     check(await restored.checkpoint(paired) === null, 'failed pairing was committed');
-    await install(b);
+    const installed = await install(b);
+    installed.session.dispose();
+    installed.objects.free();
     await rejects(install(b), /Constraint/);
     restored.close();
     const fresh = await openVaultStorage(verify);

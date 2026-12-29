@@ -3,6 +3,7 @@ import { random, encode, decode, limit, createLocker, encryptFiles, openLocker, 
 
 const $ = id => document.getElementById(id);
 const sections = document.querySelectorAll('section');
+let vaults;
 let db, adapter, record, incoming, setup, session, active, timer;
 function message(text, error = false) {
   $('status').textContent = text;
@@ -14,14 +15,16 @@ function show(page, text) {
   $('recover').hidden = page !== 'locked' && page !== 'recover';
   $('cancel').hidden = !['setup', 'enroll', 'recover'].includes(page);
   $('drive-backups').replaceChildren();
+  $('paired').hidden = !vaults || !['home', 'locked'].includes(page);
   $('drive').hidden = !['home', 'locked', 'open'].includes(page);
   message(text);
 }
 function idle() {
   clearTimeout(timer);
-  if (session || setup || active || incoming) timer = setTimeout(lock, 300000);
+  if (session || setup || active || incoming || vaults?.active()) timer = setTimeout(lock, 300000);
 }
 function lock() {
+  vaults?.lock();
   adapter?.cancel();
   $('drive-auto').checked = false;
   $('drive-pending').hidden = true;
@@ -39,7 +42,7 @@ function lock() {
 }
 function busy(value) {
   for (const el of document.querySelectorAll('button, input')) {
-    if (!['lock', 'cancel'].includes(el.id)) el.disabled = value;
+    if (!['lock', 'cancel', 'vault-lock'].includes(el.id)) el.disabled = value;
   }
   if (value) {
     $('cancel').hidden = !!session;
@@ -64,7 +67,7 @@ async function run(task, failure, event) {
     if (active === token) {
       active = undefined;
       busy(false);
-      $('cancel').hidden = !(incoming || setup);
+      $('cancel').hidden = !(incoming || setup || vaults?.comparing());
       idle();
     }
   }
@@ -219,6 +222,7 @@ async function driveStatus() {
       ? 'Lock to import changes from another browser. Backups never merge automatically.'
       : 'Import a browser backup with its recovery key. Replacing local files requires confirmation.')
       : configured ? 'Google Drive is optional; connect to import or upload browser backups.' : 'Google Drive is not configured.';
+    $('pair').hidden = !connected;
     $('drive-connect').hidden = !configured || connected;
     $('drive-option').hidden = $('drive-upload').hidden = !connected || !session;
     if (!connected) $('drive-auto').checked = false;
@@ -227,6 +231,7 @@ async function driveStatus() {
   } catch {
     if (request !== statusRequest) return;
     $('drive-auto').checked = false;
+    $('pair').hidden = true;
     $('drive-status').textContent = 'Google Drive backup unavailable offline.';
   }
 }
@@ -387,6 +392,12 @@ async function start() {
   document.addEventListener('visibilitychange', () => { if (document.hidden) lock(); });
   window.addEventListener('pagehide', lock);
   for (const event of ['pointerdown', 'keydown', 'input', 'scroll']) document.addEventListener(event, idle);
+  import('../vault/ui.mjs').then(async ({ setupVaults }) => {
+    vaults = await setupVaults({ $, run, show, message, lock, download });
+    $('paired').hidden = $('home').hidden && $('locked').hidden;
+  }).catch(() => {
+    $('offline').textContent = 'Native vault support unavailable. Check the local WebAssembly build.';
+  });
   if (!await adapter.available()) message('Passkey PRF unavailable. You can still recover an existing locker.', true);
 }
 start().catch(() => { recordDiagnostic('indexeddb_failed'); message('Cannot open local storage. Check browser permissions and reload.', true); });

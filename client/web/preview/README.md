@@ -21,6 +21,29 @@ provider with WebAuthn JSON, user verification and PRF support.
    The original passkey remains associated; recovery unlock also works without it.
    Use one tab at a time. Reload if a concurrent save is rejected.
 
+## Open a native snapshot on localhost
+
+Build the debug browser bindings with a WebAssembly-capable Clang, Rust stable
+and `wasm-bindgen-cli` 0.2.131 before starting the server:
+
+```sh
+rustup target add --toolchain stable wasm32-unknown-unknown
+cargo +stable build --locked -p vault-core --lib --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir client/web/vault/pkg target/wasm32-unknown-unknown/debug/vault_core.wasm
+```
+
+Use a disposable vault enrolled for the localhost passkey RP. Production RP
+passkeys cannot authenticate on localhost. Connect the same Google Drive
+account on both devices, start a pairing offer on the native device and choose
+**Pair with another device**. Compare all six groups before approving on the
+source. Continue in the browser and verify the primary passkey.
+
+The paired snapshot is read-only. Its signed history is retained in IndexedDB;
+to reopen, select the vault and verify the passkey. Downloading a file needs
+the original Drive account. The downloaded copy is plaintext. Browser storage
+can be cleared or rolled back independently of the source. Keep the source
+vault and recovery material. Legacy `.locker` backups remain separate.
+
 ## Format and boundaries
 
 `.locker` is a UTF-8 JSON snapshot (`localhost-file-locker/1`), incompatible

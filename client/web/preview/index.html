@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="theme-color" content="#103937">
   <title>Local File Locker</title>
   <link rel="stylesheet" href="style.css">
@@ -49,6 +49,24 @@
       <button id="export">Export encrypted backup</button>
       <p>Downloads are unencrypted. Original files remain on your device.</p>
     </section>
+    <div id="paired" hidden>
+      <h2>Native vaults</h2>
+      <p>Open a read-only snapshot from another device. Connect Google Drive to pair or download files.</p>
+      <div id="paired-list"></div>
+      <button id="pair" hidden>Pair with another device</button>
+    </div>
+    <section id="compare" hidden>
+      <h1>Compare codes</h1>
+      <code id="pair-code"></code>
+      <p>Check all six groups on the other device. If they match, approve there, then continue here.</p>
+      <button id="receive">Codes match · Continue</button>
+    </section>
+    <section id="snapshot" hidden>
+      <button class="secondary" id="vault-lock">Lock vault</button>
+      <h1>Vault snapshot</h1>
+      <p>Downloads are unencrypted. Changes on other devices won’t appear in this snapshot.</p>
+      <ul id="vault-files"></ul>
+    </section>
     <div id="drive" hidden>
       <p id="drive-status">Google Drive backup unavailable offline.</p>
       <button id="drive-connect" hidden>Connect Google Drive</button>
@@ -72,6 +90,6 @@
     </details>
     <noscript>JavaScript is required.</noscript>
   </main>
-  <footer>Local browser storage · 16 MiB total · Locks when hidden or idle for 5 minutes. Separate from native vaults. <span id="offline"></span></footer>
+  <footer>Local lockers: 16 MiB total · Locks when hidden or idle for 5 minutes. <span id="offline"></span></footer>
 </body>
 </html>

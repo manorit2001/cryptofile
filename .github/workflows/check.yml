@@ -13,7 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Playwright 1.58.2 cannot install Chromium on Ubuntu 26.04.
+        os: [ubuntu-24.04, windows-latest, macos-latest]
     # Keep the Windows preview gate running during hosted macOS ARM capacity shortages.
     runs-on: ${{ matrix.os == 'macos-latest' && github.ref == 'refs/heads/preview/windows-desktop' && 'macos-15-intel' || matrix.os }}
     env:
@@ -39,6 +40,23 @@ jobs:
           "$RUNNER_TEMP/vault-wbg/bin/wasm-bindgen" --target nodejs --out-dir "$RUNNER_TEMP/vault-node" \
             target/wasm32-unknown-unknown/debug/vault_core.wasm
           VAULT_WASM_NODE="$RUNNER_TEMP/vault-node/vault_core.js" node --test client/web/vault/*.test.mjs
+      - name: Pair a native test vault and restore files in Chromium
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          export CF_BROWSER_FIXTURE="$RUNNER_TEMP/paired-test.json"
+          export VAULT_WASM_NODE="$RUNNER_TEMP/vault-node/vault_core.js"
+          trap 'rm -f "$CF_BROWSER_FIXTURE"' EXIT
+          cargo +stable test --locked -p vault-core --lib browser_fixture -- --ignored
+          "$RUNNER_TEMP/vault-wbg/bin/wasm-bindgen" --target web --out-dir client/web/vault/pkg \
+            target/wasm32-unknown-unknown/debug/vault_core.wasm
+          npm install --prefix "$RUNNER_TEMP/paired" --no-audit --no-fund playwright@1.58.2
+          "$RUNNER_TEMP/paired/node_modules/.bin/playwright" install --with-deps chromium
+          python3 -B scripts/serve_pwa.py &
+          server=$!
+          trap 'kill "$server"; rm -f "$CF_BROWSER_FIXTURE"' EXIT
+          curl --fail --silent --retry-connrefused --retry 5 http://localhost:8787/preview/ -o /dev/null
+          NODE_PATH="$RUNNER_TEMP/paired/node_modules" node --test client/web/vault/storage.test.cjs client/test/paired_browser.cjs
       - name: Exercise Drive on a disposable macOS Keychain
         if: runner.os == 'macOS'
         run: |
