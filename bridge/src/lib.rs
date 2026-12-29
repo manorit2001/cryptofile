@@ -149,6 +149,19 @@ fn client(
         direct.setup = prompt::SetupPrompts::new(provider.as_ref(), generation);
         host.direct = Some(&mut direct);
     }
+    #[cfg(all(target_os = "linux", feature = "ctap2"))]
+    if let Some(provider) = provider.as_ref().filter(|p| p.rp == ctap2::PASSKEY_RP) {
+        let mut select = |prompt: &str| ctap2::desktop::select(prompt, &check);
+        let mut key = ctap2::Direct::passkey(&mut select);
+        key.setup = prompt::SetupPrompts::new(Some(provider), generation);
+        let passkeys = host.direct.is_some().then_some((
+            ctap2::PASSKEY_RP,
+            &mut key as &mut dyn vault_core::repository::Authenticator,
+        ));
+        return vault_core::client::dispatch_with_passkeys(
+            root, input, host, &base, check, ac, passkeys,
+        );
+    }
     #[cfg(windows)]
     if let Some(provider) = provider.as_ref().filter(|provider| !provider.rp.is_empty()) {
         let mut picker = prf::WindowsAuth::passkey();

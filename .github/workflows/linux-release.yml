@@ -50,7 +50,7 @@ jobs:
           flutter pub get --enforce-lockfile
           # Linux release uses direct CTAP2; the localhost browser define is debug-only.
           # Let Flutter regenerate plugin tooling in release mode using the locked resolution.
-          flutter build linux --release --target-platform linux-x64
+          flutter build linux --release --target-platform linux-x64 --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
           git diff --exit-code -- pubspec.lock
           bundle="$RUNNER_TEMP/staging/cryptofile"
           mkdir -p "$(dirname "$bundle")"

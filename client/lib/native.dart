@@ -71,6 +71,7 @@ Future<String?> _origin() async {
   if (_rp.isEmpty) return null;
   if (Platform.isWindows) return 'https://$_rp';
   if (Platform.isLinux) {
+    if (_rp == 'cryptofile-app.github.io') return 'ctap2';
     if (!kDebugMode || _rp != 'localhost' || !await _browser.available()) {
       return null;
     }

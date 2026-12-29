@@ -12,7 +12,7 @@ use vault_core::{
 use zeroize::Zeroizing;
 
 type Handle = *mut c_void;
-const PASSKEY_RP: &str = "cryptofile-app.github.io";
+pub(crate) const PASSKEY_RP: &str = "cryptofile-app.github.io";
 const ES256: i32 = -7;
 const HMAC_SECRET: i32 = 1;
 const TRUE: i32 = 2; // FIDO_OPT_TRUE, distinct from FIDO_OPT_OMIT and FALSE.

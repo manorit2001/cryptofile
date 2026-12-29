@@ -22,6 +22,10 @@ pub(super) struct Provider {
     notify: Notify,
 }
 pub(super) fn valid(rp: &str, origin: &str) -> bool {
+    #[cfg(all(target_os = "linux", feature = "ctap2"))]
+    if rp == crate::ctap2::PASSKEY_RP {
+        return origin == "ctap2";
+    }
     if cfg!(all(debug_assertions, target_os = "linux")) && rp == "localhost" {
         return origin
             .strip_prefix("http://localhost:")
@@ -223,6 +227,15 @@ mod tests {
 
     #[test]
     fn reject_untrusted_origins() {
+        #[cfg(all(target_os = "linux", feature = "ctap2"))]
+        {
+            assert!(super::valid(crate::ctap2::PASSKEY_RP, "ctap2"));
+            assert!(!super::valid("vault.example", "ctap2"));
+            assert!(!super::valid(
+                crate::ctap2::PASSKEY_RP,
+                "https://cryptofile-app.github.io"
+            ));
+        }
         assert!(!super::valid("localhost", "http://localhost:8080.attacker"));
         assert!(!super::valid("vault.example", "https://other.example"));
         assert!(!super::valid(
