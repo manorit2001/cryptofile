@@ -7,6 +7,28 @@ impl Repository {
         format!("cf-head-v1-{}-", blake3::hash(&self.header).to_hex())
     }
 
+    fn ensure_drive_header(
+        &self,
+        drive: &Drive,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.is_hardware() {
+            return Ok(());
+        }
+        let prefix = crate::sync::drive_header_prefix(&self.vault);
+        let id = ObjectId(*blake3::hash(&self.header).as_bytes());
+        let headers = drive.announcements(&prefix, check).map_err(sync_error)?;
+        if let Some(remote) = headers.get(&id) {
+            check()?;
+            drive.retrieve_header(id, remote).map_err(sync_error)?;
+        } else {
+            drive
+                .announce_bytes(&prefix, &self.header, check)
+                .map_err(sync_error)?;
+        }
+        Ok(())
+    }
+
     fn seal_announcement(
         &self,
         id: ObjectId,
@@ -145,6 +167,7 @@ impl Repository {
             all.extend(self.verify(parse_id(&r.snapshot)?)?);
         }
         if announced.contains(&id) {
+            self.ensure_drive_header(drive, &check)?;
             return Ok(("current", 0));
         }
         if needs_review(&history) && reviewed != Some(id) {
@@ -184,6 +207,7 @@ impl Repository {
         }
         check()?;
         let digest = self.seal_announcement(id, &all)?;
+        self.ensure_drive_header(drive, &check)?;
         drive
             .announce(&prefix, &self.store, digest, &check)
             .map_err(sync_error)?;
@@ -485,6 +509,31 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert_eq!(repo.replication_pass(&drive, None, check)?, ("current", 0));
+        let prefix = crate::sync::drive_header_prefix(&repo.vault);
+        let digest = ObjectId(*blake3::hash(&repo.header).as_bytes());
+        let headers = drive.announcements(&prefix, &check).map_err(sync_error)?;
+        assert_eq!(headers.len(), 1);
+        let remote = &headers[&digest];
+        assert_eq!(
+            drive.retrieve_header(digest, remote).map_err(sync_error)?,
+            repo.header
+        );
+        assert!(drive.retrieve(digest, remote).is_err());
+        drive
+            .fixture
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .files
+            .get_mut(remote)
+            .unwrap()
+            .0 = "unrelated".into();
+        assert_eq!(repo.replication_pass(&drive, None, check)?, ("current", 0));
+        assert!(drive
+            .announcements(&prefix, &check)
+            .map_err(sync_error)?
+            .contains_key(&digest));
         let package = repo.pairing_package(&drive, &check)?;
         assert!(Repository::pairing_mode(&package)? == crate::keys::PrfMode::Ctap2HmacSecret);
         let fixture = drive.fixture.as_ref().unwrap();

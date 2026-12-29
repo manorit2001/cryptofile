@@ -64,6 +64,11 @@ pub(crate) fn read(store: &Store, id: ObjectId) -> Result<Vec<u8>> {
     verify(id, &bytes)?;
     Ok(bytes)
 }
+pub(crate) fn drive_header_prefix(vault: &[u8; 16]) -> String {
+    let id: String = vault.iter().map(|b| format!("{b:02x}")).collect();
+    format!("cf-header-v1-{id}-")
+}
+
 fn name(id: ObjectId) -> String {
     blake3::Hash::from_bytes(id.0).to_hex().to_string()
 }
@@ -784,6 +789,30 @@ impl Drive {
         }
         Ok(url)
     }
+    pub(crate) fn retrieve_header(&self, id: ObjectId, remote: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.download_bytes(remote, &mut bytes, 24 * 1024)?;
+        if bytes.is_empty() || bytes.len() > 24 * 1024 || blake3::hash(&bytes).as_bytes() != &id.0 {
+            return Err(Error::Corrupt);
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn announce_bytes(
+        &self,
+        prefix: &str,
+        bytes: &[u8],
+        check: &impl Fn() -> io::Result<()>,
+    ) -> Result<()> {
+        if bytes.is_empty() || bytes.len() > 24 * 1024 {
+            return Err(Error::Corrupt);
+        }
+        let id = ObjectId(*blake3::hash(bytes).as_bytes());
+        let remote = self.upload_named(prefix, id, bytes, check)?;
+        check()?;
+        self.retrieve_header(id, &remote).map(|_| ())
+    }
+
     pub(crate) fn announce(
         &self,
         prefix: &str,
@@ -792,13 +821,23 @@ impl Drive {
         check: &impl Fn() -> io::Result<()>,
     ) -> Result<()> {
         let bytes = read(store, id)?;
+        let remote = self.upload_named(prefix, id, &bytes, check)?;
+        self.download(&remote, id, &mut Vec::new())
+    }
+    fn upload_named(
+        &self,
+        prefix: &str,
+        id: ObjectId,
+        bytes: &[u8],
+        check: &impl Fn() -> io::Result<()>,
+    ) -> Result<String> {
         check()?;
         let remote = self.generate_id()?;
         check()?;
         let url = self.start_named(&remote, &format!("{prefix}{}", name(id)), bytes.len())?;
         check()?;
-        self.upload(&url, &remote, &bytes, false)?;
-        self.download(&remote, id, &mut Vec::new())
+        self.upload(&url, &remote, bytes, false)?;
+        Ok(remote)
     }
     fn start(&self, remote: &str, id: ObjectId, len: usize) -> Result<String> {
         self.start_named(remote, &name(id), len)
@@ -901,6 +940,10 @@ impl Drive {
         Err(Error::Transient)
     }
     fn download(&self, remote: &str, id: ObjectId, partial: &mut Vec<u8>) -> Result<()> {
+        self.download_bytes(remote, partial, LIMIT)?;
+        verify(id, partial)
+    }
+    fn download_bytes(&self, remote: &str, partial: &mut Vec<u8>, limit: usize) -> Result<()> {
         #[cfg(test)]
         if let Some(fixture) = &self.fixture {
             let mut f = fixture.lock().unwrap();
@@ -913,7 +956,7 @@ impl Drive {
             if std::mem::take(&mut f.lock_on_download) {
                 f.locked = true;
             }
-            return verify(id, partial);
+            return Ok(());
         }
 
         validate_id(remote)?;
@@ -922,7 +965,7 @@ impl Drive {
             .get(format!("{}/drive/v3/files/{remote}?alt=media", self.base))
             .header("Authorization", self.auth.as_str())
             .header("Accept-Encoding", "identity");
-        if partial.len() > LIMIT {
+        if partial.len() > limit {
             return Err(Error::Corrupt);
         }
         if !partial.is_empty() {
@@ -945,7 +988,7 @@ impl Drive {
                     .and_then(|(_, n)| n.parse::<usize>().ok())
                     .ok_or(Error::InvalidResponse)?;
                 if total <= partial.len()
-                    || total > LIMIT
+                    || total > limit
                     || range != format!("bytes {}-{}/{total}", partial.len(), total - 1)
                 {
                     return Err(Error::InvalidResponse);
@@ -956,13 +999,13 @@ impl Drive {
         };
         res.body_mut()
             .as_reader()
-            .take((LIMIT + 1 - partial.len()) as u64)
+            .take((limit + 1 - partial.len()) as u64)
             .read_to_end(partial)
             .map_err(|_| Error::Transient)?;
         if expected.is_some_and(|n| partial.len() != n) {
             return Err(Error::InvalidResponse);
         }
-        verify(id, partial)
+        Ok(())
     }
 }
 
