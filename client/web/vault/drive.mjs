@@ -1,7 +1,9 @@
 const base = 'https://www.googleapis.com';
 const files = '/drive/v3/files';
-const space = 'appDataFolder';
-const objectLimit = 4 * 1024 * 1024 + 14 + 24 + 16; // MAX_CHUNK + prefix, nonce and tag
+const folderType = 'application/vnd.google-apps.folder';
+const uploadPath = `/upload${files}`;
+const overhead = 14 + 24 + 16; // vault-chunk-v1, nonce and tag
+const objectLimit = 4 * 1024 * 1024 + overhead;
 const mailboxLimit = 96 * 1024;
 const digest = /^[0-9a-f]{64}$/;
 const head = /^cf-head-v1-[0-9a-f]{64}-$/;
@@ -15,7 +17,8 @@ function remoteId(value) {
   return value;
 }
 
-function mailbox(label) {
+function mailbox(label, vaultId) {
+  requireValid(vaultId === undefined);
   requireValid(typeof label === 'string' && (label === 'offer' || digest.test(label)));
   return `cf-pair-v1-${label}`;
 }
@@ -42,21 +45,20 @@ async function read(response, limit, signal) {
 
 // One immutable token per connection. Rust must bind a new account explicitly
 // and verify all downloaded objects and mailbox messages before using them.
-export async function connectDrive({ accessToken, permissionId, bindAccount, signal }) {
+export async function connectDrive({ accessToken, permissionId, bindAccount, signal, vaultId }) {
+  requireValid(vaultId === undefined || (typeof vaultId === 'string' && /^[a-f0-9]{32}$/.test(vaultId)));
   requireValid(typeof accessToken === 'string' && /^[A-Za-z0-9._~+/-]+=*$/.test(accessToken));
   if (permissionId === undefined) requireValid(typeof bindAccount === 'function');
   else remoteId(permissionId);
   const owned = new Set();
 
-  async function request(path, { method = 'GET', body, type } = {}) {
+  async function request(path, { method = 'GET', body, headers = {}, statuses = [200] } = {}) {
     signal?.throwIfAborted();
-    const headers = { Authorization: `Bearer ${accessToken}` };
-    if (type) headers['Content-Type'] = type;
+    headers.Authorization = `Bearer ${accessToken}`;
     const response = await fetch(base + path, {
       method, headers, body, signal, redirect: 'error', credentials: 'omit', cache: 'no-store',
     });
-    if (response.status !== (method === 'DELETE' ? 204 : 200) &&
-        !(method === 'POST' && response.status === 201)) {
+    if (!statuses.includes(response.status)) {
       await response.body?.cancel().catch(() => {});
       throw new Error(`Drive HTTP ${response.status}`);
     }
@@ -64,7 +66,11 @@ export async function connectDrive({ accessToken, permissionId, bindAccount, sig
   }
 
   async function json(path, options, limit = 65536) {
-    const bytes = await read(await request(path, options), limit, signal);
+    return parse(await request(path, options), limit);
+  }
+
+  async function parse(response, limit = 65536) {
+    const bytes = await read(response, limit, signal);
     const result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     requireValid(result && typeof result === 'object' && !('error' in result));
     return result;
@@ -78,18 +84,43 @@ export async function connectDrive({ accessToken, permissionId, bindAccount, sig
   signal?.throwIfAborted();
 
   async function list(params, count, limit) {
-    const query = new URLSearchParams({ spaces: space, pageSize: count, ...params });
+    const query = new URLSearchParams({ spaces: 'drive', pageSize: count, ...params });
     const page = await json(`${files}?${query}`, undefined, limit);
     requireValid(Array.isArray(page.files) && page.files.length <= count &&
       (!('incompleteSearch' in page) || page.incompleteSearch === false));
     return page;
   }
 
-  async function discover(wanted, prefix) {
+  async function folders() {
+    const page = await list({
+      q: `trashed = false and mimeType = '${folderType}' and appProperties has { key='cryptofileVault' and value='${vaultId}' }`,
+      fields: 'nextPageToken,incompleteSearch,files(id)',
+    }, 100);
+    const ids = page.files.map(file => remoteId(file?.id));
+    requireValid(!('nextPageToken' in page) && new Set(ids).size === ids.length);
+    return ids.sort();
+  }
+
+  async function selectFolder() {
+    const [first] = await folders();
+    if (first) return first;
+    const folder = await json(`${files}?fields=id`, {
+      method: 'POST', statuses: [200, 201], headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Cryptofile', mimeType: folderType, appProperties: { cryptofileVault: vaultId } }),
+    });
+    return remoteId(folder.id);
+  }
+
+  let folder;
+  async function discover(wanted, prefix, scoped = vaultId !== undefined) {
     const found = new Map();
     if (wanted?.size === 0) return found;
     const seen = new Set();
     const params = { q: 'trashed = false', fields: 'nextPageToken,incompleteSearch,files(id,name)' };
+    if (scoped) {
+      const parents = ['root', ...await folders()].map(id => `'${id}' in parents`);
+      params.q += ` and (${parents.join(' or ')})`;
+    }
     for (let i = 0; i < 10000; i++) {
       const page = await list(params, 100);
       for (const file of page.files) {
@@ -115,24 +146,72 @@ export async function connectDrive({ accessToken, permissionId, bindAccount, sig
     throw new Error('Drive page limit exceeded');
   }
 
-  // A bounded object fits in one multipart create. Never update a remote ID.
-  async function create(name, bytes, limit) {
-    requireValid(bytes instanceof Uint8Array && bytes.length <= limit);
-    const data = new Blob([bytes]);
-    const { ids } = await json(`${files}/generateIds?count=1&space=${space}`);
+  async function generateId() {
+    const { ids } = await json(`${files}/generateIds?count=1`);
     requireValid(Array.isArray(ids) && ids.length === 1);
-    const id = remoteId(ids[0]);
-    const boundary = `cf-${crypto.randomUUID()}`;
-    const metadata = JSON.stringify({ id, name, parents: [space] });
+    return remoteId(ids[0]);
+  }
+
+  async function upload(name, bytes) {
+    requireValid(typeof name === 'string' && (digest.test(name) ||
+      (head.test(name.slice(0, -64)) && digest.test(name.slice(-64)))));
+    requireValid(bytes instanceof Uint8Array && bytes.length >= overhead && bytes.length <= objectLimit);
+    const data = new Blob([bytes]);
+    const id = await generateId();
+    const metadata = { id, name };
+    if (vaultId !== undefined) {
+      folder ??= selectFolder().catch(error => { folder = undefined; throw error; });
+      metadata.parents = [await folder];
+    }
+    const start = await request(`${uploadPath}?uploadType=resumable`, {
+      method: 'POST', body: JSON.stringify(metadata), headers: {
+        'Content-Type': 'application/json', 'X-Upload-Content-Type': 'application/octet-stream',
+        'X-Upload-Content-Length': String(data.size),
+      },
+    });
+    await start.body?.cancel();
+    const url = new URL(start.headers.get('location'));
+    requireValid(url.origin === base && !url.username && !url.password && url.pathname === uploadPath);
+    let offset = 0;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const response = await request(uploadPath + url.search, {
+        method: 'PUT', statuses: [200, 201, 308], body: data.slice(offset), headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Range': `bytes ${offset}-${data.size - 1}/${data.size}`,
+        },
+      });
+      if (response.status !== 308) {
+        requireValid((await parse(response)).id === id);
+        return id;
+      }
+      await response.body?.cancel();
+      const range = /^bytes=0-(\d+)$/.exec(response.headers.get('range'));
+      const next = range && Number(range[1]) + 1;
+      requireValid(next > offset && next < data.size);
+      offset = next;
+    }
+    throw new Error('Drive upload attempt limit exceeded');
+  }
+
+  async function pairingPut(label, bytes) {
+    const name = mailbox(label, vaultId);
+    requireValid(bytes instanceof Uint8Array && bytes.length <= mailboxLimit);
+    const data = new Uint8Array(bytes);
+    const id = await generateId();
+    const random = crypto.getRandomValues(new Uint8Array(16));
+    const boundary = 'cf-' + Array.from(random, n => n.toString(16).padStart(2, '0')).join('');
+    requireValid(!new TextDecoder().decode(data).includes(boundary));
+    const metadata = JSON.stringify({ id, name });
     const body = new Blob([
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n`,
       `--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`, data,
       `\r\n--${boundary}--\r\n`,
     ]);
-    const reply = await json(`/upload${files}?uploadType=multipart&fields=id`, {
-      method: 'POST', type: `multipart/related; boundary=${boundary}`, body,
+    const reply = await json(`${uploadPath}?uploadType=multipart&fields=id`, {
+      method: 'POST', statuses: [200, 201], headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body,
     });
     requireValid(reply.id === id);
+    owned.add(id);
     return id;
   }
 
@@ -149,26 +228,27 @@ export async function connectDrive({ accessToken, permissionId, bindAccount, sig
         wanted.add(name);
         requireValid(wanted.size <= 131072);
       }
-      return discover(wanted);
+      const found = await discover(wanted);
+      if (vaultId !== undefined && found.size < wanted.size) {
+        for (const name of found.keys()) wanted.delete(name);
+        for (const [name, id] of await discover(wanted, null, false)) found.set(name, id);
+      }
+      return found;
     },
     async announcements(prefix) {
       requireValid(typeof prefix === 'string' && head.test(prefix));
       return discover(null, prefix);
     },
-    async upload(name, bytes) {
-      requireValid(typeof name === 'string' && (digest.test(name) ||
-        (head.test(name.slice(0, -64)) && digest.test(name.slice(-64)))));
-      return create(name, bytes, objectLimit);
+    upload,
+    async download(id) {
+      const bytes = await media(id, objectLimit);
+      requireValid(bytes.length >= overhead);
+      return bytes;
     },
-    download: id => media(id, objectLimit),
-    async pairingPut(label, bytes) {
-      const id = await create(mailbox(label), bytes, mailboxLimit);
-      owned.add(id);
-      return id;
-    },
+    pairingPut,
     async pairingGet(label) {
       const page = await list({
-        q: `name = '${mailbox(label)}' and trashed = false`, orderBy: 'createdTime desc',
+        q: `name = '${mailbox(label, vaultId)}' and trashed = false`, orderBy: 'createdTime desc',
         fields: 'files(id),incompleteSearch',
       }, 1, 16384);
       return page.files.length ? [await media(page.files[0]?.id, mailboxLimit)] : [];
@@ -176,7 +256,7 @@ export async function connectDrive({ accessToken, permissionId, bindAccount, sig
     async pairingDelete(id) {
       requireValid(owned.delete(remoteId(id)));
       try {
-        await request(`${files}/${id}`, { method: 'DELETE' });
+        await request(`${files}/${id}`, { method: 'DELETE', statuses: [204] });
       } catch (error) {
         owned.add(id);
         throw error;

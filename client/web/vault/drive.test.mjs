@@ -51,7 +51,7 @@ test('discovers native names across pages and accepts repeated announcements onl
     { files: [], nextPageToken: 'x' }, { files: [], nextPageToken: 'x' });
   const drive = await connectDrive(auth);
   assert.deepEqual(await drive.discover([name]), new Map([[name, object.id]]));
-  assert.equal(calls[1].query.spaces, 'appDataFolder');
+  assert.equal(calls[1].query.spaces, 'drive');
   assert.equal(calls[2].query.pageToken, 'next+/=');
   assert.deepEqual(await drive.announcements(prefix), new Map([[name, 'first']]));
   for (let i = 0; i < 3; i++) await assert.rejects(drive.discover([name]), /Invalid Drive/);
@@ -59,12 +59,13 @@ test('discovers native names across pages and accepts repeated announcements onl
 
 async function checkCreate(generate, upload, name, id, data) {
   assert.equal(generate.path, '/drive/v3/files/generateIds');
-  assert.deepEqual(generate.query, { count: '1', space: 'appDataFolder' });
+  assert.deepEqual(generate.query, { count: '1' });
   assert.equal(upload.path, '/upload/drive/v3/files');
   assert.equal(upload.method, 'POST');
   assert.deepEqual(upload.query, { uploadType: 'multipart', fields: 'id' });
   const boundary = upload.headers['Content-Type'].split('boundary=')[1];
-  const metadata = JSON.stringify({ id, name, parents: ['appDataFolder'] });
+  assert.match(boundary, /^cf-[0-9a-f]{32}$/);
+  const metadata = JSON.stringify({ id, name });
   assert.deepEqual(Buffer.from(await upload.body.arrayBuffer()), Buffer.concat([
     Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n`),
     Buffer.from(`--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`),
@@ -72,19 +73,107 @@ async function checkCreate(generate, upload, name, id, data) {
   ]));
 }
 
-test('creates immutable objects and heads; returns opaque media to Rust', async t => {
-  const calls = mockDrive(t, about, { ids: ['obj'] }, { id: 'obj' }, new Response(bytes),
-    { ids: ['head'] }, { id: 'head' }, { ids: ['new'] }, new Response(null, { status: 409 }));
-  const drive = await connectDrive(auth);
-  assert.equal(await drive.upload(name, bytes), 'obj');
-  await checkCreate(calls[1], calls[2], name, 'obj', bytes);
-  assert.deepEqual(await drive.download('obj'), bytes);
-  assert.equal(calls[3].path, '/drive/v3/files/obj');
-  assert.equal(calls[3].query.alt, 'media');
-  assert.equal(await drive.upload(prefix + name, bytes), 'head');
-  await checkCreate(calls[4], calls[5], prefix + name, 'head', bytes);
-  await assert.rejects(drive.upload(name, bytes), /409/);
+const vaultId = '07'.repeat(16);
+const mimeType = 'application/vnd.google-apps.folder';
+const object = new Uint8Array(54);
+object.set(new TextEncoder().encode('vault-chunk-v1'));
+const location = 'https://www.googleapis.com/upload/drive/v3/files?upload_id=123';
+const start = () => new Response(null, { headers: { location } });
+const folders = { files: [{ id: 'zfolder' }, { id: 'afolder' }] };
+
+function checkFolderQuery(call) {
+  assert.equal(call.path, '/drive/v3/files');
+  assert.deepEqual(call.query, {
+    q: `trashed = false and mimeType = '${mimeType}' and appProperties has { key='cryptofileVault' and value='${vaultId}' }`,
+    spaces: 'drive', pageSize: '100', fields: 'nextPageToken,incompleteSearch,files(id)',
+  });
+}
+
+test('native recovery lists root and all matching folders, then only fills missing names', async t => {
+  const missing = 'cd'.repeat(32);
+  const calls = mockDrive(t, about, folders, { files: [{ id: 'first', name }] },
+    { files: [{ id: 'duplicate', name }, { id: 'legacy', name: missing }] },
+    folders, { files: [{ id: 'head', name: prefix + name }] });
+  const drive = await connectDrive({ ...auth, vaultId });
+  assert.deepEqual(await drive.discover([name, missing]), new Map([[name, 'first'], [missing, 'legacy']]));
+  checkFolderQuery(calls[1]);
+  assert.deepEqual(calls[2].query, {
+    q: "trashed = false and ('root' in parents or 'afolder' in parents or 'zfolder' in parents)",
+    spaces: 'drive', pageSize: '100', fields: 'nextPageToken,incompleteSearch,files(id,name)',
+  });
+  assert.equal(calls[3].query.q, 'trashed = false');
+  assert.deepEqual(await drive.announcements(prefix), new Map([[name, 'head']]));
+  assert.deepEqual(calls[5].query, calls[2].query);
+  await assert.rejects(drive.pairingGet('offer'));
+  await assert.rejects(drive.pairingPut(name, bytes));
+});
+
+test('rejects malformed vault IDs and ambiguous or incomplete folder searches', async t => {
+  mockDrive(t, about, { files: [], nextPageToken: 'next' }, { files: [], incompleteSearch: true },
+    { files: [{ id: 'a' }, { id: 'a' }] }, { files: [{ id: "bad'" }] });
+  await assert.rejects(connectDrive({ ...auth, vaultId: name }));
+  const drive = await connectDrive({ ...auth, vaultId });
+  for (let i = 0; i < 4; i++) await assert.rejects(drive.discover([name]), /Invalid Drive/);
+});
+
+test('native resumable creates use the lowest folder ID and continue from acknowledged bytes', async t => {
+  const calls = mockDrive(t, about, { ids: ['obj'] }, folders, start(),
+    new Response(null, { status: 308, headers: { Range: 'bytes=0-19' } }), { id: 'obj' },
+    new Response(object), { ids: ['head'] }, start(), { id: 'head' });
+  const drive = await connectDrive({ ...auth, vaultId });
+  assert.equal(await drive.upload(name, object), 'obj');
+  assert.deepEqual(calls[1].query, { count: '1' });
+  checkFolderQuery(calls[2]);
+  assert.equal(calls[3].path, '/upload/drive/v3/files');
+  assert.equal(calls[3].method, 'POST');
+  assert.deepEqual(calls[3].query, { uploadType: 'resumable' });
+  assert.deepEqual(JSON.parse(calls[3].body), { id: 'obj', name, parents: ['afolder'] });
+  assert.equal(calls[3].headers['X-Upload-Content-Type'], 'application/octet-stream');
+  assert.equal(calls[3].headers['X-Upload-Content-Length'], '54');
+  for (const [index, offset] of [[4, 0], [5, 20]]) {
+    const call = calls[index];
+    assert.equal(call.method, 'PUT');
+    assert.equal(call.path, '/upload/drive/v3/files');
+    assert.deepEqual(call.query, { upload_id: '123' });
+    assert.equal(call.headers['Content-Range'], `bytes ${offset}-53/54`);
+    assert.deepEqual(new Uint8Array(await call.body.arrayBuffer()), object.slice(offset));
+  }
+  assert.deepEqual(await drive.download('obj'), object);
+  assert.equal(calls[6].path, '/drive/v3/files/obj');
+  assert.equal(calls[6].query.alt, 'media');
+  assert.equal(await drive.upload(prefix + name, object), 'head');
+  assert.deepEqual(JSON.parse(calls[8].body), { id: 'head', name: prefix + name, parents: ['afolder'] });
   await assert.rejects(drive.pairingDelete('obj'));
+});
+
+test('creates the native Cryptofile folder only when absent', async t => {
+  const calls = mockDrive(t, about, { ids: ['obj'] }, { files: [] }, { id: 'folder123' }, start(), { id: 'obj' });
+  const drive = await connectDrive({ ...auth, vaultId });
+  await drive.upload(name, object);
+  assert.equal(calls[3].path, '/drive/v3/files');
+  assert.equal(calls[3].method, 'POST');
+  assert.deepEqual(calls[3].query, { fields: 'id' });
+  assert.deepEqual(JSON.parse(calls[3].body), { name: 'Cryptofile', mimeType, appProperties: { cryptofileVault: vaultId } });
+  assert.deepEqual(JSON.parse(calls[4].body).parents, ['folder123']);
+});
+
+test('unscoped maximum-size uploads omit parents and never overwrite a conflict', async t => {
+  const calls = mockDrive(t, about, { ids: ['obj'] }, start(), new Response(null, { status: 409 }));
+  const drive = await connectDrive(auth);
+  const limit = 4 * 1024 * 1024 + 54;
+  const data = new Uint8Array(limit);
+  data.set(object);
+  await assert.rejects(drive.upload(name, data), /409/);
+  assert.deepEqual(JSON.parse(calls[2].body), { id: 'obj', name });
+  assert.equal(calls[3].headers['Content-Range'], `bytes 0-${limit - 1}/${limit}`);
+});
+
+test('refuses foreign sessions, invalid offsets and wrong completion IDs', async t => {
+  mockDrive(t, about, { ids: ['obj'] }, new Response(null, { headers: { location: 'https://example.org/upload/drive/v3/files' } }),
+    { ids: ['obj'] }, start(), new Response(null, { status: 308, headers: { Range: 'bytes=0-53' } }),
+    { ids: ['obj'] }, start(), { id: 'other' });
+  const drive = await connectDrive(auth);
+  for (let i = 0; i < 3; i++) await assert.rejects(drive.upload(name, object), /Invalid Drive/);
 });
 
 test('reads newest mailbox entry and deletes only confirmed creates in this connection', async t => {
@@ -93,7 +182,7 @@ test('reads newest mailbox entry and deletes only confirmed creates in this conn
     new Response(null, { status: 503 }), new Response(null, { status: 204 }));
   const drive = await connectDrive(auth);
   assert.deepEqual(await drive.pairingGet('offer'), []);
-  assert.deepEqual(calls[1].query, { spaces: 'appDataFolder', pageSize: '1',
+  assert.deepEqual(calls[1].query, { spaces: 'drive', pageSize: '1',
     q: "name = 'cf-pair-v1-offer' and trashed = false", orderBy: 'createdTime desc',
     fields: 'files(id),incompleteSearch' });
   assert.deepEqual(await drive.pairingGet(name), [bytes]);
@@ -118,7 +207,8 @@ test('rejects malformed names, paths, oversized streams, and partial responses',
     new Response(oversized), new Response(bytes, { status: 206 }));
   const drive = await connectDrive(auth);
   await assert.rejects(drive.download('../about'));
-  await assert.rejects(drive.upload(name.toUpperCase(), bytes));
+  await assert.rejects(drive.upload(name.toUpperCase(), object));
+  await assert.rejects(drive.upload(name, bytes));
   await assert.rejects(drive.upload(name, oversized));
   await assert.rejects(drive.pairingPut('offer', oversized));
   await assert.rejects(drive.pairingGet("offer' or '"));
