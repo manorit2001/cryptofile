@@ -89,6 +89,35 @@ function checkFolderQuery(call) {
   });
 }
 
+test('lists only vault IDs across scoped folder pages, sorted and deduplicated', async t => {
+  const folder = cryptofileVault => ({ appProperties: { cryptofileVault } });
+  const other = 'ab'.repeat(16);
+  const nextPageToken = 'a+b/=&fields=*';
+  const calls = mockDrive(t, about,
+    { files: [{}, { appProperties: { other: vaultId } }, folder(other),
+      folder('A'.repeat(32)), folder(vaultId + '0'), folder('a'), folder([vaultId])], nextPageToken },
+    { files: [folder(vaultId), folder(other)] }, { files: [] });
+  const drive = await connectDrive(auth);
+  assert.deepEqual(await drive.vaults(), [vaultId, other]);
+  assert.deepEqual(await drive.vaults(), []);
+  const query = { spaces: 'drive', pageSize: '100', q: `trashed = false and mimeType = '${mimeType}'`,
+    fields: 'nextPageToken,incompleteSearch,files(appProperties)' };
+  assert.equal(calls[1].path, '/drive/v3/files');
+  assert.deepEqual(calls[1].query, query);
+  assert.deepEqual(calls[2].query, { ...query, pageToken: nextPageToken });
+});
+
+test('rejects malformed or incomplete vault metadata without returning partial IDs', async t => {
+  const pages = [{ files: [null] }, { files: [{ appProperties: [] }] }, { files: Array(101).fill({}) },
+    { files: [], incompleteSearch: true }, { files: [], nextPageToken: 'x'.repeat(2049) }];
+  const repeated = { files: [{ appProperties: { cryptofileVault: vaultId } }], nextPageToken: 'same' };
+  mockDrive(t, about, ...pages, repeated, repeated,
+    ...Array.from({ length: 100 }, (_, i) => ({ files: [], nextPageToken: String(i) })));
+  const drive = await connectDrive(auth);
+  for (let i = 0; i <= pages.length; i++) await assert.rejects(drive.vaults(), /Invalid Drive data/);
+  await assert.rejects(drive.vaults(), /page limit exceeded/);
+});
+
 test('native recovery lists root and all matching folders, then only fills missing names', async t => {
   const missing = 'cd'.repeat(32);
   const calls = mockDrive(t, about, folders, { files: [{ id: 'first', name }] },

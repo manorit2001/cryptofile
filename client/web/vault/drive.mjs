@@ -1,6 +1,8 @@
 const base = 'https://www.googleapis.com';
 const files = '/drive/v3/files';
 const folderType = 'application/vnd.google-apps.folder';
+const folderQuery = `trashed = false and mimeType = '${folderType}'`;
+const vaultPattern = /^[a-f0-9]{32}$/;
 const uploadPath = `/upload${files}`;
 const overhead = 14 + 24 + 16; // vault-chunk-v1, nonce and tag
 const objectLimit = 4 * 1024 * 1024 + overhead;
@@ -46,7 +48,7 @@ async function read(response, limit, signal) {
 // One immutable token per connection. Rust must bind a new account explicitly
 // and verify all downloaded objects and mailbox messages before using them.
 export async function connectDrive({ accessToken, localProxy = false, permissionId, bindAccount, signal, vaultId }) {
-  requireValid(vaultId === undefined || (typeof vaultId === 'string' && /^[a-f0-9]{32}$/.test(vaultId)));
+  requireValid(vaultId === undefined || (typeof vaultId === 'string' && vaultPattern.test(vaultId)));
   if (localProxy) requireValid(accessToken === undefined && location.hostname === 'localhost');
   else requireValid(typeof accessToken === 'string' && /^[A-Za-z0-9._~+/-]+=*$/.test(accessToken));
   if (permissionId === undefined) requireValid(typeof bindAccount === 'function');
@@ -100,7 +102,7 @@ export async function connectDrive({ accessToken, localProxy = false, permission
 
   async function folders() {
     const page = await list({
-      q: `trashed = false and mimeType = '${folderType}' and appProperties has { key='cryptofileVault' and value='${vaultId}' }`,
+      q: `${folderQuery} and appProperties has { key='cryptofileVault' and value='${vaultId}' }`,
       fields: 'nextPageToken,incompleteSearch,files(id)',
     }, 100);
     const ids = page.files.map(file => remoteId(file?.id));
@@ -118,19 +120,48 @@ export async function connectDrive({ accessToken, localProxy = false, permission
     return remoteId(folder.id);
   }
 
+  async function* pages(params, maxPages = 10000) {
+    const seen = new Set();
+    for (let i = 0; i < maxPages; i++) {
+      const page = await list(params, 100);
+      yield page.files;
+      if (!('nextPageToken' in page)) return;
+      const token = page.nextPageToken;
+      requireValid(typeof token === 'string' && token.length && token.length <= 2048 &&
+        !/\p{Cc}/u.test(token) && !seen.has(token));
+      seen.add(token);
+      params.pageToken = token;
+    }
+    throw new Error('Drive page limit exceeded');
+  }
+
+  async function vaults() {
+    const ids = new Set();
+    const params = { q: folderQuery, fields: 'nextPageToken,incompleteSearch,files(appProperties)' };
+    for await (const files of pages(params, 100)) {
+      for (const file of files) {
+        requireValid(file && typeof file === 'object' && !Array.isArray(file));
+        const props = file.appProperties;
+        if (props === undefined) continue;
+        requireValid(props && typeof props === 'object' && !Array.isArray(props));
+        const id = props.cryptofileVault;
+        if (typeof id === 'string' && vaultPattern.test(id)) ids.add(id);
+      }
+    }
+    return [...ids].sort();
+  }
+
   let folder;
   async function discover(wanted, prefix, scoped = vaultId !== undefined) {
     const found = new Map();
     if (wanted?.size === 0) return found;
-    const seen = new Set();
     const params = { q: 'trashed = false', fields: 'nextPageToken,incompleteSearch,files(id,name)' };
     if (scoped) {
       const parents = ['root', ...await folders()].map(id => `'${id}' in parents`);
       params.q += ` and (${parents.join(' or ')})`;
     }
-    for (let i = 0; i < 10000; i++) {
-      const page = await list(params, 100);
-      for (const file of page.files) {
+    for await (const files of pages(params)) {
+      for (const file of files) {
         const id = remoteId(file?.id);
         requireValid(typeof file.name === 'string' && file.name.length <= 2048);
         if (wanted) {
@@ -143,14 +174,8 @@ export async function connectDrive({ accessToken, localProxy = false, permission
         }
         requireValid(found.size <= 131072);
       }
-      if (!('nextPageToken' in page)) return found;
-      const token = page.nextPageToken;
-      requireValid(typeof token === 'string' && token.length && token.length <= 2048 &&
-        !/\p{Cc}/u.test(token) && !seen.has(token));
-      seen.add(token);
-      params.pageToken = token;
     }
-    throw new Error('Drive page limit exceeded');
+    return found;
   }
 
   async function generateId() {
@@ -238,6 +263,7 @@ export async function connectDrive({ accessToken, localProxy = false, permission
   return Object.freeze({
     permissionId: account,
     vaultId,
+    vaults,
     async discover(names) {
       const wanted = new Set();
       for (const name of names) {

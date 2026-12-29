@@ -333,6 +333,33 @@ class DriveTest(unittest.TestCase):
             self.assertEqual(download.call_args.args[1], 4 * 1024 * 1024 + 54)
             self.assertEqual(self.headers["Cache-Control"], "no-store")
 
+    def test_vault_folder_metadata(self):
+        self.connect()
+        path = "/drive/v3/files?"
+        params = {"spaces": "drive", "pageSize": 100, "fields": "nextPageToken,incompleteSearch,files(appProperties)",
+                  "q": "trashed = false and mimeType = 'application/vnd.google-apps.folder'"}
+        props = {"cryptofileVault": "f" * 32}
+        token = "a+b/=&fields=*"
+        with patch.object(app, "drive_get") as get, patch.object(app, "drive_bytes") as download:
+            for extra in ({"fields": "nextPageToken,incompleteSearch,files(id,appProperties)"},
+                          {"q": "trashed = false"}, {"pageSize": 101}, {"pageToken": ""}, {"orderBy": "name"}):
+                self.assertEqual(self.vault(path + urlencode({**params, **extra}))[0], 400)
+            get.assert_not_called()
+            get.return_value = {"files": [{}, {"appProperties": {"cryptofileVault": "F" * 32}},
+                                          {"id": "folder", "appProperties": {**props, "other": "private"}}],
+                                "nextPageToken": token, "private": True}
+            self.assertEqual(json.loads(self.vault(path + urlencode(params))[1]),
+                             {"files": [{"appProperties": props}], "nextPageToken": token})
+            self.assertEqual(self.vault("/drive/v3/files/folder?alt=media")[0], 400)
+            download.assert_not_called()
+            get.return_value = {"files": []}
+            self.assertEqual(self.vault(path + urlencode({**params, "pageToken": token}))[0], 200)
+            self.assertEqual(parse_qs(urlsplit(get.call_args.args[0]).query)["pageToken"], [token])
+            for page in ({"files": [], "incompleteSearch": True}, {"files": [{}] * 101},
+                         {"files": [], "nextPageToken": ""}, {"files": [{"appProperties": []}]}):
+                get.return_value = page
+                self.assertEqual(self.vault(path + urlencode(params))[0], 502)
+
     def test_vault_reply_ownership(self):
         self.connect()
         files = "/drive/v3/files"
