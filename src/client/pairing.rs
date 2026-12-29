@@ -22,7 +22,7 @@ struct Pair {
     root: PathBuf,
     started: Instant,
     drive: Drive,
-    remote: String,
+    remote: Option<String>,
     step: Step,
 }
 enum Step {
@@ -30,6 +30,8 @@ enum Step {
     Confirm(Box<Repository>, Zeroizing<String>, Channel),
     Waiting(Channel),
     Ready(Zeroizing<Vec<u8>>),
+    Catalog(Vec<String>),
+    Selected(Vec<u8>),
 }
 fn transport(error: crate::sync::Error) -> io::Error {
     match error {
@@ -80,7 +82,7 @@ pub(super) fn offer(
             root: root.into(),
             started: Instant::now(),
             drive,
-            remote,
+            remote: Some(remote),
             step: Step::Offered(Box::new(repo), token, secret),
         },
         epoch,
@@ -117,7 +119,7 @@ fn join(
             root: root.into(),
             started: Instant::now(),
             drive,
-            remote,
+            remote: Some(remote),
             step: Step::Waiting(channel),
         },
         epoch,
@@ -125,12 +127,34 @@ fn join(
     )?;
     Ok(result)
 }
+fn catalog(
+    root: &Path,
+    drive: Drive,
+    vaults: Vec<String>,
+    epoch: u64,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<Value> {
+    let result = json!({"ok":true,"vaults":vaults});
+    save(
+        Pair {
+            root: root.into(),
+            started: Instant::now(),
+            drive,
+            remote: None,
+            step: Step::Catalog(vaults),
+        },
+        epoch,
+        check,
+    )?;
+    Ok(result)
+}
+
 pub(super) fn mode(root: &Path) -> io::Result<PrfMode> {
     let state = STATE.lock().map_err(|_| invalid())?;
     let Some(Pair {
         root: path,
         started,
-        step: Step::Ready(data),
+        step,
         ..
     }) = state.as_ref()
     else {
@@ -139,7 +163,11 @@ pub(super) fn mode(root: &Path) -> io::Result<PrfMode> {
     if path != root || started.elapsed() >= TTL {
         return Err(invalid());
     }
-    Repository::pairing_mode(data)
+    match step {
+        Step::Ready(data) => Repository::pairing_mode(data),
+        Step::Selected(header) => Repository::header_prf_mode(header),
+        _ => Err(invalid()),
+    }
 }
 pub(super) fn operate(
     root: &Path,
@@ -164,13 +192,15 @@ pub(super) fn operate(
             state.take()
         };
         if let Some(pair) = pair {
-            let _ = pair.drive.pairing_delete(&pair.remote);
+            if let Some(remote) = &pair.remote {
+                let _ = pair.drive.pairing_delete(remote);
+            }
         } else if !root.try_exists()? && crate::oauth::mobile::client().is_some() {
             crate::oauth::mobile::clear();
         }
         return Ok(ok);
     }
-    if matches!(req.op, "pair-begin" | "pair-join") {
+    if matches!(req.op, "pair-begin" | "pair-join" | "pair-list") {
         if root.try_exists()? {
             return Err(invalid());
         }
@@ -185,18 +215,43 @@ pub(super) fn operate(
             let access = crate::oauth::mobile::access(&slot)?;
             crate::oauth::mobile::clear();
             access
-        } else if req.op == "pair-join" && req.data.is_none() {
+        } else if req.op != "pair-begin" && req.data.is_none() {
             crate::oauth::authorize_once(client, check)?
         } else {
             return Err(invalid());
         };
-        return join(root, Drive::new(&token), epoch, check);
+        let drive = Drive::new(&token);
+        if req.op == "pair-list" {
+            drive.permission_id().map_err(transport)?;
+            check()?;
+            let vaults = drive.vaults().map_err(transport)?;
+            return catalog(root, drive, vaults, epoch, check);
+        }
+        return join(root, drive, epoch, check);
     }
     let mut pair = take(root)?;
     let active = guard(pair.started, epoch, check);
     active()?;
     let waiting = json!({"ok":true,"waiting":true});
     let result = match (req.op, &pair.step) {
+        ("pair-invite", Step::Catalog(_)) if req.data.is_none() => {
+            return join(root, pair.drive, epoch, &active);
+        }
+        ("pair-select", Step::Catalog(ids)) => {
+            let id = req.data.ok_or_else(invalid)?;
+            if !ids.iter().any(|candidate| candidate == id) || root.try_exists()? {
+                return Err(invalid());
+            }
+            let mut vault = [0; 16];
+            for (byte, digits) in vault.iter_mut().zip(id.as_bytes().as_chunks::<2>().0) {
+                *byte = u8::from_str_radix(std::str::from_utf8(digits).map_err(|_| invalid())?, 16)
+                    .map_err(|_| invalid())?;
+            }
+            pair.drive = pair.drive.for_vault(&vault);
+            let header = Repository::drive_header(&pair.drive, &vault, &active)?;
+            pair.step = Step::Selected(header);
+            json!({"ok":true,"ready":true})
+        }
         ("pair-check", Step::Offered(_, _, secret)) => {
             let replies = pair
                 .drive
@@ -225,7 +280,9 @@ pub(super) fn operate(
             pair.drive
                 .pairing_put(&channel.label, &channel.seal(&data)?, &active)
                 .map_err(transport)?;
-            let _ = pair.drive.pairing_delete(&pair.remote);
+            if let Some(remote) = &pair.remote {
+                let _ = pair.drive.pairing_delete(remote);
+            }
             return Ok(ok);
         }
         ("pair-receive", Step::Waiting(channel)) => {
@@ -277,11 +334,24 @@ pub(super) fn finish(
 ) -> io::Result<Repository> {
     let epoch = EPOCH.load(Ordering::SeqCst);
     let pair = take(root)?;
+    if let Step::Selected(header) = pair.step {
+        return Repository::accept_drive(
+            root,
+            base,
+            &header,
+            pair.drive,
+            rp,
+            adapter,
+            &guard(pair.started, epoch, check),
+        );
+    }
     let Step::Ready(package) = pair.step else {
         return Err(invalid());
     };
     guard(pair.started, epoch, check)()?;
-    let _ = pair.drive.pairing_delete(&pair.remote);
+    if let Some(remote) = &pair.remote {
+        let _ = pair.drive.pairing_delete(remote);
+    }
     // The invitation is consumed. Slow downloads still honor lock and cancellation.
     Repository::accept_pairing(root, base, &package, pair.drive, rp, adapter, &|| {
         check()?;
@@ -295,6 +365,38 @@ pub(super) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_selection_is_bound_to_account_session_and_destination() -> io::Result<()> {
+        let _serial = CLIENT_STATE_TEST.lock().unwrap();
+        lock_session();
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("new");
+        let check = || Ok(());
+        let id = "ab".repeat(16);
+        let list = || {
+            catalog(
+                &root,
+                Drive::offline(),
+                vec![id.clone()],
+                EPOCH.load(Ordering::SeqCst),
+                &check,
+            )
+        };
+        assert_eq!(list()?["vaults"], json!([id]));
+        let request = serde_json::from_str(
+            r#"{"op":"pair-select","data":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        )?;
+        assert!(operate(&root, &request, tmp.path(), "test", &check).is_err());
+        assert!(take(&root).is_err());
+        list()?;
+        assert!(mode(&root).is_err());
+        assert!(take(tmp.path()).is_err());
+        lock_session();
+        assert!(take(&root).is_err());
+        assert!(!root.exists());
+        Ok(())
+    }
+
     #[test]
     fn join_is_bound_to_the_destination_and_revoked_on_lock() -> io::Result<()> {
         let _serial = CLIENT_STATE_TEST.lock().unwrap();
