@@ -1,7 +1,9 @@
 //! One-use browser assertions over a hardware header pinned during pairing.
 use super::{assertion_options, verify_assertion};
 use crate::history::browser::BackupDrill;
-use crate::keys::{random, verify_drill, HardwareHeader, PrfMode, Secret, Vault};
+use crate::keys::{
+    random, verify_drill, HardwareHeader, Header, PrfMode, Secret, Slot, Vault, HEADER_LIMIT,
+};
 use ed25519_dalek::SigningKey;
 use std::io;
 use wasm_bindgen::prelude::*;
@@ -172,6 +174,30 @@ pub struct VaultSession {
 }
 
 impl VaultSession {
+    fn local_key(origin: &str, secret: &mut [u8]) -> Result<Secret, JsError> {
+        let parsed = <&[u8; 64]>::try_from(&*secret)
+            .ok()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| crate::history::parse_id(text).ok())
+            .map(|id| Secret::new(id.0));
+        secret.zeroize();
+        if expected_rp(origin)? != "localhost" {
+            return Err(failed());
+        }
+        parsed.ok_or_else(failed)
+    }
+
+    fn read_only(bytes: &[u8], slot: Slot, header: Header, key: Secret) -> Result<Self, JsError> {
+        let admin = slot.recover(header.state.admin, &key)?;
+        Ok(Self {
+            identity: Default::default(),
+            vault: admin.open(&header, header.state)?,
+            counter: 0,
+            backup: false,
+            header_hash: *blake3::hash(bytes).as_bytes(),
+        })
+    }
+
     pub(crate) fn writer(&mut self) -> io::Result<&SigningKey> {
         self.vault.writer()
     }
@@ -198,28 +224,29 @@ impl VaultSession {
         origin: &str,
         secret: &mut [u8],
     ) -> Result<VaultSession, JsError> {
-        let parsed = std::str::from_utf8(secret)
-            .ok()
-            .and_then(|text| crate::history::parse_id(text).ok())
-            .map(|id| Secret::new(id.0));
-        secret.zeroize();
-        if expected_rp(origin)? != "localhost" {
+        let key = Self::local_key(origin, secret)?;
+        let decoded = HardwareHeader::decode(header)?;
+        Self::read_only(
+            header,
+            decoded.recovery.ok_or_else(failed)?,
+            decoded.header,
+            key,
+        )
+    }
+
+    /// Open a read-only local session explicitly from a native header-v1 backup.
+    pub fn recover_legacy(
+        header: &[u8],
+        origin: &str,
+        secret: &mut [u8],
+    ) -> Result<VaultSession, JsError> {
+        let key = Self::local_key(origin, secret)?;
+        if header.len() > HEADER_LIMIT {
             return Err(failed());
         }
-        let key = parsed.ok_or_else(failed)?;
-        let decoded = HardwareHeader::decode(header)?;
-        let state = decoded.header.state;
-        let admin = decoded
-            .recovery
-            .ok_or_else(failed)?
-            .recover(state.admin, &key)?;
-        Ok(Self {
-            identity: Default::default(),
-            vault: admin.open(&decoded.header, state)?,
-            counter: 0,
-            backup: false,
-            header_hash: *blake3::hash(header).as_bytes(),
-        })
+        let (slot, decoded): (Slot, Header) =
+            serde_json::from_slice(header).map_err(|_| failed())?;
+        Self::read_only(header, slot, decoded, key)
     }
 
     pub fn counter(&self) -> u32 {
@@ -322,6 +349,40 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn legacy_recovery_is_explicit_bounded_and_read_only() {
+        let origin = "http://localhost:8765";
+        let (slot, key) = Admin::provision_recovery().unwrap();
+        let vault = slot
+            .recover(slot.admin_id(), &key)
+            .unwrap()
+            .create_vault()
+            .unwrap();
+        let bytes = serde_json::to_vec(&(slot, vault)).unwrap();
+        let hex = crate::history::hex(crate::ObjectId(*key));
+        let recover = |header: &[u8], origin: &str, value: &[u8]| {
+            let mut input = value.to_vec();
+            let result = VaultSession::recover_legacy(header, origin, &mut input);
+            assert!(input.iter().all(|byte| *byte == 0));
+            result
+        };
+        let mut padded = bytes.clone();
+        padded.resize(HEADER_LIMIT + 1, b' ');
+        assert!(recover(&padded, origin, hex.as_bytes()).is_err());
+        assert!(recover(&bytes[1..], origin, hex.as_bytes()).is_err());
+        assert!(recover(&bytes, ORIGIN, hex.as_bytes()).is_err());
+        assert!(recover(&bytes, origin, &[b'0'; 64]).is_err());
+        assert!(recover(&bytes, origin, &[255; 64]).is_err());
+        assert!(VaultSession::recover(&bytes, origin, &mut hex.as_bytes().to_vec()).is_err());
+        let mut session = recover(&bytes, origin, hex.as_bytes()).unwrap();
+        assert_eq!(session.header_hash(), *blake3::hash(&bytes).as_bytes());
+        assert!(session.writer().is_err());
+        assert!(session.vault.active_key().is_ok());
+        session.lock();
+        assert!(session.vault.active_key().is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn local_recovery_erases_input_and_never_grants_signing() {
         let origin = "http://localhost:8765";
         let original = header(&[4; 65], "localhost", PrfMode::Passkey);
@@ -343,6 +404,9 @@ mod tests {
         let bytes = decoded.encode(&signer).unwrap();
         assert!(has_recovery(&bytes).unwrap());
         let hex = crate::history::hex(crate::ObjectId(*secret));
+        assert!(
+            VaultSession::recover_legacy(&bytes, origin, &mut hex.as_bytes().to_vec()).is_err()
+        );
         let recover = |header: &[u8], origin: &str, value: &[u8]| {
             let mut input = value.to_vec();
             let result = VaultSession::recover(header, origin, &mut input);
