@@ -46,6 +46,20 @@ class DriveTest(unittest.TestCase):
     def post(self, path, body=b""):
         return self.request("POST", path, body, Origin=app.ORIGIN, **{"X-Cryptofile": "1"})
 
+    def test_preview_assets(self):
+        for path in ("/preview/", "/preview/index.html", "/preview/style.css",
+                     "/preview/locker.mjs", "/preview/diagnostics.mjs", "/preview/crypto.mjs",
+                     "/preview/manifest.webmanifest", "/preview/icon-192.png",
+                     "/preview/icon-512.png", "/preview/sw.js", "/passkeys.mjs"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request("GET", path)[0], 200)
+
+    def test_reject_non_runtime_assets(self):
+        for path in ("/preview/diagnostics.test.mjs", "/preview/browser.test.cjs",
+                     "/preview/README.md", "/preview/../passkeys.mjs"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request("GET", path)[0], 404)
+
     def test_oauth_upload_disconnect(self):
         status, data, _ = self.request("GET", "/drive/status")
         self.assertEqual(status, 200)

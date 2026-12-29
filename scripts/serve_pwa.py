@@ -19,11 +19,18 @@ from urllib.parse import urlsplit
 
 WEB = Path(__file__).resolve().parents[1] / "client/web"
 PORT = 8787
-TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css",
-         ".mjs": "text/javascript", ".js": "text/javascript",
-         ".webmanifest": "application/manifest+json", ".png": "image/png",
-         ".svg": "image/svg+xml", ".ico": "image/x-icon"}
-
+STATIC_TYPES = {
+    "/preview/index.html": "text/html; charset=utf-8",
+    "/preview/style.css": "text/css",
+    "/preview/locker.mjs": "text/javascript",
+    "/preview/diagnostics.mjs": "text/javascript",
+    "/preview/crypto.mjs": "text/javascript",
+    "/preview/sw.js": "text/javascript",
+    "/preview/manifest.webmanifest": "application/manifest+json",
+    "/preview/icon-192.png": "image/png",
+    "/preview/icon-512.png": "image/png",
+    "/passkeys.mjs": "text/javascript",
+}
 
 ORIGIN = f"http://localhost:{PORT}"
 REDIRECT = ORIGIN + "/oauth/callback"
@@ -291,13 +298,14 @@ class App(BaseHTTPRequestHandler):
             return
         if path == "/preview/":
             path += "index.html"
-        file = (WEB / path.lstrip("/")).resolve()
-        if (file != WEB / "passkeys.mjs" and not file.is_relative_to(WEB / "preview")) or \
-                file.suffix not in TYPES or not file.is_file():
+        if path not in STATIC_TYPES:
+            return self.send_error(404)
+        file = WEB / path[1:]
+        if file.resolve() != file or not file.is_file():
             return self.send_error(404)
         body = file.read_bytes()
         self.send_response(200)
-        self.send_header("Content-Type", TYPES[file.suffix])
+        self.send_header("Content-Type", STATIC_TYPES[path])
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; "
                          "style-src 'self'; img-src 'self'; manifest-src 'self'; "
