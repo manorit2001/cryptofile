@@ -1,5 +1,5 @@
 import { backupArchive } from './archive.mjs';
-import { syncVault, SyncError } from './sync.mjs';
+import { openDriveHistory, syncVault, SyncError } from './sync.mjs';
 import init, * as core from './pkg/vault_core.js';
 import { connectDrive } from './drive.mjs';
 import { openDownloads } from './download.mjs';
@@ -14,7 +14,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
   let controller, join, account, current;
   const connect = (signal, vaultId, permissionId) => connectDrive({
     localProxy: true, signal, vaultId, permissionId,
-    bindAccount: () => confirm('Use the connected Google Drive account for this pairing?'),
+    bindAccount: () => confirm('Use the connected Google Drive account for this vault?'),
   });
   const unlock = (signal, writer = false, evidence) => header =>
     unlockVault(core, storage, header, signal, false, writer, evidence);
@@ -57,6 +57,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     $('drill-proof').hidden = $('edit-vault').hidden = $('local-edits').hidden = true;
     $('vault-import').value = '';
     for (const details of $('paired').querySelectorAll('details')) details.open = false;
+    $('drive-vault-list').replaceChildren();
     $('pair-code').textContent = '';
     $('vault-revision').replaceChildren();
     $('vault-files').replaceChildren();
@@ -155,6 +156,40 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     download(backupArchive(current.repairedFiles()), 'repaired-backup.zip');
     message('Extract the encrypted backup into a new folder. Keep the original until you verify the copy.');
   }, 'Could not package the repaired backup.');
+
+  $('find-vaults').onclick = () => operation(async () => {
+    const { signal } = controller = new AbortController();
+    const drive = await connect(signal);
+    const saved = new Set(await storage.pairedVaults());
+    const ids = (await drive.vaults()).filter(id => !saved.has(id));
+    signal.throwIfAborted();
+    if (!ids.length) {
+      reset();
+      return message('No new vaults found. Open a saved vault or pair with another device.');
+    }
+    account = drive.permissionId;
+    for (const id of ids) {
+      const button = document.createElement('button');
+      button.textContent = `Unlock ${id}`;
+      button.onclick = () => operation(async () => {
+        const scoped = await connect(signal, id, account);
+        const headers = await scoped.headers();
+        if (!headers.size || headers.size > 64) throw Error();
+        const candidates = new Map();
+        for (const [digest, remote] of headers) candidates.set(digest, await scoped.retrieveHeader(remote));
+        signal.throwIfAborted();
+        const header = core.select_drive_header(id, candidates);
+        const opened = await storage.installHistory(core, { header: () => header },
+          session => openDriveHistory(core, scoped, session, header, signal), unlock(signal), signal, account);
+        display(opened, signal);
+        $('drive-vault-list').replaceChildren();
+        await enableWriterOption(opened, signal, true);
+        await list();
+      }, 'Could not verify this vault. Check the primary YubiKey or pair with another device.');
+      $('drive-vault-list').append(button);
+    }
+    show('drive-vaults', 'Choose a vault to unlock with your primary YubiKey.');
+  }, 'Could not list vaults. Check the connected Drive account.');
 
   $('pair').onclick = () => operation(async () => {
     const { signal } = controller = new AbortController();
@@ -416,5 +451,5 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
 
   $('vault-lock').onclick = lock;
   await list();
-  return { lock: reset, comparing: () => !!join, active: () => !!controller };
+  return { lock: reset, comparing: () => !!join || !$('drive-vaults').hidden, active: () => !!controller };
 }

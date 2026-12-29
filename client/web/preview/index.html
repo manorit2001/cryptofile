@@ -51,7 +51,8 @@
     </section>
     <div id="paired" hidden>
       <h2>Native vaults</h2>
-      <p>Open a read-only snapshot from another device. Connect Google Drive to pair or fetch files you haven’t saved offline.</p>
+      <p>Connect Google Drive to find a vault, or open a saved vault below.</p>
+      <button id="find-vaults" hidden>Find vaults on Drive</button>
       <div id="paired-list"></div>
       <details id="native-backup" hidden>
         <summary>Restore a native backup</summary>
@@ -69,6 +70,11 @@
       </details>
       <button id="pair" hidden>Pair with another device</button>
     </div>
+    <section id="drive-vaults" hidden>
+      <h1>Choose a Drive vault</h1>
+      <p>Check the vault ID before using your primary YubiKey. On first open, you trust Drive to show the latest signed revision. To verify freshness with another device, cancel and pair instead.</p>
+      <div id="drive-vault-list"></div>
+    </section>
     <section id="compare" hidden>
       <h1>Compare codes</h1>
       <code id="pair-code"></code>
