@@ -58,6 +58,6 @@ test('a missing Rust build leaves the locker installable without caching Drive d
   const [locker, vault] = sw.batches;
   assert.ok(locker.includes('/preview/locker.mjs'));
   assert.ok(locker.every(path => !path.startsWith('/vault/')));
-  assert.ok(vault.includes('/vault/ui.mjs') && vault.includes('/vault/pkg/vault_core_bg.wasm'));
+  assert.ok(vault.includes('/vault/ui.mjs') && vault.includes('/vault/sync.mjs') && vault.includes('/vault/pkg/vault_core_bg.wasm'));
   assert.ok(sw.batches.flat().every(path => !path.startsWith('/drive/')));
 });

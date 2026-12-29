@@ -95,7 +95,22 @@ fn generate() -> io::Result<()> {
     let parsed = Package::parse(&invitation)?;
     assert_eq!(parsed.header, repo.header);
     assert_eq!((parsed.head, parsed.announcement), (head, announcement));
+    // Expose the second update only after the browser publishes its own edit.
+    let mut updates = Vec::new();
+    let mut inventory = repo.verify(head)?.into_iter().collect::<BTreeSet<_>>();
+    for text in ["Native fast-forward", "Concurrent native edit"] {
+        let next = repo.import(name, text.as_bytes())?;
+        inventory.extend(repo.verify(next)?);
+        let digest = repo.seal_announcement(next, &inventory)?;
+        assert_eq!(repo.open_announcement(digest)?, (next, inventory.clone()));
+        let mut data = BTreeMap::new();
+        for &id in inventory.iter().chain([&digest]) {
+            data.insert(hex(id), B64.encode(root.read_object(id)?));
+        }
+        updates.push(json!({"objects": data, "announcement": hex(digest), "content": text}));
+    }
     let fixture = json!({
+        "updates": updates,
         "header": B64.encode(&repo.header), "invitation": B64.encode(invitation),
         "vaultId": format!("{:032x}",u128::from_be_bytes(repo.vault)),
         "head": hex(head), "snapshots": [hex(head)], "announcement": hex(announcement),
