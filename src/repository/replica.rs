@@ -3,6 +3,10 @@ use super::{sync::sync_error, *};
 use crate::sync::{Drive, Queue};
 
 impl Repository {
+    pub(super) fn announcement_prefix(&self) -> String {
+        format!("cf-head-v1-{}-", blake3::hash(&self.header).to_hex())
+    }
+
     fn announcement_key(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(blake3::derive_key(
             "cryptofile Drive announcements v1",
@@ -17,8 +21,18 @@ impl Repository {
         self.store
             .put(&self.announcement_key(), &self.announcement(id, objects)?)
     }
-    fn open_announcement(&self, digest: ObjectId) -> io::Result<(ObjectId, BTreeSet<ObjectId>)> {
+    pub(super) fn open_announcement(
+        &self,
+        digest: ObjectId,
+    ) -> io::Result<(ObjectId, BTreeSet<ObjectId>)> {
         self.read_announcement(&self.store.get(&self.announcement_key(), digest)?)
+    }
+    pub(super) fn decode_announcement(
+        &self,
+        id: ObjectId,
+        bytes: &[u8],
+    ) -> io::Result<(ObjectId, BTreeSet<ObjectId>)> {
+        self.read_announcement(&Store::decrypt_chunk(&self.announcement_key(), id, bytes)?)
     }
     pub(crate) fn bind_replica(&self, token: &str) -> io::Result<()> {
         let drive = Drive::new(token);
@@ -50,7 +64,7 @@ impl Repository {
         let mut queue = Queue::open(&self.store, &self.key)?;
         check()?;
         queue.check_account(drive).map_err(sync_error)?;
-        let prefix = format!("cf-head-v1-{}-", blake3::hash(&self.header).to_hex());
+        let prefix = self.announcement_prefix();
         let announcements = drive.announcements(&prefix, &check).map_err(sync_error)?;
         if announcements.len() > LIMIT {
             return Err(invalid());
@@ -170,7 +184,7 @@ impl Repository {
         Ok(("current", 0))
     }
 
-    fn integrate(
+    pub(super) fn integrate(
         &self,
         head: ObjectId,
         wanted: &BTreeSet<ObjectId>,
@@ -225,7 +239,9 @@ impl Repository {
             check()?;
             let d = self.load(id)?;
             self.publish_replica(id, &d, &history)?;
-            history = self.history(&[])?;
+            if self.checkpoint.is_some() {
+                history = self.history(&[])?;
+            }
         }
         Ok(())
     }
@@ -434,6 +450,162 @@ mod tests {
             );
             assert!(second.restore(new_epoch, "after-enrollment").is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn paired_owner_requires_exact_synced_history_and_fresh_local_checkpoint() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let owner = tmp.path().join("owner");
+        let pins = tmp.path().join("pins");
+        let rp = crate::keys::CTAP2_RP_ID;
+        let mut hardware = Hardware::default();
+        Repository::setup_hardware(&owner, rp, &mut hardware, false, true)?;
+        Repository::initialize_checkpoint(&owner, &pins)?;
+        let repo = Repository::open_hardware(&owner, rp, &mut hardware, false)?.checked(&pins)?;
+        let first = repo.import("first", b"parent")?;
+        let head = repo.import("second", b"current")?;
+        let drive = Drive::offline().for_vault(&repo.vault);
+        let check = || Ok(());
+        assert!(repo.pairing_package(&drive, &check).is_err());
+        Queue::open(&repo.store, &repo.key)?
+            .bind_account("fixture")
+            .map_err(sync_error)?;
+        assert_eq!(
+            repo.pairing_package(&drive, &check).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(repo.replication_pass(&drive, None, check)?, ("current", 0));
+        let package = repo.pairing_package(&drive, &check)?;
+        assert!(Repository::pairing_mode(&package)? == crate::keys::PrfMode::Ctap2HmacSecret);
+        let fixture = drive.fixture.as_ref().unwrap();
+        let new_drive = || {
+            let receiver = Drive::offline();
+            receiver.fixture.as_ref().unwrap().lock().unwrap().files =
+                fixture.lock().unwrap().files.clone();
+            receiver
+        };
+        let mut tampered = package.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(Repository::pairing_mode(&tampered).is_err());
+        let mut wrong_head = package.clone();
+        wrong_head[40] ^= 1;
+        let bad = tmp.path().join("bad");
+        assert!(Repository::accept_pairing(
+            &bad,
+            &pins,
+            &wrong_head,
+            new_drive(),
+            rp,
+            &mut hardware,
+            &check
+        )
+        .is_err());
+        assert!(!bad.exists());
+        let corrupt = new_drive();
+        let remote = Queue::open(&repo.store, &repo.key)?
+            .remote_id(first)
+            .unwrap()
+            .to_owned();
+        corrupt
+            .fixture
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .files
+            .get_mut(&remote)
+            .unwrap()
+            .1[0] ^= 1;
+        assert!(Repository::accept_pairing(
+            &bad,
+            &pins,
+            &package,
+            corrupt,
+            rp,
+            &mut hardware,
+            &check
+        )
+        .is_err());
+        assert!(!bad.exists());
+
+        let cancelled = tmp.path().join("cancelled");
+        let cancel_after_staging = || {
+            if cancelled.join("refs").exists() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        };
+        assert_eq!(
+            Repository::accept_pairing(
+                &cancelled,
+                &pins,
+                &package,
+                new_drive(),
+                rp,
+                &mut hardware,
+                &cancel_after_staging
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(!cancelled.exists());
+
+        let receiver = cancelled;
+        let paired = Repository::accept_pairing(
+            &receiver,
+            &pins,
+            &package,
+            new_drive(),
+            rp,
+            &mut hardware,
+            &check,
+        )?
+        .checked(&pins)?;
+        assert_eq!(paired.restore(first, "first")?, b"parent");
+        assert_eq!(paired.restore(head, "second")?, b"current");
+        {
+            let queue = Queue::open(&paired.store, &paired.key)?;
+            queue.check_account(&drive).map_err(sync_error)?;
+            assert_eq!(queue.remote_id(first), Some(remote.as_str()));
+            assert!(queue.remote_id(head).is_some());
+        }
+        assert!(paired.needs_drill()?);
+        assert!(!receiver.join("drill-v2").exists());
+        assert!(Repository::accept_pairing(
+            &receiver,
+            &pins,
+            &package,
+            new_drive(),
+            rp,
+            &mut hardware,
+            &check
+        )
+        .is_err());
+        assert_eq!(paired.restore(head, "second")?, b"current");
+
+        Repository::add_backup_key(&owner, &pins, rp, &mut hardware, check)?;
+        let repo = Repository::open_hardware(&owner, rp, &mut hardware, false)?.checked(&pins)?;
+        assert!(repo.pairing_package(&drive, &check).is_err());
+        let backup = tmp.path().join("backup");
+        repo.backup(&backup)?;
+        Repository::drill(&owner, &backup, rp, &mut hardware)?;
+        assert_eq!(repo.replication_pass(&drive, None, check)?, ("current", 0));
+        let package = repo.pairing_package(&drive, &check)?;
+        let pair = Repository::accept_pairing(
+            &tmp.path().join("two-keys"),
+            &pins,
+            &package,
+            new_drive(),
+            rp,
+            &mut hardware,
+            &check,
+        )?
+        .checked(&pins)?;
+        assert!(pair.needs_drill()?);
+        assert!(pair.require_local_edit().is_err());
         Ok(())
     }
 

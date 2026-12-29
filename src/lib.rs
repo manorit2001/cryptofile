@@ -112,13 +112,17 @@ impl Store {
     /// The expected ID must come from an independently authenticated manifest.
     pub fn get(&self, key: &[u8; 32], id: ObjectId) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        const LIMIT: usize = HEADER + TAG + MAX_CHUNK;
         File::open(self.path(id))?
-            .take((LIMIT + 1) as u64)
+            .take((HEADER + TAG + MAX_CHUNK + 1) as u64)
             .read_to_end(&mut bytes)?;
+        Self::decrypt_chunk(key, id, &bytes)
+    }
+
+    pub(crate) fn decrypt_chunk(key: &[u8; 32], id: ObjectId, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        const LIMIT: usize = HEADER + TAG + MAX_CHUNK;
         if !(HEADER + TAG..=LIMIT).contains(&bytes.len())
             || !bytes.starts_with(PREFIX)
-            || blake3::hash(&bytes).as_bytes() != &id.0
+            || blake3::hash(bytes).as_bytes() != &id.0
         {
             return Err(invalid());
         }

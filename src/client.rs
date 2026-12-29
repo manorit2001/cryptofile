@@ -1,4 +1,5 @@
 //! Shared, bounded request handler for Flutter and the recovery executable.
+mod pairing;
 mod peer;
 mod settings;
 use crate::{
@@ -165,6 +166,7 @@ static CLIENT_STATE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn lock_session() {
     SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    pairing::clear();
     crate::oauth::mobile::clear();
     *REPLICA.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -353,6 +355,8 @@ pub fn dispatch_with_passkeys<'a>(
             } else {
                 PrfMode::Ctap2HmacSecret
             }
+        } else if req.op == "pair-finish" {
+            pairing::mode(root)?
         } else {
             Repository::hardware_mode(root)?
         };
@@ -398,7 +402,7 @@ fn dispatch_configured(
     let generation = SESSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
     let check = || {
         check()?;
-        if (req.session.is_some() || req.op == "unlock")
+        if (req.session.is_some() || req.op == "unlock" || req.op.starts_with("pair-"))
             && generation != SESSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -406,6 +410,14 @@ fn dispatch_configured(
         Ok(())
     };
     crate::diagnostics::operation(req.op);
+    if req.op == "pair-finish"
+        && (req.hardware != Some("primary")
+            || drive_config.is_none()
+            || req.auto_upload
+            || req.auto_scrub)
+    {
+        return Err(invalid());
+    }
     if req.manual && req.op != "replica-tick" {
         return Err(invalid());
     }
@@ -469,6 +481,15 @@ fn dispatch_configured(
             std::str::from_utf8(&refresh).map_err(|_| invalid())?,
         )
     };
+    if req.op.starts_with("pair-") && !matches!(req.op, "pair-offer" | "pair-finish") {
+        return pairing::operate(
+            root,
+            &req,
+            trusted.ok_or_else(invalid)?,
+            drive_config.ok_or(io::ErrorKind::Unsupported)?,
+            &check,
+        );
+    }
     if req.op == "replica-tick" {
         let handle = key(req.session.ok_or_else(invalid)?)?;
         check()?;
@@ -573,7 +594,7 @@ fn dispatch_configured(
         return Ok(json!({"ok":true}));
     }
     if let Some(base) = trusted {
-        if req.op != "init" && !req.offline_restore {
+        if !matches!(req.op, "init" | "pair-finish") && !req.offline_restore {
             Repository::check_identity(root, base)?;
         }
     }
@@ -718,6 +739,10 @@ fn dispatch_configured(
         _ => req.hardware,
     };
     let repo = match req.hardware {
+        Some("primary") if req.op == "pair-finish" => {
+            let (rp, adapter) = platform()?;
+            pairing::finish(root, trusted.ok_or_else(invalid)?, rp, adapter, &check)?
+        }
         Some(role @ ("primary" | "backup")) => {
             let (rp, adapter) = platform()?;
             Repository::open_hardware(root, rp, adapter, role == "backup")?
@@ -744,7 +769,7 @@ fn dispatch_configured(
         _ => repo,
     };
     check()?;
-    if req.op == "start-replica" {
+    if matches!(req.op, "start-replica" | "pair-offer") {
         if req.hardware.is_none()
             || trusted.is_none()
             || repo.recovery_only()
@@ -753,6 +778,10 @@ fn dispatch_configured(
             || drive_config.is_none()
         {
             return Err(invalid());
+        }
+        if req.op == "pair-offer" {
+            let token = drive_access(&repo)?;
+            return pairing::offer(root, repo, token, &check);
         }
         let reviewed = req.snapshot.map(parse_id).transpose()?;
         if let Some(id) = reviewed {
@@ -833,6 +862,7 @@ fn dispatch_configured(
                 })?;
             }
             "disconnect-drive" => {
+                pairing::clear();
                 *REPLICA.lock().map_err(|_| invalid())? = None;
                 if let Some(store) = drive_custody {
                     store.remove(&slot).inspect_err(|_| {
@@ -882,7 +912,7 @@ fn dispatch_configured(
         "stage-repair" if !repo.recovery_only() => {
             return Ok(json!({"ok":true,"layouts":repo.stage_repair(path()?)?}))
         }
-        "list" | "unlock" => {
+        "list" | "unlock" | "pair-finish" => {
             let history = repo.history(&[])?;
             let needs_drill =
                 !req.offline_restore && !repo.recovery_only() && repo.needs_drill()?;
@@ -951,7 +981,7 @@ fn dispatch_configured(
                 response["scrubDue"] = json!(repo.weekly_check_due(now()?));
             }
             response["driveConfigured"] = json!(drive_config.is_some());
-            if req.op == "unlock" {
+            if matches!(req.op, "unlock" | "pair-finish") {
                 if !req.offline_restore
                     && !repo.recovery_only()
                     && repo.require_local_edit().is_ok()

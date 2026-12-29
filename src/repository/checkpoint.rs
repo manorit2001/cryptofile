@@ -70,6 +70,52 @@ impl Repository {
         };
         publish(&path(root, base)?, &serde_json::to_vec(&initial)?)
     }
+    pub(super) fn publish_paired_checkpoint(
+        &self,
+        base: &Path,
+        head: ObjectId,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let history = self.history(&[head])?;
+        validate_heads(&history, &[head], None)?;
+        let pin = path(&self.store.0, base)?;
+        let value = Checkpoint {
+            header: ObjectId(*blake3::hash(&self.header).as_bytes()),
+            heads: vec![head],
+            generation: Some(history[0].generation),
+            enrollment: None,
+            pending: false,
+            replica: None,
+        };
+        let mut header = tempfile::NamedTempFile::new_in(&self.store.0)?;
+        header.write_all(&self.header)?;
+        header.as_file().sync_all()?;
+        let pin_dir = pin.parent().ok_or_else(invalid)?;
+        let mut checkpoint = tempfile::NamedTempFile::new_in(pin_dir)?;
+        serde_json::to_writer(checkpoint.as_file_mut(), &value)?;
+        checkpoint.as_file().sync_all()?;
+        check()?;
+        checkpoint.persist_noclobber(&pin).map_err(|e| e.error)?;
+        if let Err(error) = (|| {
+            #[cfg(unix)]
+            File::open(pin_dir)?.sync_all()?;
+            check()?;
+            header
+                .persist_noclobber(self.store.0.join(HARDWARE))
+                .map_err(|e| e.error)?;
+            #[cfg(unix)]
+            if let Err(error) = File::open(&self.store.0).and_then(|dir| dir.sync_all()) {
+                fs::remove_file(self.store.0.join(HARDWARE))?;
+                return Err(error);
+            }
+            Ok(())
+        })() {
+            fs::remove_file(pin)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Only an independently pinned full backup can become a second writer.
     pub(crate) fn enroll_copy(
         root: &Path,

@@ -4,6 +4,7 @@ mod checkpoint;
 mod conflict;
 pub(crate) mod inventory;
 mod maintenance;
+mod pairing;
 mod peers;
 mod rekey;
 mod replica;
@@ -332,7 +333,10 @@ impl Repository {
         if name != HARDWARE {
             return Err(invalid());
         }
-        let h = HardwareHeader::decode(&bytes)?;
+        Self::header_prf_mode(&bytes)
+    }
+    fn header_prf_mode(bytes: &[u8]) -> io::Result<crate::keys::PrfMode> {
+        let h = HardwareHeader::decode(bytes)?;
         let mode = h.primary.slot.prf_mode()?;
         if let Some(backup) = &h.backup {
             if mode != backup.slot.prf_mode()? {
@@ -352,20 +356,29 @@ impl Repository {
             if name != HARDWARE {
                 return Err(invalid());
             }
-            let h = HardwareHeader::decode(&bytes)?;
-            let token = h.token(backup)?;
-            adapter.select(&token.public)?;
-            let admin = token
-                .slot
-                .unlock_prf(h.header.state.admin, rp, adapter)
-                .inspect_err(|_| {
-                    crate::diagnostics::event("credential.verify", "failure", None);
-                })?;
-            Self::unlocked(root, name, bytes, &h.header, admin)
+            Self::unlock_hardware_header(root, bytes, rp, adapter, backup)
         })()
         .inspect_err(|_| {
             crate::diagnostics::event("vault.unlock_hardware", "failure", None);
         })
+    }
+    fn unlock_hardware_header(
+        root: &Path,
+        bytes: Vec<u8>,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        backup: bool,
+    ) -> io::Result<Self> {
+        let h = HardwareHeader::decode(&bytes)?;
+        let token = h.token(backup)?;
+        adapter.select(&token.public)?;
+        let admin = token
+            .slot
+            .unlock_prf(h.header.state.admin, rp, adapter)
+            .inspect_err(|_| {
+                crate::diagnostics::event("credential.verify", "failure", None);
+            })?;
+        Self::unlocked(root, HARDWARE, bytes, &h.header, admin)
     }
     fn unlocked(
         root: &Path,

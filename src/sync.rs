@@ -1,5 +1,6 @@
 //! Blocking Drive replication for authenticated lists of encrypted Store objects.
 mod discovery;
+mod pairing;
 use super::{ObjectId, Store, HEADER, MAX_CHUNK, PREFIX, TAG};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305};
@@ -260,6 +261,28 @@ impl<'a> Queue<'a> {
         self.save()?;
         Ok(())
     }
+    /// Seed a new queue with objects already retrieved and verified from this Drive account.
+    pub(crate) fn seed_verified_downloads(
+        &mut self,
+        drive: &Drive,
+        objects: BTreeMap<ObjectId, String>,
+    ) -> Result<()> {
+        if self.state.account.is_some()
+            || !self.state.jobs.is_empty()
+            || !self.state.completed.is_empty()
+        {
+            return Err(Error::AccountMismatch);
+        }
+        let account = drive.permission_id()?;
+        validate_id(account)?;
+        self.state.completed = objects
+            .into_iter()
+            .map(|(id, remote)| (name(id), remote))
+            .collect();
+        self.state.account = Some(account.into());
+        self.save()?;
+        Ok(())
+    }
     /// Check actual remote bytes. Forget stale mappings only on confirmed loss or corruption.
     pub fn reconcile(&mut self, drive: &Drive, id: ObjectId) -> Result<bool> {
         let Some(remote) = self.remote_id(id) else {
@@ -516,7 +539,7 @@ fn check(mut response: Response<Body>) -> Result<Response<Body>> {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Fixture {
-    files: BTreeMap<String, (String, Vec<u8>)>,
+    pub(crate) files: BTreeMap<String, (String, Vec<u8>)>,
     pub interrupt_upload: bool,
     pub interrupt_download: bool,
     pub resumed: bool,
@@ -533,6 +556,7 @@ pub struct Drive {
     vault: OnceLock<String>,
     folder: OnceLock<String>,
     folder_lock: std::sync::Mutex<()>,
+    pairing_owned: std::sync::Mutex<BTreeSet<String>>,
     base: String,
 }
 impl Drive {
@@ -558,6 +582,7 @@ impl Drive {
             vault: OnceLock::new(),
             folder: OnceLock::new(),
             folder_lock: std::sync::Mutex::new(()),
+            pairing_owned: std::sync::Mutex::new(BTreeSet::new()),
             base: BASE.into(),
             #[cfg(test)]
             fixture: None,
