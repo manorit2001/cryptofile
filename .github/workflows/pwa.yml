@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Check offline updates and diagnostics
+        run: node --test client/web/preview/*.test.mjs
       - name: Check mocked Google authorization and upload
         run: python3 -B -m unittest discover -s scripts -p test_serve_pwa.py -v
       - name: Install Chromium for the browser test
