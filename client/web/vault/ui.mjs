@@ -7,20 +7,45 @@ import { unlockVault } from './unlock.mjs';
 
 export async function setupVaults({ $, run, show, message, lock, download }) {
   await init();
-  // Generic writes stay disabled. Only installHistory may publish paired data.
+  // Paired revisions use the signed history path. Disable generic writes.
   const storage = await openVaultStorage(() => false);
   let controller, join, account, current;
   const connect = (signal, vaultId, permissionId) => connectDrive({
     localProxy: true, signal, vaultId, permissionId,
     bindAccount: () => confirm('Use the connected Google Drive account for this pairing?'),
   });
-  const unlock = signal => header => unlockVault(core, storage, header, signal);
+  const unlock = (signal, writer = false) => header => unlockVault(core, storage, header, signal, false, writer);
+
+  async function checkpoint(action, { session, head }, signal, next) {
+    const response = await fetch('/vault/checkpoint', {
+      method: 'POST', cache: 'no-store', redirect: 'error', signal,
+      headers: { 'Content-Type': 'application/json', 'X-Cryptofile': '1' },
+      body: JSON.stringify({ action, vault: session.vault_id(), header: session.header_id(), head, next }),
+    });
+    if (!response.ok || (await response.json()).ok !== true) throw Error();
+    signal.throwIfAborted();
+  }
+
+  async function enableWriterOption(opened, signal, paired = false) {
+    try {
+      const status = await fetch('/drive/status', { cache: 'no-store', signal });
+      if (!status.ok || (await status.json()).writerEnabled !== true) return;
+      signal.throwIfAborted();
+      // Finish only accepts the exact reserved head or an already committed one.
+      await checkpoint(paired ? 'pair' : 'finish', opened, signal);
+      if (current === opened) $('edit-vault').hidden = false;
+    } catch {
+      if (!signal.aborted && current === opened) message('Read-only snapshot. Local writer checkpoint unavailable.');
+    }
+  }
 
   function reset() {
     controller?.abort();
     current?.objects.free();
     current?.session.dispose();
     controller = join = account = current = undefined;
+    $('edit-vault').hidden = $('local-edits').hidden = true;
+    $('vault-import').value = '';
     $('pair-code').textContent = '';
     $('vault-files').replaceChildren();
   }
@@ -48,7 +73,9 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
         const { signal } = controller = new AbortController();
         const opened = await storage.reopenHistory(core, id, unlock(signal), signal);
         display(opened, signal);
+        await enableWriterOption(opened, signal);
       }, 'Could not verify the saved vault. Check the enrolled passkey and local storage.');
+      button.disabled = !!controller;
       return button;
     }));
   }
@@ -95,11 +122,75 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
         return { inventory, revisions: history() };
       }, unlock(signal), signal, account);
       display(opened, signal);
+      await enableWriterOption(opened, signal, true);
       await list();
     } finally {
       invitation.free();
     }
   }, 'Pairing failed. Check the primary passkey, Drive copy and whether this vault is already paired.');
+
+  $('edit-vault').onclick = () => operation(async () => {
+    const { signal } = controller;
+    const original = current;
+    await checkpoint('check', original, signal);
+    const opened = await storage.reopenHistory(core, original.session.vault_id(), unlock(signal, true), signal);
+    try {
+      if (original.head !== opened.head || original.session.header_id() !== opened.session.header_id()) throw Error();
+      await checkpoint('check', opened, signal);
+    } catch (error) {
+      opened.objects.free();
+      opened.session.dispose();
+      throw error;
+    }
+    original.objects.free();
+    original.session.dispose();
+    opened.writable = true;
+    display(opened, signal);
+  }, 'Local editing requires the primary passkey, a matching checkpoint and a supported backup configuration.');
+
+  async function change(kind, name, file, target = '') {
+    const { signal } = controller;
+    const opened = current;
+    if (!opened.writable || file?.size > 64 * 1024 * 1024) throw Error();
+    await checkpoint('check', opened, signal);
+    const data = file ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array();
+    let revision;
+    try {
+      signal.throwIfAborted();
+      revision = opened.session.edit(opened.objects, opened.head, kind, name, target, data);
+    } finally {
+      data.fill(0);
+    }
+    const encrypted = new Map();
+    let head, history;
+    try {
+      head = revision.head();
+      for (const id of JSON.parse(revision.ids())) encrypted.set(id, revision.take(id));
+      if (opened.objects.add(encrypted.get(head), true) !== head) throw Error();
+      history = JSON.parse(opened.session.verify_history(opened.objects, head));
+    } finally {
+      revision.free();
+    }
+    await checkpoint('prepare', opened, signal, head);
+    await storage.commitRevision(opened.session.vault_id(), opened.head, head, history[0].generation, encrypted, signal);
+    opened.head = head;
+    opened.history = history;
+    for (const id of encrypted.keys()) opened.inventory.add(id);
+    await checkpoint('finish', opened, signal);
+    display(opened, signal);
+    message(`Saved revision ${history[0].generation} locally. Drive has not been updated.`);
+  }
+
+  const editFailure = 'Could not confirm the local revision. Reopen and check the saved files before retrying.';
+  $('vault-import').onchange = () => {
+    const [file] = $('vault-import').files;
+    $('vault-import').value = '';
+    if (!file || !current?.writable) return;
+    if (file.size > 64 * 1024 * 1024) return message('Choose a file up to 64 MiB.', true);
+    const exists = current.history[0].files.some(entry => entry.name === file.name);
+    if (exists && !confirm(`Replace ${file.name} in the local vault?`)) return;
+    return operation(() => change(exists ? 'replace' : 'add', file.name, file), editFailure);
+  };
 
   function display(opened, signal) {
     if (signal.aborted) {
@@ -108,6 +199,8 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       return;
     }
     current = opened;
+    $('edit-vault').hidden = true;
+    $('local-edits').hidden = !opened.writable;
     const files = opened.history[0].files;
     $('vault-files').replaceChildren(...files.map(({ name, size }) => {
       const row = document.createElement('li');
@@ -122,6 +215,21 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       save.onclick = () => operation(() => restore(opened, signal, name, true),
         'Could not save the encrypted file. Check Drive access and available browser storage.');
       row.append(label, button, save);
+      if (opened.writable) {
+        const rename = document.createElement('button');
+        rename.textContent = 'Rename';
+        rename.onclick = () => {
+          const target = prompt('New file name', name);
+          if (target && target !== name) return operation(() => change('rename', name, null, target), editFailure);
+        };
+        const remove = document.createElement('button');
+        remove.textContent = 'Delete';
+        remove.onclick = () => {
+          if (confirm(`Delete ${name} from the local revision?`)) return operation(() => change('delete', name), editFailure);
+        };
+        row.append(rename, remove);
+      }
+      for (const action of row.querySelectorAll('button')) action.disabled = true;
       return row;
     }));
     show('snapshot', `Verified revision ${opened.history[0].generation} · ${files.length} files`);
@@ -133,15 +241,15 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     let fetchObject;
     async function stage(hash) {
       if (!inventory.has(hash)) throw Error();
-      let bytes = saveOffline ? null : await storage.read(id, hash);
+      let bytes = await storage.read(id, hash);
       signal.throwIfAborted();
       if (!bytes) {
         fetchObject ??= await openDownloads(await connect(signal, id, permissionId), { head: () => head }, id);
         bytes = await fetchObject(hash);
+        encrypted?.set(hash, bytes);
         signal.throwIfAborted();
       }
       if (objects.add(bytes, false) !== hash) throw Error();
-      encrypted?.set(hash, bytes);
     }
     try {
       await stage(session.file_manifest(objects, head, name));
@@ -153,7 +261,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       } finally {
         bytes.fill(0);
       }
-      if (saveOffline) {
+      if (encrypted?.size) {
         await storage.cacheFile(id, head, encrypted, signal);
         signal.throwIfAborted();
       }

@@ -65,6 +65,11 @@
       <button class="secondary" id="vault-lock">Lock vault</button>
       <h1>Vault snapshot</h1>
       <p>Save offline keeps an encrypted copy in this browser. Downloads are unencrypted. Changes on other devices won’t appear in this snapshot.</p>
+      <button id="edit-vault" hidden>Enable local edits</button>
+      <div id="local-edits" hidden>
+        <p>Changes stay in this browser. Clearing site data can erase them. Keep an independent copy.</p>
+        <label>Add or replace a file<input id="vault-import" type="file"></label>
+      </div>
       <ul id="vault-files"></ul>
     </section>
     <div id="drive" hidden>

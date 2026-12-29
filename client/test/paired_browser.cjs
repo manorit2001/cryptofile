@@ -26,11 +26,15 @@ test('native invitation, primary passkey, verified download and offline reopen',
     return { id: hash, name: hash === fixture.announcement ? prefix + hash : hash };
   });
   let sender, connected = true, corrupt = false;
-  page.on('dialog', dialog => dialog.accept());
+  page.on('dialog', dialog => dialog.type() === 'prompt' ? dialog.accept('renamed.txt') : dialog.accept());
   await page.route(`${origin}/drive/**`, async route => {
     const req = route.request();
     const url = new URL(req.url());
-    if (url.pathname === '/drive/status') return route.fulfill({ json: { configured: true, connected } });
+    if (url.pathname === '/drive/status') {
+      if (!connected) return route.abort();
+      const response = await route.fetch();
+      return route.fulfill({ response, json: { ...await response.json(), configured: true, connected } });
+    }
     assert.equal(connected, true);
     assert.equal(req.method(), 'POST');
     assert.equal(req.headers()['x-cryptofile'], '1');
@@ -84,6 +88,12 @@ test('native invitation, primary passkey, verified download and offline reopen',
     await page.getByText('Downloaded an unencrypted copy.').waitFor();
   }
   await restore();
+  corrupt = true;
+  await saveButton.click();
+  await page.waitForSelector('#status.error');
+  assert.equal(await page.textContent('#vault-files'), '');
+  corrupt = false;
+  await page.click('#paired-list button');
   await restore();
   await saveButton.click();
   await page.getByText('Saved an encrypted copy in this browser.').waitFor();
@@ -100,20 +110,91 @@ test('native invitation, primary passkey, verified download and offline reopen',
   assert.equal(downloads, 3);
   await page.context().setOffline(false);
   connected = true;
+  await page.click('#vault-lock');
+  await page.click('#paired-list button');
   await restore();
   corrupt = true;
   await saveButton.click();
-  await page.waitForSelector('#status.error');
-  assert.equal(await page.textContent('#vault-files'), '');
-  // A rejected refresh must leave the verified copy intact.
-  await page.click('#paired-list button');
+  await page.getByText('Saved an encrypted copy in this browser.').waitFor();
   await restore();
   assert.equal(downloads, 5);
-  await page.evaluate(({ vaultId, snapshots }) => new Promise((resolve, reject) => {
+  if (process.env.CRYPTOFILE_BROWSER_CHECKPOINTS) {
+    await page.click('#edit-vault');
+    await page.waitForSelector('#vault-import:enabled:visible, #status.error');
+    assert.ok(await page.isVisible('#vault-import'), await page.textContent('#status'));
+    await page.evaluate(async vaultId => {
+      const request = indexedDB.open('cryptofile-vault');
+      await new Promise((resolve, reject) => {
+        request.onerror = reject;
+        request.onsuccess = () => {
+          const db = request.result;
+          const read = db.transaction('checkpoints').objectStore('checkpoints').get(vaultId);
+          read.onsuccess = () => { window.previousRecord = read.result; db.close(); resolve(); };
+          read.onerror = reject;
+        };
+      });
+    }, fixture.vaultId);
+    const upload = async (name, contents) => {
+      const previous = await page.textContent('#status');
+      await page.setInputFiles('#vault-import', { name, mimeType: 'text/plain', buffer: Buffer.from(contents) });
+      await page.waitForFunction(previous => {
+        const status = document.querySelector('#status').textContent;
+        return status !== previous && /Saved revision|Could not/.test(status);
+      }, previous);
+      assert.match(await page.textContent('#status'), /Saved revision/);
+    };
+    await upload('added.txt', 'first version');
+    await upload('added.txt', 'second version');
+    const added = page.locator('#vault-files li').filter({ hasText: 'added.txt' });
+    await added.getByText('Rename').click();
+    const renamed = page.locator('#vault-files li').filter({ hasText: 'renamed.txt' });
+    await renamed.waitFor();
+    await page.click('#vault-lock');
+    // A complete old signed history remains readable but cannot regain write access.
+    const swapRecord = () => page.evaluate(vaultId => new Promise((resolve, reject) => {
+      const request = indexedDB.open('cryptofile-vault');
+      request.onerror = reject;
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction('checkpoints', 'readwrite');
+        const store = tx.objectStore('checkpoints');
+        const read = store.get(vaultId);
+        read.onsuccess = () => {
+          store.put(window.previousRecord, vaultId);
+          window.previousRecord = read.result;
+        };
+        tx.onabort = reject;
+        tx.oncomplete = () => { db.close(); resolve(); };
+      };
+    }), fixture.vaultId);
+    await swapRecord();
+    await page.click('#paired-list button');
+    await page.getByText('Read-only snapshot.', { exact: false }).waitFor();
+    assert.equal(await page.isVisible('#edit-vault'), false);
+    await page.click('#vault-lock');
+    await swapRecord();
+    await page.reload();
+    await page.click('#paired-list button');
+    await renamed.getByText('Save offline').click();
+    await page.getByText('Saved an encrypted copy in this browser.').waitFor();
+    const [copy] = await Promise.all([page.waitForEvent('download'), renamed.getByText('Download').click()]);
+    assert.equal(await readFile(await copy.path(), 'utf8'), 'second version');
+    await page.click('#edit-vault');
+    await page.waitForSelector('#vault-import:enabled:visible, #status.error');
+    assert.ok(await page.isVisible('#vault-import'), await page.textContent('#status'));
+    await renamed.getByText('Delete').click();
+    await renamed.waitFor({ state: 'detached' });
+    await page.waitForSelector('#vault-files li');
+    assert.equal(await page.locator('#vault-files li').count(), 1);
+    console.log('Local signed add, replace, rename, reopen and delete passed');
+  }
+  const beforeCorruption = downloads;
+  await page.evaluate(vaultId => new Promise((resolve, reject) => {
     const request = indexedDB.open('cryptofile-vault');
     request.onsuccess = () => {
       const db = request.result;
-      const tx = db.transaction('objects', 'readwrite');
+      const tx = db.transaction(['objects', 'checkpoints'], 'readwrite');
+      const checkpoint = tx.objectStore('checkpoints').get(vaultId);
       tx.oncomplete = () => { db.close(); resolve(); };
       tx.onabort = () => reject(tx.error);
       const cursor = tx.objectStore('objects').openCursor();
@@ -121,14 +202,14 @@ test('native invitation, primary passkey, verified download and offline reopen',
         const item = cursor.result;
         if (!item) return;
         const [vault, id] = item.key;
-        if (vault === vaultId && !snapshots.includes(id)) item.update(new Blob([new Uint8Array(item.value.size)]));
+        if (vault === vaultId && !checkpoint.result.ids.includes(id)) item.update(new Blob([new Uint8Array(item.value.size)]));
         item.continue();
       };
     };
-  }), { vaultId: fixture.vaultId, snapshots: fixture.snapshots });
+  }), fixture.vaultId);
   await downloadButton.click();
   await page.waitForSelector('#status.error');
   assert.equal(await page.textContent('#vault-files'), '');
-  assert.equal(downloads, 5);
+  assert.equal(downloads, beforeCorruption);
   assert.deepEqual(errors, []);
 });
