@@ -1,13 +1,13 @@
 //! Append-only ciphertext protection. Keep stripe IDs in authenticated snapshots.
-use crate::{invalid, ObjectId, Store, HEADER, MAX_CHUNK, PREFIX, TAG};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::PREFIX;
+use crate::{invalid, ObjectId, ObjectStorage, Store, HEADER, MAX_OBJECT as LIMIT, TAG};
+#[cfg(not(target_arch = "wasm32"))]
 use reed_solomon_simd::{decode, encode};
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::File,
-    io::{self, Read},
-};
+use std::io;
 
-const LIMIT: usize = HEADER + MAX_CHUNK + TAG;
+pub const MAX_SHARD: usize = LIMIT + PARITY.len();
 const PARITY: &[u8] = b"vault-parity-v1";
 
 #[derive(Serialize, Deserialize)]
@@ -27,17 +27,15 @@ fn digest(bytes: &[u8]) -> ObjectId {
     ObjectId(*blake3::hash(bytes).as_bytes())
 }
 
-fn read(store: &Store, id: ObjectId) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(store.path(id))?
-        .take((LIMIT + PARITY.len() + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > LIMIT + PARITY.len() || digest(&bytes) != id {
+fn read(store: &Store<impl ObjectStorage>, id: ObjectId) -> io::Result<Vec<u8>> {
+    let bytes = store.0.read_shard(id)?;
+    if bytes.len() > MAX_SHARD || digest(&bytes) != id {
         return Err(invalid());
     }
     Ok(bytes)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn publish(store: &Store, id: ObjectId, bytes: &[u8]) -> io::Result<()> {
     if digest(bytes) != id {
         return Err(invalid());
@@ -49,6 +47,7 @@ fn publish(store: &Store, id: ObjectId, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Copy an authenticated inventory, including manifests, to independent storage.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn mirror(source: &Store, target: &Store, ids: &[ObjectId]) -> io::Result<()> {
     if source.0 == target.0 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -67,6 +66,7 @@ pub struct Health {
     pub last_restore_drill: Option<u64>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn health(store: &Store, ids: &[ObjectId], last_restore_drill: Option<u64>) -> Health {
     Health {
         checked: ids.len(),
@@ -76,7 +76,7 @@ pub fn health(store: &Store, ids: &[ObjectId], last_restore_drill: Option<u64>) 
 }
 
 /// Return all missing, unreadable or damaged objects in the supplied inventory.
-pub fn scrub(store: &Store, ids: &[ObjectId]) -> Vec<ObjectId> {
+pub fn scrub(store: &Store<impl ObjectStorage>, ids: &[ObjectId]) -> Vec<ObjectId> {
     ids.iter()
         .copied()
         .filter(|&id| read(store, id).is_err())
@@ -87,6 +87,7 @@ fn layout_key(key: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key("vault-core stripe layout v1", key)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn shard_count(data: usize, percent: u8) -> io::Result<usize> {
     if percent == 0 {
         return Ok(0);
@@ -99,6 +100,7 @@ fn shard_count(data: usize, percent: u8) -> io::Result<usize> {
 
 /// Upper bound on new parity and encrypted layout bytes for one verified group.
 /// Excludes filesystem overhead, reference files and staging space.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn protection_bytes(store: &Store, ids: &[ObjectId], percent: u8) -> io::Result<u64> {
     let count = shard_count(ids.len(), percent)?;
     if count == 0 {
@@ -123,6 +125,7 @@ pub fn protection_bytes(store: &Store, ids: &[ObjectId], percent: u8) -> io::Res
 }
 
 /// Zero disables parity. Otherwise round the requested percentage up to whole shards.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn protect(
     store: &Store,
     key: &[u8; 32],
@@ -165,7 +168,7 @@ pub fn protect(
         .map(Some)
 }
 
-fn layout(store: &Store, key: &[u8; 32], id: ObjectId) -> io::Result<Layout> {
+fn layout(store: &Store<impl ObjectStorage>, key: &[u8; 32], id: ObjectId) -> io::Result<Layout> {
     let layout: Layout = serde_json::from_slice(&store.get(&layout_key(key), id)?)?;
     check_counts(layout.data.len(), layout.parity.len())?;
     if layout
@@ -179,7 +182,11 @@ fn layout(store: &Store, key: &[u8; 32], id: ObjectId) -> io::Result<Layout> {
 }
 
 /// Inventory for scrubbing or exporting a complete stripe, including its layout.
-pub fn inventory(store: &Store, key: &[u8; 32], id: ObjectId) -> io::Result<Vec<ObjectId>> {
+pub fn inventory(
+    store: &Store<impl ObjectStorage>,
+    key: &[u8; 32],
+    id: ObjectId,
+) -> io::Result<Vec<ObjectId>> {
     let layout = layout(store, key, id)?;
     Ok(layout
         .data
@@ -190,13 +197,28 @@ pub fn inventory(store: &Store, key: &[u8; 32], id: ObjectId) -> io::Result<Vec<
         .collect())
 }
 
+/// Authenticate the layout and check every listed ciphertext and parity shard.
+pub fn verify_layout(
+    store: &Store<impl ObjectStorage>,
+    key: &[u8; 32],
+    id: ObjectId,
+) -> io::Result<()> {
+    let ids = inventory(store, key, id)?;
+    if !scrub(store, &ids).is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Reconstruct and verify the entire stripe before publishing to a separate store.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn repair(source: &Store, target: &Store, key: &[u8; 32], id: ObjectId) -> io::Result<()> {
     repair_with_layout(source, source, target, key, id)
 }
 
 /// Use an independently saved layout when the primary layout is missing or corrupt.
 /// All data and parity shards are read from `source` only.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn repair_with_layout(
     source: &Store,
     layouts: &Store,
@@ -307,11 +329,11 @@ pub fn retention_targets(newest_first: &[(ObjectId, [u64; 3])]) -> Vec<ObjectId>
     targets
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::FileVersion;
-    use std::io::Write;
+    use crate::{FileVersion, MAX_CHUNK};
+    use std::{fs::File, io::Write};
 
     #[test]
     fn two_erasures_and_no_clobber() -> io::Result<()> {
@@ -324,6 +346,7 @@ mod tests {
         assert_eq!(protect(&store, &key, &ids, 0)?, None);
         let stripe = protect(&store, &key, &ids, 20)?.unwrap();
         let all = inventory(&store, &key, stripe)?;
+        verify_layout(&store, &key, stripe)?;
         assert_eq!(all.len(), 13);
         assert!(inventory(&store, &[0; 32], stripe).is_err());
         for (name, lost) in [
@@ -340,7 +363,9 @@ mod tests {
                     mirror(&store, &damaged, &[id])?;
                 }
             }
+            assert!(verify_layout(&damaged, &key, stripe).is_err());
             File::create_new(damaged.path(all[lost[0]]))?.write_all(b"bad")?;
+            assert!(verify_layout(&damaged, &key, stripe).is_err());
             let report = health(&damaged, &all, Some(123));
             assert_eq!(report.checked, 13);
             assert_eq!(report.last_restore_drill, Some(123));
@@ -415,6 +440,7 @@ mod tests {
         ids.push(manifest);
         let bound = protection_bytes(&source, &ids, 50)?;
         let id = protect(&source, &key, &ids, 50)?.unwrap();
+        verify_layout(&source, &key, id)?;
         let all = inventory(&source, &key, id)?;
         let actual: u64 = all[ids.len()..]
             .iter()
@@ -423,6 +449,7 @@ mod tests {
         assert!(actual <= bound && bound - actual <= 2 * 32 * 2);
         mirror(&source, &layouts, &[id])?;
         std::fs::write(source.path(id), b"bad")?;
+        assert!(verify_layout(&source, &key, id).is_err());
         std::fs::remove_file(source.path(ids[0]))?;
         std::fs::remove_file(source.path(manifest))?;
         assert!(repair(&source, &stage, &key, id).is_err());

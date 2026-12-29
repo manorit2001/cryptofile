@@ -25,7 +25,6 @@ mod manifest;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod oauth;
 pub mod pairing_channel;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod redundancy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod repository;
@@ -49,6 +48,11 @@ pub struct ObjectId(pub [u8; 32]);
 pub trait ObjectStorage {
     fn read_object(&self, id: ObjectId) -> io::Result<Vec<u8>>;
     fn write_object(&self, id: ObjectId, bytes: &[u8]) -> io::Result<()>;
+
+    /// Parity shards may include a prefix beyond the normal ciphertext limit.
+    fn read_shard(&self, id: ObjectId) -> io::Result<Vec<u8>> {
+        self.read_object(id)
+    }
 }
 
 pub const MAX_OBJECT: usize = HEADER + TAG + MAX_CHUNK;
@@ -120,6 +124,14 @@ impl ObjectStorage for PathBuf {
         let mut bytes = Vec::new();
         File::open(object_path(self, id))?
             .take((MAX_OBJECT + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_shard(&self, id: ObjectId) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        File::open(object_path(self, id))?
+            .take((redundancy::MAX_SHARD + 1) as u64)
             .read_to_end(&mut bytes)?;
         Ok(bytes)
     }
