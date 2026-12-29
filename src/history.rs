@@ -2,6 +2,7 @@
 pub(crate) mod announcement;
 #[cfg(target_arch = "wasm32")]
 mod browser;
+pub(crate) mod edit;
 
 use crate::{FileVersion, ObjectId, ObjectStorage, Store};
 use ed25519_dalek::{Signature, VerifyingKey};
