@@ -1,4 +1,7 @@
 //! Signed v1 directory snapshots and complete history verification.
+#[cfg(target_arch = "wasm32")]
+mod browser;
+
 use crate::{FileVersion, ObjectId, ObjectStorage, Store};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};

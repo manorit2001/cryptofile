@@ -1,0 +1,190 @@
+//! Read-only verification of staged ciphertext against a paired checkpoint.
+use super::*;
+use crate::{webauthn::browser::VaultSession, MAX_OBJECT};
+use wasm_bindgen::prelude::*;
+
+// Allow a complete history plus one maximum-sized file and its manifest.
+const MAX_BYTES: usize = 32 * 1024 * 1024 + crate::MAX_FILE + 2 * MAX_OBJECT;
+
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct SnapshotObjects {
+    objects: BTreeMap<ObjectId, Vec<u8>>,
+    bytes: usize,
+    snapshots: Vec<ObjectId>,
+    verified: Option<ObjectId>,
+}
+
+#[wasm_bindgen]
+impl SnapshotObjects {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stage ciphertext; set snapshot only for directory revisions. Adding a
+    /// revision invalidates verification. File objects can be added on demand.
+    pub fn add(&mut self, bytes: &[u8], snapshot: bool) -> Result<String, JsError> {
+        if !(crate::HEADER + crate::TAG..=MAX_OBJECT).contains(&bytes.len())
+            || bytes.len() > MAX_BYTES - self.bytes
+            || self.objects.len() >= 2 * LIMIT
+            || (snapshot && self.snapshots.len() >= LIMIT)
+        {
+            return Err(invalid().into());
+        }
+        let id = ObjectId(*blake3::hash(bytes).as_bytes());
+        if self.objects.contains_key(&id) {
+            return Err(invalid().into());
+        }
+        self.objects.insert(id, bytes.to_vec());
+        self.bytes += bytes.len();
+        if snapshot {
+            self.verified = None;
+            self.snapshots.push(id);
+        }
+        Ok(hex(id))
+    }
+}
+
+impl ObjectStorage for &SnapshotObjects {
+    fn read_object(&self, id: ObjectId) -> io::Result<Vec<u8>> {
+        self.objects.get(&id).cloned().ok_or_else(invalid)
+    }
+
+    fn write_object(&self, _: ObjectId, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+#[wasm_bindgen]
+impl VaultSession {
+    /// Use the paired head or the latest independently retained checkpoint.
+    /// Omit generation only for an invitation that pins the head alone.
+    pub fn verify_history(
+        &mut self,
+        objects: &mut SnapshotObjects,
+        trusted_head: &str,
+        generation: Option<f64>,
+    ) -> Result<String, JsError> {
+        objects.verified = None;
+        let head = parse_id(trusted_head)?;
+        let store = Store::from_storage(&*objects);
+        let (state, key) = self.vault.active_key()?;
+        let signer = VerifyingKey::from_bytes(&state.admin).map_err(|_| invalid())?;
+        let latest = Directory::read(&store, key, signer, state.id, head)?.generation;
+        if generation.is_some_and(|g| g != latest as f64) {
+            return Err(invalid().into());
+        }
+        let history = self
+            .vault
+            .verify_history(&store, &objects.snapshots, &[head], latest)?;
+        let json = serde_json::to_string(&history)?;
+        objects.verified = Some(head);
+        Ok(json)
+    }
+
+    /// Read only from the exact verified head, rechecking the active vault.
+    pub fn restore_snapshot(
+        &mut self,
+        objects: &SnapshotObjects,
+        trusted_head: &str,
+        name: &str,
+    ) -> Result<Vec<u8>, JsError> {
+        let head = parse_id(trusted_head)?;
+        if objects.verified != Some(head) {
+            return Err(invalid().into());
+        }
+        Ok(self
+            .vault
+            .restore_snapshot(&Store::from_storage(objects), head, name)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{interoperability::Memory, keys::Admin};
+    use ed25519_dalek::{Signer, SigningKey};
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    fn session() -> io::Result<(VaultSession, SigningKey)> {
+        let (slot, secret) = Admin::provision_recovery()?;
+        let admin = || slot.recover(slot.admin_id(), &secret);
+        let (header, signer) = admin()?.initialize()?;
+        let vault = admin()?.open(&header, header.state)?;
+        Ok((VaultSession::for_test(vault), signer))
+    }
+
+    #[test]
+    fn paired_head_required_for_reads() -> Result<(), JsError> {
+        let (mut session_a, signer) = session()?;
+        let (state, key) = session_a.vault.active_key()?;
+        let mut objects = SnapshotObjects::new();
+        // Rebind the native fixture to the ephemeral test vault and its signer.
+        let fixture = include_bytes!("../repository/fixtures/head.v1");
+        let mut d = Directory::decode(
+            fixture,
+            &[6; 32],
+            SigningKey::from_bytes(&[5; 32]).verifying_key(),
+            [1; 16],
+            ObjectId(*blake3::hash(fixture).as_bytes()),
+        )?;
+        d.vault = state.id;
+        d.signer = state.admin;
+        d.parents.clear();
+        d.generation = 1;
+        let file = d.files.get_mut("file").unwrap();
+        file.version.vault_id = state.id;
+        file.version.generation = 1;
+        let store = Store::from_storage(Memory::default());
+        file.manifest = store.put_file(&file.key, file.version, b"native fixture")?;
+        let (_, chunks) = store.visit_file(&file.key, file.version, file.manifest, |_| Ok(()))?;
+        objects.add(&store.0.read_object(file.manifest)?, false)?;
+        let seal = |d: &Directory| -> io::Result<Vec<u8>> {
+            let mut body = DOMAIN.to_vec();
+            serde_json::to_writer(&mut body, d)?;
+            let mut signed = signer.sign(&body).to_bytes().to_vec();
+            signed.extend(body);
+            Ok(crate::encrypt_chunk(&snapshot_key(key), &signed)?.1)
+        };
+        let first = seal(&d)?;
+        let root = objects.add(&first, true)?;
+        d.parents.push(parse_id(&root)?);
+        d.generation = 2;
+        let second = seal(&d)?;
+        let head = objects.add(&second, true)?;
+        let mut partial = SnapshotObjects::new();
+        partial.add(&second, true)?;
+        assert!(session_a.verify_history(&mut partial, &head, None).is_err());
+        let mut stale = SnapshotObjects::new();
+        stale.add(&first, true)?;
+        assert!(session_a.verify_history(&mut stale, &head, None).is_err());
+        assert!(objects.add(&first, true).is_err());
+        assert!(objects.add(&vec![0; MAX_OBJECT + 1], false).is_err());
+        assert!(session_a.restore_snapshot(&objects, &head, "file").is_err());
+        assert!(session_a.verify_history(&mut objects, &root, None).is_err());
+        assert!(session_a
+            .verify_history(&mut objects, &head, Some(1.0))
+            .is_err());
+        let history = session_a.verify_history(&mut objects, &head, None)?;
+        let history: serde_json::Value = serde_json::from_str(&history)?;
+        assert_eq!(history[0]["snapshot"], head);
+        assert_eq!(history[0]["generation"], 2);
+        assert!(session_a.restore_snapshot(&objects, &head, "file").is_err());
+        objects.add(&store.0.read_object(chunks[0])?, false)?;
+        assert_eq!(
+            session_a.restore_snapshot(&objects, &head, "file")?,
+            b"native fixture"
+        );
+        assert!(session_a.restore_snapshot(&objects, &root, "file").is_err());
+        let (mut other, _) = session()?;
+        assert!(other.restore_snapshot(&objects, &head, "file").is_err());
+        assert!(other.verify_history(&mut objects, &head, None).is_err());
+        assert!(session_a.restore_snapshot(&objects, &head, "file").is_err());
+        session_a.verify_history(&mut objects, &head, Some(2.0))?;
+        session_a.lock();
+        assert!(session_a.restore_snapshot(&objects, &head, "file").is_err());
+        assert!(session_a.verify_history(&mut objects, &head, None).is_err());
+        Ok(())
+    }
+}
