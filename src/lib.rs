@@ -23,6 +23,7 @@ pub mod keys;
 mod manifest;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod oauth;
+pub mod pairing_channel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod redundancy;
 #[cfg(not(target_arch = "wasm32"))]
