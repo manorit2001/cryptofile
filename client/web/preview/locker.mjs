@@ -396,7 +396,7 @@ async function start() {
     vaults = await setupVaults({ $, run, show, message, lock, download });
     $('paired').hidden = $('home').hidden && $('locked').hidden;
   }).catch(() => {
-    $('offline').textContent = 'Native vault support unavailable. Check the local WebAssembly build.';
+    $('vault-status').textContent = 'Native vault support unavailable. Check the local WebAssembly build.';
   });
   if (!await adapter.available()) message('Passkey PRF unavailable. You can still recover an existing locker.', true);
 }
