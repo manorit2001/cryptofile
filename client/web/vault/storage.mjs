@@ -29,10 +29,13 @@ function result(request) {
 // supplied ID and the transition from expected (null for creation) to checkpoint.
 export async function openVaultStorage(verify) {
   if (typeof verify !== 'function') throw new TypeError('Vault verifier required');
-  const request = indexedDB.open('cryptofile-vault', 1);
-  request.onupgradeneeded = () => {
-    request.result.createObjectStore('objects');
-    request.result.createObjectStore('checkpoints');
+  const request = indexedDB.open('cryptofile-vault', 2);
+  request.onupgradeneeded = ({ oldVersion }) => {
+    if (oldVersion === 0) {
+      request.result.createObjectStore('objects');
+      request.result.createObjectStore('checkpoints');
+    }
+    request.result.createObjectStore('counters');
   };
   const db = await result(request);
   db.onversionchange = () => db.close();
@@ -91,5 +94,26 @@ export async function openVaultStorage(verify) {
     });
   }
 
-  return { checkpoint, read, publish, close: () => db.close() };
+  // Serialize the comparison and write across tabs, including counterless keys.
+  function acceptCounter(rp, id, counter) {
+    if (!Number.isInteger(counter) || counter < 0 || counter > 0xffffffff) {
+      throw new Error('Invalid passkey counter');
+    }
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('counters', 'readwrite', { durability: 'strict' });
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error ?? new Error('Stale passkey counter'));
+      const store = tx.objectStore('counters');
+      const current = store.get([rp, id]);
+      current.onsuccess = () => {
+        const previous = current.result ?? 0;
+        if (!Number.isInteger(previous) || previous < 0 || (previous && counter <= previous)) {
+          return tx.abort();
+        }
+        if (counter) store.put(counter, [rp, id]);
+      };
+    });
+  }
+
+  return { checkpoint, read, publish, acceptCounter, close: () => db.close() };
 }
