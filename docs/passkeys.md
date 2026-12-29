@@ -127,9 +127,10 @@ registration on the same key does not demonstrate interoperability.
   formats. [WebAuthn PRF](https://www.w3.org/TR/webauthn-3/#prf-extension)
   specifies a domain-separated salt and the user-verified `hmac-secret` result.
   [libfido2](https://developers.yubico.com/libfido2/Manuals/fido_assert_set_hmac_salt.html)
-  exposes the required request controls. A native adapter for the shared RP
-  still needs credential, challenge, signature, counter and RP checks plus a
-  physical cross-client unlock test. A hosted relay is not a prerequisite of
+  exposes the required request controls. The Linux release selects the native adapter for
+  `cryptofile-app.github.io`. It checks the credential, challenge, signature,
+  user verification and RP. Counters are tracked only within one adapter
+  lifetime. Physical cross-client unlock still needs verification. A hosted relay is not a prerequisite of
   the CTAP2 extension.
 - **Apple:** `client/apple/PasskeyAdapter.swift` requests the
   [platform provider](https://developer.apple.com/documentation/authenticationservices/asauthorizationplatformpublickeycredentialprovider)
