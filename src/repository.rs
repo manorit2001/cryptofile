@@ -23,81 +23,12 @@ use std::{
     path::Path,
 };
 
-use zeroize::{Zeroize, Zeroizing};
-
-const LIMIT: usize = 4096;
-const DOMAIN: &[u8] = b"cryptofile snapshot v1\0";
-fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid repository or snapshot")
-}
-pub fn hex(id: ObjectId) -> String {
-    blake3::Hash::from_bytes(id.0).to_hex().to_string()
-}
-pub fn parse_id(text: &str) -> io::Result<ObjectId> {
-    blake3::Hash::from_hex(text)
-        .map(|h| ObjectId(*h.as_bytes()))
-        .map_err(|_| invalid())
-}
-pub(crate) fn safe_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    !name.is_empty()
-        && name.len() <= 255
-        && !name.ends_with(['.', ' '])
-        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
-        && !name.chars().any(char::is_control)
-        && !matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        )
-        && !["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix)
-                .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
-        })
-}
-#[derive(Serialize, Deserialize)]
-struct Entry {
-    version: FileVersion,
-    manifest: ObjectId,
-    size: u64,
-    key: [u8; 32],
-}
-impl Drop for Entry {
-    fn drop(&mut self) {
-        self.key.zeroize()
-    }
-}
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Directory {
-    vault: [u8; 16],
-    signer: [u8; 32],
-    generation: u64,
-    timestamp: u64,
-    changed: String,
-    parents: Vec<ObjectId>,
-    files: BTreeMap<String, Entry>,
-    tombstones: BTreeSet<String>,
-}
-#[derive(Debug, Serialize)]
-pub struct FileInfo {
-    pub name: String,
-    pub size: u64,
-}
-#[derive(Debug, Serialize)]
-pub struct Revision {
-    pub snapshot: String,
-    pub generation: u64,
-    pub files: Vec<FileInfo>,
-    pub parents: Vec<String>,
-    pub deleted: Vec<String>,
-    pub head: bool,
-    pub timestamp: u64,
-    pub changed: String,
-}
+pub(crate) use crate::history::safe_name;
+pub use crate::history::{hex, parse_id, FileInfo, Revision};
+use crate::history::{
+    invalid, safe_entry, snapshot_key, validate_heads, Directory, Entry, DOMAIN, LIMIT,
+};
+use zeroize::Zeroizing;
 
 /// Platform boundary: select a registered ES256 key before verifying each assertion.
 pub trait Authenticator: VerifiedPrf {
@@ -481,57 +412,24 @@ impl Repository {
         Ok(self.scan(checkpoints)?.0)
     }
     fn scan(&self, checkpoints: &[ObjectId]) -> io::Result<(Vec<Revision>, usize)> {
-        let mut remaining = 32 * 1024 * 1024usize;
-        let mut revisions = BTreeMap::new();
-        let mut parents = BTreeSet::new();
-        for item in fs::read_dir(self.store.0.join("refs"))? {
-            let name = item?.file_name();
-            let name = name.to_str().ok_or_else(invalid)?;
-            let Some(text) = name.strip_suffix(".ref") else {
-                continue;
+        let ids = fs::read_dir(self.store.0.join("refs"))?.filter_map(|item| {
+            let name = match item {
+                Ok(item) => item.file_name(),
+                Err(e) => return Some(Err(e)),
             };
-            if revisions.len() >= LIMIT {
-                return Err(invalid());
-            }
-            let id = parse_id(text)?;
-            let object_size =
-                usize::try_from(self.store.path(id).metadata()?.len()).map_err(|_| invalid())?;
-            remaining = remaining.checked_sub(object_size).ok_or_else(invalid)?;
-            let d = self.load(id)?;
-            parents.extend(d.parents.iter().copied());
-            let r = d.revision(id, false);
-            if revisions.insert(id, r).is_some() {
-                return Err(invalid());
-            }
-        }
-        if checkpoints.iter().any(|p| !revisions.contains_key(p)) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing trusted checkpoint",
-            ));
-        }
-        for r in revisions.values() {
-            let mut latest = 0;
-            for parent in &r.parents {
-                latest = latest.max(
-                    revisions
-                        .get(&parse_id(parent)?)
-                        .ok_or_else(invalid)?
-                        .generation,
-                );
-            }
-            if latest.checked_add(1) != Some(r.generation) {
-                return Err(invalid());
-            }
-        }
-        let mut result: Vec<_> = revisions
-            .into_iter()
-            .map(|(id, mut r)| {
-                r.head = !parents.contains(&id);
-                r
-            })
-            .collect();
-        result.sort_by_key(|r| std::cmp::Reverse(r.generation));
+            let Some(name) = name.to_str() else {
+                return Some(Err(invalid()));
+            };
+            name.strip_suffix(".ref").map(parse_id)
+        });
+        let (result, remaining) = crate::history::scan(
+            &self.store,
+            &self.key,
+            self.signing.verifying_key(),
+            self.vault,
+            ids,
+            checkpoints,
+        )?;
         self.validate_checkpoint(&result)?;
         Ok((result, remaining))
     }
@@ -988,103 +886,6 @@ impl Repository {
         check()?;
         self.publish_head(id, &d)?;
         Ok(id)
-    }
-}
-
-fn safe_entry(name: &str) -> bool {
-    name.len() <= 1024 && name.split('/').count() <= 32 && name.split('/').all(safe_name)
-}
-fn snapshot_key(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    Zeroizing::new(blake3::derive_key("cryptofile directory v1", key))
-}
-impl Directory {
-    fn revision(self, id: ObjectId, head: bool) -> Revision {
-        let d = self;
-        Revision {
-            snapshot: hex(id),
-            generation: d.generation,
-            files: d
-                .files
-                .iter()
-                .map(|(name, e)| FileInfo {
-                    name: name.clone(),
-                    size: e.size,
-                })
-                .collect(),
-            parents: d.parents.iter().copied().map(hex).collect(),
-            deleted: d.tombstones.into_iter().collect(),
-            head,
-            timestamp: d.timestamp,
-            changed: d.changed,
-        }
-    }
-
-    fn read(
-        store: &Store,
-        key: &[u8; 32],
-        signer: ed25519_dalek::VerifyingKey,
-        vault: [u8; 16],
-        id: ObjectId,
-    ) -> io::Result<Directory> {
-        let data = Zeroizing::new(store.get(&snapshot_key(key), id)?);
-        if data.len() < 64 + DOMAIN.len() || !data[64..].starts_with(DOMAIN) {
-            return Err(invalid());
-        }
-        let sig = Signature::from_slice(&data[..64]).map_err(|_| invalid())?;
-        signer
-            .verify_strict(&data[64..], &sig)
-            .map_err(|_| invalid())?;
-        let d: Directory =
-            serde_json::from_slice(&data[64 + DOMAIN.len()..]).map_err(|_| invalid())?;
-        if d.signer != signer.to_bytes()
-            || d.vault != vault
-            || d.generation == 0
-            || d.parents.len() > LIMIT
-            || d.files.len() + d.tombstones.len() > LIMIT
-        {
-            return Err(invalid());
-        }
-        if d.files.keys().any(|name| {
-            name.match_indices('/')
-                .any(|(i, _)| d.files.contains_key(&name[..i]))
-        }) {
-            return Err(invalid());
-        }
-        if d.files.iter().any(|(n, e)| {
-            !safe_entry(n)
-                || e.version.vault_id != vault
-                || e.version.generation > d.generation
-                || e.size > crate::manifest::MAX_STREAM
-        }) || d
-            .tombstones
-            .iter()
-            .any(|n| !safe_entry(n) || d.files.contains_key(n))
-        {
-            return Err(invalid());
-        }
-        Ok(d)
-    }
-    fn restore(&self, store: &Store, name: &str) -> io::Result<Vec<u8>> {
-        let e = self.files.get(name).ok_or(io::ErrorKind::NotFound)?;
-        let bytes = store.restore_file(&e.key, e.version, e.manifest)?;
-        if bytes.len() as u64 != e.size {
-            return Err(invalid());
-        }
-        Ok(bytes)
-    }
-}
-impl crate::keys::Vault {
-    /// Read an administrator-signed snapshot using only the enrolled vault grant.
-    pub fn restore_snapshot(
-        &mut self,
-        store: &Store,
-        id: ObjectId,
-        name: &str,
-    ) -> io::Result<Vec<u8>> {
-        let (state, key) = self.active_key()?;
-        let signer =
-            ed25519_dalek::VerifyingKey::from_bytes(&state.admin).map_err(|_| invalid())?;
-        Directory::read(store, key, signer, state.id, id)?.restore(store, name)
     }
 }
 

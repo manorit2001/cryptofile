@@ -19,6 +19,7 @@ use tempfile::NamedTempFile;
 pub mod client;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod diagnostics;
+pub mod history;
 pub mod keys;
 mod manifest;
 #[cfg(not(target_arch = "wasm32"))]
