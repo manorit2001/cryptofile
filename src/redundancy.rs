@@ -2,7 +2,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 use crate::PREFIX;
 use crate::{invalid, ObjectId, ObjectStorage, Store, HEADER, MAX_OBJECT as LIMIT, TAG};
-#[cfg(not(target_arch = "wasm32"))]
 use reed_solomon_simd::{decode, encode};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -229,7 +228,27 @@ pub fn repair_with_layout(
     if source.0 == target.0 || layouts.0 == target.0 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let layout = layout(layouts, key, id)?;
+    for (expected, bytes) in verified_shards(source, layout(layouts, key, id)?, false)? {
+        publish(target, expected, &bytes)?;
+    }
+    mirror(layouts, target, &[id])
+}
+
+/// Return only missing or corrupt shards without modifying the source.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn reconstruct(
+    store: &Store<impl ObjectStorage>,
+    key: &[u8; 32],
+    id: ObjectId,
+) -> io::Result<Vec<(ObjectId, Vec<u8>)>> {
+    verified_shards(store, layout(store, key, id)?, true)
+}
+
+fn verified_shards(
+    source: &Store<impl ObjectStorage>,
+    layout: Layout,
+    damaged_only: bool,
+) -> io::Result<Vec<(ObjectId, Vec<u8>)>> {
     let width = layout
         .data
         .iter()
@@ -239,24 +258,37 @@ pub fn repair_with_layout(
     let width = width.next_multiple_of(2);
     let n = layout.data.len();
     let m = layout.parity.len();
+    let mut intact = vec![false; n + m];
     let mut shards = std::collections::BTreeMap::new();
     for (i, &(id, len)) in layout.data.iter().enumerate() {
         if let Ok(mut bytes) = read(source, id) {
             if bytes.len() == len {
                 bytes.resize(width, 0);
+                intact[i] = true;
                 shards.insert(i, bytes);
             }
         }
     }
+    let mut parity = layout.parity.iter().enumerate().filter_map(|(i, &id)| {
+        let bytes = read(source, id).ok()?;
+        intact[n + i] = bytes.len() == width + PARITY.len() && bytes.starts_with(PARITY);
+        intact[n + i].then_some((i, bytes))
+    });
     if shards.len() < n {
-        let parity = layout.parity.iter().enumerate().filter_map(|(i, &id)| {
-            let bytes = read(source, id).ok()?;
-            (bytes.len() == width + PARITY.len() && bytes.starts_with(PARITY))
-                .then(|| (i, bytes[PARITY.len()..].to_vec()))
-        });
-        let restored =
-            decode(n, m, shards.iter().map(|(&i, b)| (i, b)), parity).map_err(|_| invalid())?;
+        let restored = decode(
+            n,
+            m,
+            shards.iter().map(|(&i, b)| (i, b)),
+            parity
+                .by_ref()
+                .map(|(i, bytes)| (i, bytes[PARITY.len()..].to_vec())),
+        )
+        .map_err(|_| invalid())?;
         shards.extend(restored);
+    }
+    if damaged_only {
+        // Check parity even when decoding needed none or only a subset.
+        parity.for_each(drop);
     }
     let parity = encode(n, m, shards.values()).map_err(|_| invalid())?;
     let mut verified = Vec::new();
@@ -271,12 +303,11 @@ pub fn repair_with_layout(
         if digest(&bytes) != expected {
             return Err(invalid());
         }
-        verified.push((expected, bytes));
+        if !damaged_only || !intact[i] {
+            verified.push((expected, bytes));
+        }
     }
-    for (expected, bytes) in verified {
-        publish(target, expected, &bytes)?;
-    }
-    mirror(layouts, target, &[id])
+    Ok(verified)
 }
 
 /// Proposed calendar buckets; all snapshots remain retained regardless of age.
@@ -348,7 +379,13 @@ mod tests {
         let all = inventory(&store, &key, stripe)?;
         verify_layout(&store, &key, stripe)?;
         assert_eq!(all.len(), 13);
+        assert!(reconstruct(&store, &key, stripe)?.is_empty());
+        assert!(reconstruct(&store, &[0; 32], stripe).is_err());
         assert!(inventory(&store, &[0; 32], stripe).is_err());
+        let mut inconsistent = layout(&store, &key, stripe)?;
+        inconsistent.parity[1] = ObjectId([0; 32]);
+        let bad = store.put(&layout_key(&key), &serde_json::to_vec(&inconsistent)?)?;
+        assert!(reconstruct(&store, &key, bad).is_err());
         for (name, lost) in [
             ("data", vec![0, 1]),
             ("mixed", vec![1, 10]),
@@ -371,10 +408,19 @@ mod tests {
             assert_eq!(report.last_restore_drill, Some(123));
             assert_eq!(report.damaged.len(), lost.len());
             assert!(mirror(&store, &damaged, &[all[lost[0]]]).is_err());
+            let recovered = reconstruct(&damaged, &key, stripe);
+            assert_eq!(scrub(&damaged, &all), report.damaged);
             if lost.len() > 2 {
+                assert!(recovered.is_err());
                 assert!(repair(&damaged, &target, &key, stripe).is_err());
                 assert_eq!(scrub(&target, &all), all);
             } else {
+                let recovered = recovered?;
+                assert_eq!(recovered.len(), lost.len());
+                for ((id, bytes), &index) in recovered.iter().zip(&lost) {
+                    assert_eq!(*id, all[index]);
+                    assert_eq!(*bytes, read(&store, *id)?);
+                }
                 repair(&damaged, &target, &key, stripe)?;
                 assert!(scrub(&target, &all).is_empty());
                 for (i, &id) in ids.iter().enumerate() {

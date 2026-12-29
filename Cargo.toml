@@ -8,6 +8,7 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+reed-solomon-simd = "3.1"
 ring = "0.17"
 base64 = "0.23"
 ciborium = "0.2.2"
@@ -33,7 +34,6 @@ wasm-bindgen-test = "0.3"
 tempfile = "3"
 ureq = { version = "3", features = ["json"] }
 url = "2"
-reed-solomon-simd = "3.1"
 
 [workspace]
 members = ["bridge"]
