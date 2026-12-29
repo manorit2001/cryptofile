@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 import json
@@ -60,12 +61,15 @@ class DriveTest(unittest.TestCase):
         self.assertTrue(json.loads(self.request("GET", "/drive/status")[1])["writerEnabled"])
         return Path(directory.name)
 
-    def checkpoint(self, action, head="b" * 64, **extra):
+    def checkpoint(self, action, head="b" * 64, *, expected_remote=None, **extra):
         data = {"vault": "0" * 32, "header": "a" * 64, "head": head, "action": action, **extra}
         status, body, _ = self.request("POST", "/vault/checkpoint", json.dumps(data), Origin=app.ORIGIN,
                                        **{"X-Cryptofile": "1", "Content-Type": "application/json"})
         if status == 200:
-            self.assertEqual(json.loads(body), {"ok": True})
+            expected = {"ok": True}
+            if expected_remote is not None:
+                expected["remote"] = expected_remote
+            self.assertEqual(json.loads(body), expected)
         return status
 
     def test_checkpoint_configuration(self):
@@ -110,6 +114,55 @@ class DriveTest(unittest.TestCase):
         self.assertEqual(self.checkpoint("finish", candidates[results.index(409)]), 409)
         self.assertEqual(self.checkpoint("finish", candidates[results.index(200)]), 200)
 
+    def test_remote_checkpoint(self):
+        self.enable_checkpoints()
+        old, local, pulled = (c * 64 for c in "bcd")
+        self.assertEqual(self.checkpoint("pair"), 200)
+        self.assertEqual(self.checkpoint("remote", expected_remote=old), 200)
+        self.assertEqual(self.checkpoint("remote", next=old), 400)
+        self.assertEqual(self.checkpoint("synced"), 400)
+        self.assertEqual(self.checkpoint("pull"), 400)
+        self.assertEqual(self.checkpoint("prepare", next=local), 200)
+        self.assertEqual(self.checkpoint("remote"), 409)
+        self.assertEqual(self.checkpoint("synced", next=old), 409)
+        self.assertEqual(self.checkpoint("finish", local), 200)
+        self.assertEqual(self.checkpoint("remote"), 409)
+        self.assertEqual(self.checkpoint("remote", local, header=old), 409)
+        self.assertEqual(self.checkpoint("remote", local, expected_remote=old), 200)
+        self.assertEqual(self.checkpoint("synced", next=old), 409)
+        self.assertEqual(self.checkpoint("synced", local, next=local), 409)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: self.checkpoint("synced", local, next=old), range(2)))
+        self.assertCountEqual(results, [200, 409])
+        self.assertEqual(self.checkpoint("remote", local, expected_remote=local), 200)
+        self.assertEqual(self.checkpoint("pull", local, next=pulled), 200)
+        self.assertEqual(self.checkpoint("remote", local), 409)
+        self.assertEqual(self.checkpoint("synced", local, next=local), 409)
+        self.assertEqual(self.checkpoint("finish", old), 409)
+        app.SESSIONS.clear()
+        self.request("GET", "/drive/status")
+        self.assertEqual(self.checkpoint("finish", pulled), 200)
+        self.assertEqual(self.checkpoint("finish", pulled), 200)
+        self.assertEqual(self.checkpoint("remote", pulled, expected_remote=pulled), 200)
+        self.assertEqual(self.checkpoint("synced", pulled, next=local), 409)
+
+    def test_checkpoint_migration_does_not_guess_remote(self):
+        self.enable_checkpoints()
+        path = app.checkpoint_path()
+        path.touch(mode=0o600)
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        with db:
+            db.execute("CREATE TABLE checkpoints (vault TEXT PRIMARY KEY, header TEXT, head TEXT, pending TEXT)")
+            db.execute("INSERT INTO checkpoints VALUES (?, ?, ?, NULL)", ("0" * 32, "a" * 64, "b" * 64))
+        self.assertEqual(self.checkpoint("pair"), 200)
+        self.assertEqual(self.checkpoint("remote"), 409)
+        self.assertEqual(self.checkpoint("synced", next="b" * 64), 409)
+        self.assertEqual(self.checkpoint("pull", next="c" * 64), 409)
+        self.assertEqual(self.checkpoint("prepare", next="c" * 64), 200)
+        self.assertEqual(self.checkpoint("finish", "c" * 64), 200)
+        self.assertEqual(self.checkpoint("remote", "c" * 64), 409)
+
     def test_checkpoint_invalid(self):
         directory = self.enable_checkpoints()
         path = "/vault/checkpoint"
@@ -140,7 +193,7 @@ class DriveTest(unittest.TestCase):
                                  path in ("/preview/", "/preview/index.html"))
 
     def test_vault_assets(self):
-        paths = [f"/vault/{name}.mjs" for name in ("drive", "storage", "pairing", "download", "unlock", "ui")]
+        paths = [f"/vault/{name}.mjs" for name in ("drive", "storage", "pairing", "download", "unlock", "sync", "ui")]
         paths += ["/vault/pkg/vault_core.js", "/vault/pkg/vault_core_bg.wasm"]
         # Generated assets need not exist for the offline server tests.
         with patch.object(app.Path, "is_file", return_value=True), patch.object(app.Path, "read_bytes", return_value=b"asset"):
@@ -319,6 +372,74 @@ class DriveTest(unittest.TestCase):
             self.assertEqual(self.vault(files + "/new", "DELETE"), (204, b""))
             self.assertEqual(network.call_args.args[0].get_method(), "DELETE")
             self.assertEqual(self.vault(files + "/new", "DELETE")[0], 400)
+
+    def test_vault_upload(self):
+        self.connect()
+        vault = "a" * 32
+        path = "/drive/vault/objects/" + vault + "/"
+        body = b"vault-chunk-v1" + bytes(40)
+        headers = {"X-Cryptofile": "1", "X-Vault-Method": "POST", "X-Vault-Account": "account",
+                   "Content-Type": "application/octet-stream", "Origin": app.ORIGIN}
+        name = "b" * 64
+        head = "cf-head-v1-" + "c" * 64 + "-" + name
+
+        def upload(target=path + name, data=body, **changes):
+            return self.request("POST", target, data, **(headers | changes))[0]
+
+        with patch.object(app, "drive_get") as get, patch.object(app, "drive_bytes") as send:
+            self.assertEqual(upload(), 400)
+            get.return_value = {"user": {"permissionId": "account"}}
+            self.assertEqual(self.vault("/drive/v3/about?fields=user(permissionId)")[0], 200)
+            get.reset_mock()
+            for bad in (path + name.upper(), path + head[:-1], path + name + "?fields=id", path + "../x",
+                        path.replace(vault, "root") + name, path + "cf-pair-v1-" + name):
+                self.assertEqual(upload(bad), 400)
+            for key, value in (("Content-Type", "text/plain"), ("X-Vault-Account", "other"), ("X-Vault-Method", "PUT")):
+                self.assertEqual(upload(**{key: value}), 400)
+            self.assertEqual(upload(Origin="http://other"), 403)
+            self.assertEqual(upload(**{"X-Cryptofile": "0"}), 403)
+            self.assertEqual(upload(data=body[:-1]), 400)
+            self.assertEqual(upload(data=bytes(54)), 400)
+            with patch.object(app, "OBJECT_LIMIT", 54):
+                self.assertEqual(upload(data=body + b"x"), 413)
+            get.assert_not_called()
+            send.assert_not_called()
+            get.side_effect = [{"files": [{"id": "z"}, {"id": "a"}]}, {"ids": ["fresh"]},
+                               {"files": []}, {"ids": ["announcement"]}]
+            send.side_effect = [b'{"id":"fresh"}', b'{"id":"folder"}', b'{"id":"announcement"}']
+            self.assertEqual(upload(), 200)
+            self.assertEqual(upload(path + head), 200)
+            first, folder, last = [call.args[0] for call in send.call_args_list]
+            self.assertEqual(json.loads(folder.data), {"name": "Cryptofile", "mimeType": "application/vnd.google-apps.folder",
+                                                       "appProperties": {"cryptofileVault": vault}})
+            send.side_effect = [body, body]
+            for req, parent, label in ((first, "a", name), (last, "folder", head)):
+                self.assertEqual(req.get_method(), "POST")
+                self.assertEqual(req.full_url, "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
+                meta = json.loads(req.data.split(b"\r\n")[3])
+                self.assertEqual(meta["parents"], [parent])
+                self.assertEqual(meta["name"], label)
+                self.assertIn(body, req.data)
+                target = "/drive/v3/files/" + meta["id"]
+                self.assertEqual(self.vault(target + "?alt=media"), (200, body))
+                read, limit = send.call_args.args
+                self.assertEqual(read.get_method(), "GET")
+                self.assertEqual(read.full_url, "https://www.googleapis.com" + target + "?alt=media")
+                self.assertEqual(limit, app.OBJECT_LIMIT)
+                self.assertEqual(self.vault(target, "DELETE")[0], 400)
+            get.side_effect = [{"files": [], "nextPageToken": "more"}, {"files": [{"id": "a"}]}, {"ids": ["failed"]}]
+            send.side_effect = [b'{"id":"wrong"}']
+            self.assertEqual(upload(), 502)
+            self.assertEqual(upload(), 502)
+            for file_id in ("failed", "wrong"):
+                self.assertEqual(self.vault("/drive/v3/files/" + file_id + "?alt=media")[0], 400)
+            get.side_effect = [{"files": [{"id": "a"}]}, {"ids": ["fresh"]}]
+            self.assertEqual(upload(), 502)
+            self.assertEqual(send.call_count, 6)
+            get.reset_mock()
+            with patch.object(app, "MEDIA_LIMIT", 2):
+                self.assertEqual(upload(), 502)
+            get.assert_not_called()
 
     def test_vault_rejections(self):
         about = "/drive/v3/about?fields=user(permissionId)"

@@ -13,7 +13,6 @@ pub(crate) fn key(vault_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     ))
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn encode(
     snapshot: ObjectId,
     objects: &BTreeSet<ObjectId>,

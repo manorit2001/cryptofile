@@ -33,7 +33,7 @@ STATIC_TYPES = {
     "/preview/icon-192.png": "image/png",
     "/preview/icon-512.png": "image/png",
     **{f"/vault/{name}.mjs": "text/javascript" for name in
-       ("drive", "storage", "pairing", "download", "unlock", "ui")},
+       ("drive", "storage", "pairing", "download", "unlock", "sync", "ui")},
     "/vault/pkg/vault_core.js": "text/javascript",
     "/vault/pkg/vault_core_bg.wasm": "application/wasm",
     "/passkeys.mjs": "text/javascript",
@@ -114,8 +114,10 @@ def backup_metadata(item):
 VAULT_PREFIX = "/drive/vault"
 FILES = "/drive/v3/files"
 VAULT_ID = re.compile(r"[A-Za-z0-9_-]{1,2048}")
+MEDIA_LIMIT = 131072
 OBJECT_LIMIT = 4 * 1024 * 1024 + 54
 MAILBOX_LIMIT = 96 * 1024
+OBJECT_PATH = re.compile(VAULT_PREFIX + r"/objects/([a-f0-9]{32})/((?:cf-head-v1-[a-f0-9]{64}-)?[a-f0-9]{64})")
 
 
 def vault_list(params):
@@ -158,7 +160,12 @@ def vault_request(session, target, method, body, content_type):
     pending = session.setdefault("vault_pending", set())
     owned = session.setdefault("vault_owned", set())
     if method == "GET" and path == "/drive/v3/about" and params == {"fields": "user(permissionId)"}:
-        return {"user": {"permissionId": drive_get(url, token, 65536)["user"]["permissionId"]}}
+        about = drive_get(url, token, 65536)
+        account = about["user"]["permissionId"]
+        if "error" in about or not VAULT_ID.fullmatch(account):
+            raise ValueError()
+        session["vault_account"] = account
+        return {"user": {"permissionId": account}}
     if method == "GET" and path == FILES + "/generateIds" and params == {"count": "1"}:
         if len(pending) + len(owned) >= 100:
             return None
@@ -173,7 +180,7 @@ def vault_request(session, target, method, body, content_type):
             return None
         page = drive_get(url, token, 16384 if limit == MAILBOX_LIMIT else 65536)
         files = page["files"]
-        if not isinstance(files, list) or len(files) > int(params["pageSize"]) or page.get("incompleteSearch", False) is not False:
+        if "error" in page or not isinstance(files, list) or len(files) > int(params["pageSize"]) or page.get("incompleteSearch", False) is not False:
             raise ValueError()
         visible = []
         for item in files:
@@ -182,7 +189,7 @@ def vault_request(session, target, method, body, content_type):
             if limit == OBJECT_LIMIT and not re.fullmatch(r"(?:cf-head-v1-[a-f0-9]{64}-)?[a-f0-9]{64}", item["name"]):
                 continue
             if limit:
-                if len(media) >= 131072 and item["id"] not in media:
+                if len(media) >= MEDIA_LIMIT and item["id"] not in media:
                     raise ValueError()
                 media[item["id"]] = limit
             visible.append(item)
@@ -213,6 +220,54 @@ def vault_request(session, target, method, body, content_type):
         owned.add(file_id)
         return {"id": file_id}
     return None
+
+
+def upload_object(session, vault, name, body):
+    media = session.setdefault("vault_media", {})
+    if len(media) >= MEDIA_LIMIT:
+        raise ValueError()
+    base = "https://www.googleapis.com"
+    token = session["token"]
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    folder_type = "application/vnd.google-apps.folder"
+    query = urlencode({"spaces": "drive", "pageSize": 100, "fields": "nextPageToken,incompleteSearch,files(id)",
+                       "q": f"trashed = false and mimeType = '{folder_type}' and "
+                            f"appProperties has {{ key='cryptofileVault' and value='{vault}' }}"})
+    page = vault_request(session, FILES + "?" + query, "GET", b"", None)
+    folders = [item["id"] for item in page["files"]]
+    if "nextPageToken" in page or len(set(folders)) != len(folders):
+        raise ValueError()
+    if folders:
+        parent = min(folders)
+    else:
+        folder = json.dumps({"name": "Cryptofile", "mimeType": folder_type,
+                             "appProperties": {"cryptofileVault": vault}}).encode()
+        result = json.loads(drive_bytes(Request(base + FILES + "?fields=id", data=folder, headers=headers), 65536))
+        parent = result["id"]
+        if "error" in result or not VAULT_ID.fullmatch(parent):
+            raise ValueError()
+
+    # Keep immutable creates separate from deletable pairing replies.
+    generated = drive_get(base + FILES + "/generateIds?count=1", token, 65536)
+    ids = generated["ids"]
+    if "error" in generated or not isinstance(ids, list) or len(ids) != 1 or not VAULT_ID.fullmatch(ids[0]):
+        raise ValueError()
+    if ids[0] in media or ids[0] in session["vault_owned"] or ids[0] in session["vault_pending"]:
+        raise ValueError()
+    metadata = json.dumps({"id": ids[0], "name": name, "parents": [parent]}).encode()
+    boundary = "cf-" + secrets.token_hex(16)
+    marker = b"--" + boundary.encode()
+    if marker in body:
+        raise ValueError()
+    data = (marker + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + metadata + b"\r\n" +
+            marker + b"\r\nContent-Type: application/octet-stream\r\n\r\n" + body + b"\r\n" + marker + b"--\r\n")
+    headers["Content-Type"] = "multipart/related; boundary=" + boundary
+    url = base + "/upload" + FILES + "?uploadType=multipart&fields=id"
+    result = json.loads(drive_bytes(Request(url, data=data, headers=headers), 65536))
+    if "error" in result or result["id"] != ids[0]:
+        raise ValueError()
+    media[ids[0]] = OBJECT_LIMIT
+    return {"id": ids[0]}
 
 
 def checkpoint_path():
@@ -246,11 +301,11 @@ def checkpoint(path, body):
         return result
 
     data = json.loads(body.decode("utf-8"), object_pairs_hook=unique_fields)
-    if not isinstance(data, dict) or data.get("action") not in ("pair", "check", "prepare", "finish"):
+    if not isinstance(data, dict) or data.get("action") not in ("pair", "check", "prepare", "finish", "remote", "synced", "pull"):
         raise ValueError
     action = data["action"]
     fields = {"vault": 32, "header": 64, "head": 64}
-    if action == "prepare":
+    if action in ("prepare", "pull", "synced"):
         fields["next"] = 64
     if data.keys() != fields.keys() | {"action"}:
         raise ValueError
@@ -269,24 +324,43 @@ def checkpoint(path, body):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS checkpoints (vault TEXT PRIMARY KEY, "
-                   "header TEXT NOT NULL, head TEXT NOT NULL, pending TEXT)")
-        row = db.execute("SELECT header, head, pending FROM checkpoints WHERE vault=?", (vault,)).fetchone()
+                   "header TEXT NOT NULL, head TEXT NOT NULL, pending TEXT, remote TEXT, "
+                   "pull INTEGER NOT NULL DEFAULT 0)")
+        # An older local head may already include unpublished edits.
+        columns = {column[1] for column in db.execute("PRAGMA table_info(checkpoints)")}
+        if "remote" not in columns:
+            db.execute("ALTER TABLE checkpoints ADD COLUMN remote TEXT")
+        if "pull" not in columns:
+            db.execute("ALTER TABLE checkpoints ADD COLUMN pull INTEGER NOT NULL DEFAULT 0")
+        row = db.execute("SELECT header, head, pending, remote, pull FROM checkpoints WHERE vault=?", (vault,)).fetchone()
         if row is None:
             if action != "pair":
                 return False
-            db.execute("INSERT INTO checkpoints VALUES (?, ?, ?, NULL)", (vault, header, head))
+            db.execute("INSERT INTO checkpoints (vault, header, head, remote) VALUES (?, ?, ?, ?)", (vault, header, head, head))
             return True
-        if row[0] != header:
+        stored_header, local, pending, remote, pulling = row
+        if stored_header != header:
             return False
-        if action == "finish" and row[2] == head:
-            db.execute("UPDATE checkpoints SET head=?, pending=NULL WHERE vault=?", (head, vault))
+        if action == "finish" and pending == head:
+            db.execute("UPDATE checkpoints SET head=?, pending=NULL, remote=?, pull=0 WHERE vault=?",
+                       (head, head if pulling else remote, vault))
             return True
-        if row[1] != head or row[2] is not None:
+        if local != head or pending is not None:
             return False
-        if action == "prepare":
+        if action in ("remote", "synced", "pull"):
+            if not isinstance(remote, str) or not re.fullmatch(r"[a-f0-9]{64}", remote):
+                return False
+            if action == "remote":
+                return remote
+            if action == "synced":
+                if data["next"] != remote:
+                    return False
+                db.execute("UPDATE checkpoints SET remote=? WHERE vault=?", (head, vault))
+                return True
+        if action in ("prepare", "pull"):
             if data["next"] == head:
                 return False
-            db.execute("UPDATE checkpoints SET pending=? WHERE vault=?", (data["next"], vault))
+            db.execute("UPDATE checkpoints SET pending=?, pull=? WHERE vault=?", (data["next"], action == "pull", vault))
         return True
 
 
@@ -323,11 +397,12 @@ class App(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
             return self.send_error(400)
         path = urlsplit(self.path).path
+        upload = OBJECT_PATH.fullmatch(self.path)
         try:
             length = int(self.headers["Content-Length"])
             limit = 0 if path == "/drive/list" else 256 if path == "/drive/download" else MAX_BACKUP
             if path == "/vault/checkpoint" or path.startswith(VAULT_PREFIX + "/"):
-                limit = 4096
+                limit = OBJECT_LIMIT if upload else 4096
             if length < 0 or length > limit:
                 return self.send_error(413)
         except ValueError:
@@ -353,6 +428,8 @@ class App(BaseHTTPRequestHandler):
                     return self.send_error(400)
                 except (OSError, sqlite3.Error):
                     return self.send_error(503)
+                if isinstance(ok, str):
+                    return self.json_response(200, {"ok": True, "remote": ok})
                 return self.json_response(200 if ok else 409, {"ok": ok})
             if path == "/diagnostics/clear":
                 DIAGNOSTICS.clear()
@@ -383,6 +460,13 @@ class App(BaseHTTPRequestHandler):
                 try:
                     if path.startswith(VAULT_PREFIX + "/"):
                         methods = self.headers.get_all("X-Vault-Method", [])
+                        if upload:
+                            if (methods != ["POST"] or not session.get("vault_account")
+                                    or self.headers.get_all("X-Vault-Account") != [session["vault_account"]]
+                                    or self.headers.get_all("Content-Type") != ["application/octet-stream"]
+                                    or len(body) != length or length < 54 or not body.startswith(b"vault-chunk-v1")):
+                                return self.send_error(400)
+                            return self.json_response(200, upload_object(session, *upload.groups(), body))
                         if len(methods) != 1:
                             return self.send_error(400)
                         result = vault_request(session, self.path[len(VAULT_PREFIX):], methods[0], body,

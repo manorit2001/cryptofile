@@ -164,6 +164,15 @@ export async function connectDrive({ accessToken, localProxy = false, permission
       (head.test(name.slice(0, -64)) && digest.test(name.slice(-64)))));
     requireValid(bytes instanceof Uint8Array && bytes.length >= overhead && bytes.length <= objectLimit);
     const data = new Blob([bytes]);
+    if (localProxy) {
+      requireValid(vaultId !== undefined && new TextDecoder().decode(bytes.subarray(0, 14)) === 'vault-chunk-v1');
+      const result = await json(`/objects/${vaultId}/${name}`, {
+        method: 'POST', body: data, headers: {
+          'Content-Type': 'application/octet-stream', 'X-Vault-Account': account,
+        },
+      });
+      return remoteId(result.id);
+    }
     const id = await generateId();
     const metadata = { id, name };
     if (vaultId !== undefined) {
@@ -248,6 +257,15 @@ export async function connectDrive({ accessToken, localProxy = false, permission
       return discover(null, prefix);
     },
     upload,
+    async uploadObject(id, bytes) {
+      requireValid(vaultId !== undefined && typeof id === 'string' && digest.test(id));
+      return upload(id, bytes);
+    },
+    async uploadAnnouncement(prefix, id, bytes) {
+      requireValid(typeof prefix === 'string' && head.test(prefix));
+      requireValid(vaultId !== undefined && typeof id === 'string' && digest.test(id));
+      return upload(prefix + id, bytes);
+    },
     async download(id) {
       const bytes = await media(id, objectLimit);
       requireValid(bytes.length >= overhead);
