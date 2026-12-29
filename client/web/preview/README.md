@@ -38,7 +38,7 @@ account on both devices, start a pairing offer on the native device and choose
 **Pair with another device**. Compare all six groups before approving on the
 source. Continue in the browser and verify the primary passkey.
 
-The paired snapshot is read-only. Its signed history is retained in IndexedDB;
+The paired snapshot opens read-only. Its signed history is retained in IndexedDB;
 after the service worker caches the browser bindings, you can reopen the file
 list offline with a locally available passkey. Select **Save offline** while
 connected to the original Drive account to retain an encrypted file in this
@@ -46,6 +46,29 @@ browser. **Download** verifies the saved ciphertext or fetches missing objects
 from Drive and exports a plaintext copy. Browser storage
 can be cleared or rolled back independently of the source. Keep the source
 vault and recovery material. Legacy `.locker` backups remain separate.
+
+### Local edits (development only)
+
+For disposable single-passkey vaults on a POSIX host, create a private directory
+outside this repository **before pairing**. Keep the same directory across runs:
+
+```sh
+mkdir -m 700 "$HOME/.cryptofile-preview-pins"
+CRYPTOFILE_BROWSER_CHECKPOINTS="$HOME/.cryptofile-preview-pins" python3 scripts/serve_pwa.py
+```
+
+Select **Enable local edits** and verify the primary passkey again. Add or
+replace files up to 64 MiB, rename or delete them. The browser retains the new
+signed revisions locally. Drive and the original device do not receive them.
+Export important files separately. Browser storage eviction can erase local edits.
+Backup-enrolled vaults stay read-only pending support for native drill receipts.
+
+The server keeps the paired header digest and revision hash outside IndexedDB.
+A stale browser copy cannot resume editing. If interrupted after reserving a
+revision, reopen to finish a committed write. If the revision never reached
+IndexedDB, editing stays disabled; retain both stores for recovery. This check
+cannot protect against rollback of both stores or a compromised localhost server.
+Release builds do not authorize browser writers.
 
 ## Format and boundaries
 

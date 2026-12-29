@@ -1,4 +1,5 @@
-//! Read-only verification of staged ciphertext against a paired checkpoint.
+//! Verify staged ciphertext and prepare local revisions against a paired checkpoint.
+mod writer;
 use super::*;
 use crate::{
     keys::HardwareHeader, pairing_channel::browser::Invitation, webauthn::browser::VaultSession,

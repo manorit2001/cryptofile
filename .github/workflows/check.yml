@@ -52,6 +52,7 @@ jobs:
             target/wasm32-unknown-unknown/debug/vault_core.wasm
           npm install --prefix "$RUNNER_TEMP/paired" --no-audit --no-fund playwright@1.58.2
           "$RUNNER_TEMP/paired/node_modules/.bin/playwright" install --with-deps chromium
+          export CRYPTOFILE_BROWSER_CHECKPOINTS="$(mktemp -d)"
           python3 -B scripts/serve_pwa.py &
           server=$!
           trap 'kill "$server"; rm -f "$CF_BROWSER_FIXTURE"' EXIT
