@@ -1,11 +1,15 @@
 # Signed releases from master
 
 A push to `master` runs the core checks, builds and verifies the Windows x64,
-macOS, Linux x64, Android ARM64, and iOS packages, then publishes one GitHub
+macOS, Linux x64, and Android ARM64 packages, then publishes one GitHub
 prerelease tagged `master-<full commit SHA>`. The release includes the packages
 and `SHA256SUMS`. It stays unpublished if a required build, signature check,
 notarization, or approval is missing. A rerun can finish a draft for the same
 commit without replacing an already published release.
+
+Until iOS signing credentials are available, master releases skip iOS signing
+and omit the IPA from both the assets and `SHA256SUMS`. The standalone iOS
+release workflow, simulator tests, and unsigned device checks remain available.
 
 The desktop signing environments allow only `master`. The existing
 `android-release` and `ios-release` environments also allow their respective
@@ -34,7 +38,7 @@ branch rules require linear history and block force-pushes and deletion.
 - **Android:** Keep the existing `android-release` signing key. The release
   verifies both configured certificate fingerprints, so upgrades retain the
   same Android signing identity.
-- **iOS:** Configure the `ios-release` environment with
+- **Standalone iOS release:** Configure the `ios-release` environment with
   `APPLE_DISTRIBUTION_P12_BASE64`, `APPLE_DISTRIBUTION_P12_PASSWORD`, and
   `APPLE_PROVISIONING_PROFILE_BASE64`. Set `APPLE_TEAM_ID` and
   `APPLE_DISTRIBUTION_CERT_SHA256` where the signing job can read them and set
