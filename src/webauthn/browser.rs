@@ -102,6 +102,13 @@ pub struct VaultSession {
     counter: u32,
 }
 
+#[cfg(test)]
+impl VaultSession {
+    pub(crate) fn for_test(vault: Vault) -> Self {
+        Self { vault, counter: 0 }
+    }
+}
+
 #[wasm_bindgen]
 impl VaultSession {
     pub fn counter(&self) -> u32 {

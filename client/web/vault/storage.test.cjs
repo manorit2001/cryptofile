@@ -102,6 +102,48 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
     await restored.acceptCounter('localhost', 'backup', 0);
     await restored.acceptCounter('localhost', 'backup', 0);
     await restored.acceptCounter('example.com', 'primary', 1);
+    const paired = 'f'.repeat(32);
+    const controller = new AbortController();
+    const core = { SnapshotObjects: class {
+      add(data) { return data[0] === 1 ? a : b; }
+      free() {}
+    } };
+    let disposed = 0;
+    const unlock = async header => {
+      check(header[0] === 42, 'lost paired header');
+      return {
+        vault_id: () => paired, dispose: () => disposed++,
+        verify_history(objects, head, generation) {
+          if (head !== b) throw new Error('Wrong pin');
+          check(generation === undefined || generation === 2, 'lost generation');
+          return JSON.stringify([{ snapshot: head, generation: 2 }]);
+        },
+      };
+    };
+    const install = head => restored.installHistory(core, {
+      header: () => new Uint8Array([42]), head: () => head,
+    }, [bytes(1), bytes(2)], unlock, controller.signal);
+    await rejects(install(a), /Wrong pin/);
+    check(await restored.checkpoint(paired) === null, 'failed pairing was committed');
+    await install(b);
+    await rejects(install(b), /Constraint/);
     restored.close();
+    const fresh = await openVaultStorage(verify);
+    const reopen = () => fresh.reopenHistory(core, paired, unlock, controller.signal);
+    const opened = await reopen();
+    check(opened.head === b && opened.history[0].generation === 2, 'lost paired head');
+    opened.session.dispose();
+    opened.objects.free();
+    const raw = await new Promise(resolve => {
+      const request = indexedDB.open('cryptofile-vault');
+      request.onsuccess = () => resolve(request.result);
+    });
+    const tx = raw.transaction('objects', 'readwrite');
+    tx.objectStore('objects').put(new Blob([bytes(2)]), [paired, a]);
+    await new Promise(resolve => { tx.oncomplete = resolve; });
+    raw.close();
+    await rejects(reopen(), /Invalid snapshot/);
+    check(disposed === 5, 'unlocked session leaked');
+    fresh.close();
   });
 });
