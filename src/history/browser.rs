@@ -56,11 +56,84 @@ impl ObjectStorage for &SnapshotObjects {
     }
 }
 
+impl SnapshotObjects {
+    fn verified_head(&self, trusted_head: &str) -> io::Result<ObjectId> {
+        let head = parse_id(trusted_head)?;
+        if self.verified != Some(head) {
+            return Err(invalid());
+        }
+        Ok(head)
+    }
+}
+
+impl VaultSession {
+    fn directory(&mut self, bytes: &[u8], id: ObjectId) -> io::Result<Directory> {
+        let (state, key) = self.vault.active_key()?;
+        let signer = VerifyingKey::from_bytes(&state.admin).map_err(|_| invalid())?;
+        Directory::decode(bytes, key, signer, state.id, id)
+    }
+
+    fn file_entry(
+        &mut self,
+        objects: &SnapshotObjects,
+        head: &str,
+        name: &str,
+    ) -> io::Result<Entry> {
+        let id = objects.verified_head(head)?;
+        let bytes = objects.objects.get(&id).ok_or_else(invalid)?;
+        self.directory(bytes, id)?
+            .files
+            .remove(name)
+            .ok_or_else(invalid)
+    }
+}
+
+fn ids_json(ids: Vec<ObjectId>) -> Result<String, JsError> {
+    Ok(serde_json::to_string(
+        &ids.into_iter().map(hex).collect::<Vec<_>>(),
+    )?)
+}
+
 #[wasm_bindgen]
 impl VaultSession {
     pub fn vault_id(&mut self) -> Result<String, JsError> {
         let (state, _) = self.vault.active_key()?;
         Ok(format!("{:032x}", u128::from_be_bytes(state.id)))
+    }
+
+    /// Start with the independently paired head, then follow only returned IDs.
+    /// Individual snapshots do not establish complete history or freshness.
+    pub fn snapshot_parents(&mut self, bytes: &[u8], expected_id: &str) -> Result<String, JsError> {
+        ids_json(self.directory(bytes, parse_id(expected_id)?)?.parents)
+    }
+
+    pub fn file_manifest(
+        &mut self,
+        objects: &SnapshotObjects,
+        head: &str,
+        name: &str,
+    ) -> Result<String, JsError> {
+        Ok(hex(self.file_entry(objects, head, name)?.manifest))
+    }
+
+    /// Authenticate the staged manifest before requesting any file chunks.
+    pub fn file_chunks(
+        &mut self,
+        objects: &SnapshotObjects,
+        head: &str,
+        name: &str,
+    ) -> Result<String, JsError> {
+        let file = self.file_entry(objects, head, name)?;
+        let (size, ids) = Store::from_storage(objects).visit_manifest(
+            &file.key,
+            file.version,
+            file.manifest,
+            |_, _| Ok(()),
+        )?;
+        if size != file.size {
+            return Err(invalid().into());
+        }
+        ids_json(ids)
     }
 
     /// Use the paired head or the latest independently retained checkpoint.
@@ -74,9 +147,8 @@ impl VaultSession {
         objects.verified = None;
         let head = parse_id(trusted_head)?;
         let store = Store::from_storage(&*objects);
-        let (state, key) = self.vault.active_key()?;
-        let signer = VerifyingKey::from_bytes(&state.admin).map_err(|_| invalid())?;
-        let latest = Directory::read(&store, key, signer, state.id, head)?.generation;
+        let bytes = objects.objects.get(&head).ok_or_else(invalid)?;
+        let latest = self.directory(bytes, head)?.generation;
         if generation.is_some_and(|g| g != latest as f64) {
             return Err(invalid().into());
         }
@@ -95,10 +167,7 @@ impl VaultSession {
         trusted_head: &str,
         name: &str,
     ) -> Result<Vec<u8>, JsError> {
-        let head = parse_id(trusted_head)?;
-        if objects.verified != Some(head) {
-            return Err(invalid().into());
-        }
+        let head = objects.verified_head(trusted_head)?;
         Ok(self
             .vault
             .restore_snapshot(&Store::from_storage(objects), head, name)?)
@@ -145,7 +214,7 @@ mod tests {
         let store = Store::from_storage(Memory::default());
         file.manifest = store.put_file(&file.key, file.version, b"native fixture")?;
         let (_, chunks) = store.visit_file(&file.key, file.version, file.manifest, |_| Ok(()))?;
-        objects.add(&store.0.read_object(file.manifest)?, false)?;
+        let manifest = file.manifest;
         let seal = |d: &Directory| -> io::Result<Vec<u8>> {
             let mut body = DOMAIN.to_vec();
             serde_json::to_writer(&mut body, d)?;
@@ -159,6 +228,22 @@ mod tests {
         d.generation = 2;
         let second = seal(&d)?;
         let head = objects.add(&second, true)?;
+        d.files.get_mut("file").unwrap().size += 1;
+        let mut inconsistent = SnapshotObjects::new();
+        inconsistent.add(&first, true)?;
+        let wrong_size = inconsistent.add(&seal(&d)?, true)?;
+        inconsistent.add(&store.0.read_object(manifest)?, false)?;
+        session_a.verify_history(&mut inconsistent, &wrong_size, None)?;
+        assert!(session_a
+            .file_chunks(&inconsistent, &wrong_size, "file")
+            .is_err());
+        assert_eq!(session_a.snapshot_parents(&first, &root)?, "[]");
+        assert_eq!(
+            session_a.snapshot_parents(&second, &head)?,
+            serde_json::to_string(&[&root])?
+        );
+        assert!(session_a.snapshot_parents(&second, &root).is_err());
+        assert!(session_a.file_manifest(&objects, &head, "file").is_err());
         let mut partial = SnapshotObjects::new();
         partial.add(&second, true)?;
         assert!(session_a.verify_history(&mut partial, &head, None).is_err());
@@ -177,6 +262,19 @@ mod tests {
         assert_eq!(history[0]["snapshot"], head);
         assert_eq!(history[0]["generation"], 2);
         assert!(session_a.restore_snapshot(&objects, &head, "file").is_err());
+        assert_eq!(
+            session_a.file_manifest(&objects, &head, "file")?,
+            hex(manifest)
+        );
+        assert!(session_a.file_manifest(&objects, &root, "file").is_err());
+        assert!(session_a.file_manifest(&objects, &head, "missing").is_err());
+        assert!(session_a.file_chunks(&objects, &head, "file").is_err());
+        objects.add(&store.0.read_object(manifest)?, false)?;
+        assert_eq!(
+            session_a.file_chunks(&objects, &head, "file")?,
+            serde_json::to_string(&[hex(chunks[0])])?
+        );
+        assert!(session_a.file_chunks(&objects, &root, "file").is_err());
         objects.add(&store.0.read_object(chunks[0])?, false)?;
         assert_eq!(
             session_a.restore_snapshot(&objects, &head, "file")?,
@@ -184,12 +282,18 @@ mod tests {
         );
         assert!(session_a.restore_snapshot(&objects, &root, "file").is_err());
         let (mut other, _) = session()?;
+        assert!(other.snapshot_parents(&second, &head).is_err());
+        assert!(other.file_manifest(&objects, &head, "file").is_err());
+        assert!(other.file_chunks(&objects, &head, "file").is_err());
         assert!(other.restore_snapshot(&objects, &head, "file").is_err());
         assert!(other.verify_history(&mut objects, &head, None).is_err());
         assert!(session_a.restore_snapshot(&objects, &head, "file").is_err());
         session_a.verify_history(&mut objects, &head, Some(2.0))?;
         session_a.lock();
         assert!(session_a.vault_id().is_err());
+        assert!(session_a.snapshot_parents(&second, &head).is_err());
+        assert!(session_a.file_manifest(&objects, &head, "file").is_err());
+        assert!(session_a.file_chunks(&objects, &head, "file").is_err());
         assert!(session_a.restore_snapshot(&objects, &head, "file").is_err());
         assert!(session_a.verify_history(&mut objects, &head, None).is_err());
         Ok(())
