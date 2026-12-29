@@ -127,6 +127,10 @@ fn generate() -> io::Result<()> {
     assert_eq!(repo.restore(head, name)?, content.as_bytes());
     let backup_path = tmp.path().join("backup");
     if backup {
+        if std::env::var("CF_BROWSER_REDUNDANCY").as_deref() == Ok("1") {
+            let layouts = repo.protect(head, 25)?;
+            assert!(!layouts.is_empty());
+        }
         repo.backup(&backup_path)?;
     }
     let mut ids = repo.verify(head)?.into_iter().collect();
