@@ -8,7 +8,7 @@ pub fn object_id(bytes: &[u8]) -> String {
 
 #[wasm_bindgen]
 pub struct DriveInventory {
-    session: *const VaultSession,
+    session: std::rc::Rc<()>,
     header_hash: [u8; 32],
     head: ObjectId,
     pending: BTreeMap<ObjectId, Entry>,
@@ -17,7 +17,9 @@ pub struct DriveInventory {
 
 impl DriveInventory {
     fn check(&self, session: &mut VaultSession) -> io::Result<()> {
-        if !std::ptr::eq(self.session, session) || self.header_hash != session.header_hash() {
+        if !std::rc::Rc::ptr_eq(&self.session, &session.identity)
+            || self.header_hash != session.header_hash()
+        {
             return Err(invalid());
         }
         session.vault.active_key()?;
@@ -51,7 +53,7 @@ impl VaultSession {
         head: &str,
     ) -> Result<DriveInventory, JsError> {
         let mut inventory = DriveInventory {
-            session: self,
+            session: self.identity.clone(),
             header_hash: self.header_hash(),
             head: objects.verified_head(head)?,
             pending: BTreeMap::new(),
@@ -196,6 +198,8 @@ mod tests {
         assert_eq!(inventory.ids()?, ids_json(expected)?);
         assert!(inventory.seal(&mut session, b"wrong header").is_err());
         session.lock();
+        assert!(inventory.check(&mut session).is_err());
+        session = open()?;
         assert!(inventory.check(&mut session).is_err());
         Ok(())
     }
