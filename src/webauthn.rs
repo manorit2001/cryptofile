@@ -3,6 +3,8 @@
 use crate::diagnostics::event;
 use crate::keys::Secret;
 #[cfg(target_arch = "wasm32")]
+pub mod browser;
+#[cfg(target_arch = "wasm32")]
 fn event(_: &str, _: &str, _: Option<i64>) {}
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};

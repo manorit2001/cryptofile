@@ -130,18 +130,77 @@ struct Credential {
     salt: Key,
 }
 impl Credential {
-    fn evaluate(&self, rp: &str, adapter: &mut (impl VerifiedPrf + ?Sized)) -> io::Result<Secret> {
+    fn validate(&self, rp: &str, mode: PrfMode) -> io::Result<()> {
         self.mode.validate(rp)?;
-        if self.mode != adapter.mode()
-            || rp != self.rp
-            || self.id.is_empty()
-            || self.id.len() > 1023
-        {
+        if self.mode != mode || rp != self.rp || self.id.is_empty() || self.id.len() > 1023 {
             return Err(invalid());
         }
+        Ok(())
+    }
+    fn evaluate(&self, rp: &str, adapter: &mut (impl VerifiedPrf + ?Sized)) -> io::Result<Secret> {
+        self.validate(rp, adapter.mode())?;
         adapter.evaluate(rp, &self.id, &self.salt, &random()?)
     }
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Token {
+    pub(crate) slot: Slot,
+    pub(crate) public: Vec<u8>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HardwareHeader {
+    pub(crate) header: Header,
+    pub(crate) primary: Token,
+    pub(crate) backup: Option<Token>,
+    pub(crate) recovery: Option<Slot>,
+}
+impl HardwareHeader {
+    pub(crate) fn prf_mode(&self) -> io::Result<PrfMode> {
+        let mode = self.primary.slot.prf_mode()?;
+        if let Some(backup) = &self.backup {
+            if mode != backup.slot.prf_mode()? {
+                return Err(invalid());
+            }
+        }
+        Ok(mode)
+    }
+    pub(crate) fn token(&self, backup: bool) -> io::Result<&Token> {
+        if backup {
+            self.backup.as_ref().ok_or_else(invalid)
+        } else {
+            Ok(&self.primary)
+        }
+    }
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn encode(&self, signer: &SigningKey) -> io::Result<Vec<u8>> {
+        let body = serde_json::to_vec(self)?;
+        let sig = signer.sign(&[&b"cryptofile hardware header v2\0"[..], &body].concat());
+        let bytes = [&sig.to_bytes()[..], &body].concat();
+        if bytes.len() > HEADER_LIMIT {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    }
+    pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() > HEADER_LIMIT {
+            return Err(invalid());
+        }
+        let (sig, body) = bytes.split_at_checked(64).ok_or_else(invalid)?;
+        let h: Self = serde_json::from_slice(body)?;
+        let public = ed25519_dalek::VerifyingKey::from_bytes(&h.header.state.admin)
+            .map_err(|_| invalid())?;
+        public
+            .verify_strict(
+                &[b"cryptofile hardware header v2\0", body].concat(),
+                &Signature::from_slice(sig).map_err(|_| invalid())?,
+            )
+            .map_err(|_| invalid())?;
+        Ok(h)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Slot {
     admin: Key,
@@ -152,7 +211,18 @@ fn signing(master: &Key) -> SigningKey {
     SigningKey::from_bytes(&derive("cryptofile admin signing v1", master))
 }
 impl Slot {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn passkey(&self, rp: &str) -> io::Result<(&[u8], &Key)> {
+        let credential = self.credential.as_ref().ok_or_else(invalid)?;
+        credential.validate(rp, PrfMode::Passkey)?;
+        Ok((&credential.id, &credential.salt))
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn open_passkey(&self, header: &Header, prf: Secret) -> io::Result<Vault> {
+        self.unlock(header.state.admin, PRF, &prf)?
+            .open(header, header.state)
+    }
+
     pub(crate) fn prf_mode(&self) -> io::Result<PrfMode> {
         self.credential.as_ref().map(|c| c.mode).ok_or_else(invalid)
     }
@@ -274,7 +344,7 @@ impl Admin {
     pub fn create_vault(self) -> io::Result<Header> {
         self.header(random()?, 1)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn initialize(self) -> io::Result<(Header, SigningKey)> {
         Ok((self.header(random()?, 1)?, signing(&self.master)))
     }

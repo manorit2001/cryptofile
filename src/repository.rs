@@ -12,7 +12,9 @@ pub(crate) mod restore_drive;
 mod rotation;
 mod stream;
 mod sync;
-use crate::keys::{random, Admin, Header, Secret, Slot, VerifiedPrf};
+use crate::keys::{
+    random, Admin, HardwareHeader, Header, Secret, Slot, Token, VerifiedPrf, HEADER_LIMIT,
+};
 use crate::{publish, FileVersion, ObjectId, Store, MAX_CHUNK};
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
@@ -43,20 +45,6 @@ pub trait Authenticator: VerifiedPrf {
     }
     fn select(&mut self, public: &[u8]) -> io::Result<()>;
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Token {
-    slot: Slot,
-    public: Vec<u8>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HardwareHeader {
-    header: Header,
-    primary: Token,
-    backup: Option<Token>,
-    recovery: Option<Slot>,
-}
 const PROBE: &[u8] = b"Cryptofile offline recovery check v2";
 const RECEIPT: &str = "recovery-verified-v2";
 impl Token {
@@ -77,40 +65,8 @@ impl Token {
         Ok(Self { slot, public })
     }
 }
-impl HardwareHeader {
-    fn token(&self, backup: bool) -> io::Result<&Token> {
-        if backup {
-            self.backup.as_ref().ok_or_else(invalid)
-        } else {
-            Ok(&self.primary)
-        }
-    }
-    fn encode(&self, signer: &SigningKey) -> io::Result<Vec<u8>> {
-        let body = serde_json::to_vec(self)?;
-        let sig = signer.sign(&[&b"cryptofile hardware header v2\0"[..], &body].concat());
-        let bytes = [&sig.to_bytes()[..], &body].concat();
-        if bytes.len() > HEADER_LIMIT {
-            return Err(invalid());
-        }
-        Ok(bytes)
-    }
-    fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let (sig, body) = bytes.split_at_checked(64).ok_or_else(invalid)?;
-        let h: Self = serde_json::from_slice(body)?;
-        let public = ed25519_dalek::VerifyingKey::from_bytes(&h.header.state.admin)
-            .map_err(|_| invalid())?;
-        public
-            .verify_strict(
-                &[b"cryptofile hardware header v2\0", body].concat(),
-                &Signature::from_slice(sig).map_err(|_| invalid())?,
-            )
-            .map_err(|_| invalid())?;
-        Ok(h)
-    }
-}
 const LEGACY: &str = "header-v1";
 const HARDWARE: &str = "header-v2";
-use crate::keys::HEADER_LIMIT;
 
 fn read_header(root: &Path) -> io::Result<(&'static str, Vec<u8>)> {
     let name = match (
@@ -267,14 +223,7 @@ impl Repository {
         Self::header_prf_mode(&bytes)
     }
     fn header_prf_mode(bytes: &[u8]) -> io::Result<crate::keys::PrfMode> {
-        let h = HardwareHeader::decode(bytes)?;
-        let mode = h.primary.slot.prf_mode()?;
-        if let Some(backup) = &h.backup {
-            if mode != backup.slot.prf_mode()? {
-                return Err(invalid());
-            }
-        }
-        Ok(mode)
+        HardwareHeader::decode(bytes)?.prf_mode()
     }
     pub fn open_hardware(
         root: &Path,
