@@ -88,6 +88,20 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
       'checkpoints lost after reopening');
     check((await reopened.read(vaultId, d)).length === 4194304 + 54, 'truncated object');
     check((await reopened.read(vaultId, extra))[0] === 5, 'missing second object');
+    const rival = await openVaultStorage(verify);
+    const attempts = await Promise.allSettled([reopened, rival].map(
+      store => store.acceptCounter('localhost', 'primary', 7)));
+    check(attempts.filter(a => a.status === 'fulfilled').length === 1, 'counter race');
+    rival.close();
     reopened.close();
+    const restored = await openVaultStorage(verify);
+    for (const value of [0, 6, 7]) {
+      await rejects(restored.acceptCounter('localhost', 'primary', value), /Stale/);
+    }
+    await restored.acceptCounter('localhost', 'primary', 8);
+    await restored.acceptCounter('localhost', 'backup', 0);
+    await restored.acceptCounter('localhost', 'backup', 0);
+    await restored.acceptCounter('example.com', 'primary', 1);
+    restored.close();
   });
 });

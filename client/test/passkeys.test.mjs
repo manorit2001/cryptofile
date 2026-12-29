@@ -1,5 +1,6 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { unlockVault } from '../web/vault/unlock.mjs';
 import { createPasskeyAdapter } from '../web/passkeys.mjs';
 
 const original = Object.fromEntries(['window', 'navigator', 'PublicKeyCredential'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
@@ -113,4 +114,33 @@ test('allows only explicit localhost over HTTP', async () => {
   assert.equal(await createPasskeyAdapter({ rpId: 'localhost', origin: 'http://localhost:3000' }).available(), true);
   window.location.origin = 'http://example.com';
   assert.equal(await createPasskeyAdapter({ rpId: 'example.com', origin: 'http://example.com' }).available(), false);
+});
+
+
+test('paired unlock checks the signed counter before returning and locks on abort', async () => {
+  const { window } = setup();
+  window.location.hostname = 'example.com';
+  const events = [];
+  const session = {
+    counter: () => 7,
+    lock: () => events.push('lock'),
+    free: () => events.push('free'),
+  };
+  const core = { PasskeyRequest: { begin: () => ({
+    options: () => JSON.stringify(request),
+    finish: () => { events.push('verified'); return session; },
+  }) } };
+  const controller = new AbortController();
+  const storage = { async acceptCounter(...args) {
+    assert.deepEqual(args, ['example.com', 'allowed', 7]);
+    events.push('checked');
+    throw new Error('Stale counter');
+  } };
+  await assert.rejects(unlockVault(core, storage, [], controller.signal), /Stale/);
+  assert.deepEqual(events, ['verified', 'checked', 'lock', 'free']);
+  events.length = 0;
+  storage.acceptCounter = async () => events.push('accepted');
+  assert.equal(await unlockVault(core, storage, [], controller.signal), session);
+  controller.abort();
+  assert.deepEqual(events, ['verified', 'accepted', 'lock']);
 });
