@@ -1,4 +1,4 @@
-//! Enrollment from a package authenticated by the caller's owner pairing session.
+//! First enrollment from an authenticated pairing package or a Drive listing.
 use super::{sync::sync_error, *};
 use crate::sync::{Drive, Queue};
 
@@ -81,6 +81,78 @@ impl Repository {
         Self::header_prf_mode(Package::parse(package)?.header)
     }
 
+    pub(crate) fn drive_header(
+        drive: &Drive,
+        vault: &[u8; 16],
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<Vec<u8>> {
+        let headers = drive
+            .announcements(&crate::sync::drive_header_prefix(vault), check)
+            .map_err(sync_error)?;
+        if headers.len() > 64 {
+            return Err(invalid());
+        }
+        let mut candidates = Vec::new();
+        for (id, remote) in headers {
+            check()?;
+            let bytes = drive.retrieve_header(id, &remote).map_err(sync_error)?;
+            let h = HardwareHeader::decode(&bytes)?;
+            if h.header.state.id != *vault {
+                return Err(invalid());
+            }
+            h.prf_mode()?;
+            candidates.push((h, bytes));
+        }
+        let index = candidates
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (h, _))| {
+                (
+                    h.header.state.epoch,
+                    h.backup.is_some(),
+                    h.recovery.is_some(),
+                )
+            })
+            .map(|(i, _)| i)
+            .ok_or(io::ErrorKind::NotFound)?;
+        let (newest, bytes) = candidates.swap_remove(index);
+        // Enrollment may append slots without advancing the epoch. Every earlier
+        // header must be a strict subset with all common fields unchanged.
+        for (older, _) in candidates {
+            if older.header.state.epoch != newest.header.state.epoch {
+                continue;
+            }
+            let added = (older.backup.is_none() && newest.backup.is_some())
+                || (older.recovery.is_none() && newest.recovery.is_some());
+            if !added
+                || serde_json::to_vec(&older.header)? != serde_json::to_vec(&newest.header)?
+                || serde_json::to_vec(&older.primary)? != serde_json::to_vec(&newest.primary)?
+                || (older.backup.is_some()
+                    && serde_json::to_vec(&older.backup)? != serde_json::to_vec(&newest.backup)?)
+                || (older.recovery.is_some()
+                    && serde_json::to_vec(&older.recovery)?
+                        != serde_json::to_vec(&newest.recovery)?)
+            {
+                return Err(invalid());
+            }
+        }
+        check()?;
+        Ok(bytes)
+    }
+
+    /// Only first enrollment relies on Drive listing every current announcement.
+    pub(crate) fn accept_drive(
+        root: &Path,
+        base: &Path,
+        header: &[u8],
+        drive: Drive,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::accept(root, base, (header, None), drive, rp, adapter, check)
+    }
+
     /// The caller authenticates the package and binds this Drive session to the paired account.
     pub(crate) fn accept_pairing(
         root: &Path,
@@ -92,7 +164,27 @@ impl Repository {
         check: &impl Fn() -> io::Result<()>,
     ) -> io::Result<Self> {
         let package = Package::parse(package)?;
-        if Self::header_prf_mode(package.header)? != adapter.mode() {
+        Self::accept(
+            root,
+            base,
+            (package.header, Some((package.announcement, package.head))),
+            drive,
+            rp,
+            adapter,
+            check,
+        )
+    }
+
+    fn accept(
+        root: &Path,
+        base: &Path,
+        (header, pin): (&[u8], Option<(ObjectId, ObjectId)>),
+        drive: Drive,
+        rp: &str,
+        adapter: &mut dyn Authenticator,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        if Self::header_prf_mode(header)? != adapter.mode() {
             return Err(invalid());
         }
         check()?;
@@ -105,13 +197,8 @@ impl Repository {
             .unwrap_or(Path::new("."));
         let stage = tempfile::tempdir_in(parent)?;
         fs::create_dir(stage.path().join("refs"))?;
-        let mut repo = Self::unlock_hardware_header(
-            stage.path(),
-            package.header.to_vec(),
-            rp,
-            adapter,
-            false,
-        )?;
+        let mut repo =
+            Self::unlock_hardware_header(stage.path(), header.to_vec(), rp, adapter, false)?;
         check()?;
         let drive = drive.for_vault(&repo.vault);
         drive.permission_id().map_err(sync_error)?;
@@ -121,17 +208,28 @@ impl Repository {
         if announcements.len() > LIMIT {
             return Err(invalid());
         }
-        let remote = announcements
-            .get(&package.announcement)
-            .ok_or_else(invalid)?;
-        check()?;
-        let bytes = drive
-            .retrieve(package.announcement, remote)
-            .map_err(sync_error)?;
-        let (head, wanted) = repo.decode_announcement(package.announcement, &bytes)?;
-        if head != package.head {
-            return Err(invalid());
+        let mut advertised = Vec::new();
+        let mut candidate: Option<(ObjectId, BTreeSet<ObjectId>)> = None;
+        for (digest, remote) in announcements {
+            if pin.is_some_and(|(id, _)| id != digest) {
+                continue;
+            }
+            check()?;
+            let bytes = drive.retrieve(digest, &remote).map_err(sync_error)?;
+            let (head, wanted) = repo.decode_announcement(digest, &bytes)?;
+            if pin.is_some_and(|(_, expected)| expected != head) {
+                return Err(invalid());
+            }
+            advertised.push(head);
+            // A descendant's complete inventory includes every ancestor plus itself.
+            if candidate
+                .as_ref()
+                .is_none_or(|(_, ids)| wanted.len() > ids.len())
+            {
+                candidate = Some((head, wanted));
+            }
         }
+        let (head, wanted) = candidate.ok_or_else(invalid)?;
         let found = drive
             .discover_in_vault(&repo.vault, &wanted, check)
             .map_err(sync_error)?;
@@ -148,6 +246,10 @@ impl Repository {
             )?;
         }
         repo.integrate(head, &wanted, check)?;
+        if advertised.len() > 1 {
+            // Only refs reached by walking signed parents were staged by integrate.
+            repo.history(&advertised)?;
+        }
         check()?;
         Queue::open(&repo.store, &repo.key)?
             .seed_verified_downloads(&drive, found)
@@ -186,3 +288,6 @@ impl Repository {
         result.map(|()| repo)
     }
 }
+
+#[cfg(test)]
+mod tests;
