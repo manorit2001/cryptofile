@@ -1,6 +1,6 @@
 # Flutter vault client (prototype)
 
-Use disposable data only. The UI is Dart. Android's `MainActivity` launches Flutter and handles the system document picker. `client/lib/native.dart` calls `bridge/src/lib.rs` via Dart FFI
+Use disposable data only. The UI is Dart. Android and iOS use the system document picker. `client/lib/native.dart` calls `bridge/src/lib.rs` via Dart FFI
 on a worker isolate. Only the bridge owns raw pointers; the Rust core forbids
 unsafe code. Windows requires the native bridge. Other desktop builds may configure a CLI fallback.
 Protect the library, executable and parent directories: both transports receive
@@ -25,8 +25,7 @@ flutter test -d EMULATOR_ID integration_test/native_test.dart
 Rebuild the shared libraries after Rust changes. Android opens one app-private
 vault. Uninstalling or clearing app data can destroy this copy. OS backup is
 disabled in the manifest. The note workflow needs no storage permissions.
-File paths must be accessible to the app; a document picker is still required
-for general user files.
+Use the document picker for files outside the app-private vault.
 
 For a directly distributed release APK, build both native libraries above, then
 set these environment variables and run `scripts/android.sh release` from the
@@ -175,7 +174,7 @@ Lock manually before leaving the device.
 No camera or microphone permissions are requested. Camera, audio and locked
 capture remain disabled pending leakage tests and an isolated write-only
 capture design. Path-based file transfers stream through Rust. Inline notes and
-Android documents use memory buffers. Large media,
+mobile documents use memory buffers. Large media,
 concurrent sync, forced termination, physical device security, backup exclusion
 and platform-specific leakage tests remain release blockers.
 
@@ -192,10 +191,13 @@ head can be renamed. Selecting a branch as current preserves every other version
 in history. Maintenance shows the weekly check status and retention suggestions;
 no automatic deletion occurs. Staged repair creates a new ciphertext directory.
 
-On Android, choose a document or destination while locked, then unlock to finish.
-Transfers through the picker are capped at 4 MiB. A cancelled export can leave
-an empty document; failure after the provider starts writing may leave a partial
-copy. Providers can store data remotely. Choose a trusted destination.
+On Android and iOS, choosing a document locks the vault. Unlock to import it or
+select an existing entry and confirm replacement. To export, choose a destination,
+unlock and select the file to write. iOS creates a new file in the chosen folder
+and refuses to overwrite an existing file. Android can leave an empty document
+if you cancel. A failed write can leave a partial copy. Transfers through the
+picker are capped at 4 MiB. Providers can store data remotely. Choose a trusted
+destination.
 
 For Windows pairing, open a separate copy on the recipient PC. Exchange the
 header fingerprint and snapshot ID independently of the copy. Send the device

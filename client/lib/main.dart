@@ -6,7 +6,6 @@ import 'package:path/path.dart' as p;
 import 'native.dart';
 import 'documents.dart';
 import 'picker.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, TargetPlatform;
 
@@ -187,12 +186,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   bool driveConfigured = false,
       choosingDocument = false,
       destinationReady = false;
-  ({String name, Uint8List bytes})? incoming;
+  SelectedDocument? incoming;
   void clearDocuments() {
     final document = incoming;
     if (document != null) document.bytes.fillRange(0, document.bytes.length, 0);
     incoming = null;
-    if (destinationReady || (Platform.isAndroid && busy)) {
+    if (destinationReady || (mobileDocuments && (busy || choosingDocument))) {
       unawaited(cancelDestination());
     }
     destinationReady = false;
@@ -1170,9 +1169,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     Entry target, {
     String? source,
     String? text,
+    SelectedDocument? document,
   }) async {
     final token = epoch;
-    final deleting = source == null && text == null;
+    final deleting = source == null && text == null && document == null;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -1181,7 +1181,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         content: Text(
           deleting
               ? 'Delete ${target.name} from the current version? Earlier versions remain available.'
-              : 'Replace ${target.name} with ${source ?? "the edited text"}? Earlier versions remain available.',
+              : 'Replace ${target.name} with ${document?.name ?? source ?? "the edited text"}? Earlier versions remain available.',
         ),
         actions: [
           TextButton(
@@ -1206,7 +1206,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           target,
           source: source,
           text: text,
+          document: document?.bytes,
         );
+        if (document != null && mounted && t == epoch) clearDocuments();
       }
       if (mounted && t == epoch) await refresh(t, null, true);
     });
@@ -1832,8 +1834,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           children: [
             FilledButton.icon(
               icon: const Icon(Icons.file_upload_outlined),
-              label: const Text('Add file'),
-              onPressed: () => toggleComposer('file'),
+              label: Text(
+                mobileDocuments ? 'Lock and choose file' : 'Add file',
+              ),
+              onPressed: () => mobileDocuments
+                  ? pickDocument(false)
+                  : toggleComposer('file'),
             ),
             OutlinedButton.icon(
               icon: const Icon(Icons.edit_note),
@@ -2017,23 +2023,37 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ExpansionTile(
               title: const Text('Replace contents'),
               children: [
-                input(replacement, 'Replacement file path'),
-                if (desktopPicker)
-                  OutlinedButton(
-                    onPressed: () => run((token) async {
-                      final file = await pickFile(save: false);
-                      if (file != null &&
-                          canChangeEntry(version, target, token)) {
-                        replacement.text = file;
-                      }
-                    }),
-                    child: const Text('Choose replacement file'),
+                if (mobileDocuments) ...[
+                  if (incoming case final document?)
+                    FilledButton(
+                      onPressed: () =>
+                          changeEntry(version, target, document: document),
+                      child: Text('Replace with ${document.name}'),
+                    )
+                  else
+                    OutlinedButton(
+                      onPressed: () => pickDocument(false),
+                      child: const Text('Lock and choose replacement file'),
+                    ),
+                ] else ...[
+                  input(replacement, 'Replacement file path'),
+                  if (desktopPicker)
+                    OutlinedButton(
+                      onPressed: () => run((token) async {
+                        final file = await pickFile(save: false);
+                        if (file != null &&
+                            canChangeEntry(version, target, token)) {
+                          replacement.text = file;
+                        }
+                      }),
+                      child: const Text('Choose replacement file'),
+                    ),
+                  FilledButton(
+                    onPressed: () =>
+                        changeEntry(version, target, source: replacement.text),
+                    child: const Text('Replace with file'),
                   ),
-                FilledButton(
-                  onPressed: () =>
-                      changeEntry(version, target, source: replacement.text),
-                  child: const Text('Replace with file'),
-                ),
+                ],
               ],
             ),
           ],
@@ -2070,7 +2090,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           const Text(
             'Export writes an unencrypted copy. Choose a new file outside your vault.',
           ),
-          if (Platform.isAndroid && destinationReady)
+          if (mobileDocuments && destinationReady)
             FilledButton(
               onPressed: target.size > 4 * 1024 * 1024
                   ? null
@@ -2083,7 +2103,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       try {
                         if (!mounted || t != epoch) return;
                         destinationReady = false;
-                        await writeDestination(bytes);
+                        await writeDestination(bytes, p.basename(target.name));
                         if (mounted && t == epoch) {
                           message = 'Document exported.';
                         }
@@ -2091,29 +2111,36 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         bytes.fillRange(0, bytes.length, 0);
                       }
                     }),
-              child: const Text('Write plaintext to selected document'),
+              child: Text(
+                Platform.isIOS
+                    ? 'Write plaintext as ${p.basename(target.name)} in selected folder'
+                    : 'Write plaintext to selected document',
+              ),
             ),
-          if (Platform.isAndroid && !destinationReady)
-            const Text(
-              'Lock and choose a document destination before unlocking to export through Android.',
+          if (mobileDocuments && !destinationReady)
+            OutlinedButton(
+              onPressed: () => pickDocument(true),
+              child: const Text('Lock and choose export destination'),
             ),
-          input(path, 'Save unencrypted copy to'),
-          if (desktopPicker) browse(save: true),
-          FilledButton(
-            onPressed: () => run((token) async {
-              await vault.transfer(
-                secret!,
-                path.text,
-                version: version,
-                name: target.name,
-              );
-              if (mounted && token == epoch) {
-                closeEntry();
-                message = 'Export complete.';
-              }
-            }),
-            child: const Text('Export plaintext'),
-          ),
+          if (!mobileDocuments) ...[
+            input(path, 'Save unencrypted copy to'),
+            if (desktopPicker) browse(save: true),
+            FilledButton(
+              onPressed: () => run((token) async {
+                await vault.transfer(
+                  secret!,
+                  path.text,
+                  version: version,
+                  name: target.name,
+                );
+                if (mounted && token == epoch) {
+                  closeEntry();
+                  message = 'Export complete.';
+                }
+              }),
+              child: const Text('Export plaintext'),
+            ),
+          ],
         ],
         TextButton(
           onPressed: () => setState(() {

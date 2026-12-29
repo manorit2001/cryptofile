@@ -571,9 +571,11 @@ extension _Onboarding on _HomeState {
           ],
         ),
       if (!creating && pending == null && !justCreated) ...[
-        if (Platform.isAndroid) ...[
-          const Text(
-            'Choose a file or a new plaintext destination before unlocking. Limit: 4 MiB. Cancelling may leave an empty destination.',
+        if (mobileDocuments) ...[
+          Text(
+            Platform.isIOS
+                ? 'Choose a file to import or replace contents, or a folder for a new plaintext copy. Limit: 4 MiB.'
+                : 'Choose a file or a new plaintext destination before unlocking. Limit: 4 MiB. Cancelling may leave an empty destination.',
           ),
           OutlinedButton(
             onPressed: () => pickDocument(false),

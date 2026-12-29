@@ -2,9 +2,11 @@ import AuthenticationServices
 import CoreNFC
 import Flutter
 import UIKit
+import UniformTypeIdentifiers
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private let documents = DocumentPicker()
   private var passkeys: PasskeyAdapter?
   private var oauthSession: ASWebAuthenticationSession?
   private var oauthSessionID: UUID?
@@ -19,6 +21,9 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    FlutterMethodChannel(
+      name: "cryptofile/documents", binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    ).setMethodCallHandler(documents.handle)
     passkeys = PasskeyAdapter(messenger: engineBridge.applicationRegistrar.messenger())
     let channel = FlutterMethodChannel(
       name: "cryptofile/oauth", binaryMessenger: engineBridge.applicationRegistrar.messenger()
@@ -305,4 +310,129 @@ func vault_nfc_exchange(_ input: UnsafePointer<UInt8>, _ len: Int32,
 func vault_nfc_close() {
   if Thread.isMainThread { NFCBridge.shared.close() }
   else { DispatchQueue.main.async { NFCBridge.shared.close() } }
+}
+
+private final class DocumentPicker: NSObject, UIDocumentPickerDelegate {
+  private let limit = 4 * 1024 * 1024
+  private var pending: FlutterResult?
+  private var picker: UIDocumentPickerViewController?
+  private var saving = false
+  private var folder: URL?
+  private var transfer: UUID?
+  private let failure = FlutterError(code: "document_failed", message: "Document unavailable", details: nil)
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    if call.method == "cancelDestination" {
+      folder = nil
+      transfer = nil
+      picker?.dismiss(animated: true)
+      finish(saving ? false : nil)
+      result(nil)
+      return
+    }
+    guard pending == nil else { result(failure); return }
+    let destination = folder
+    folder = nil
+    switch call.method {
+    case "openDocument", "chooseDestination":
+      guard let presenter = UIApplication.shared.connectedScenes
+        .compactMap({ $0 as? UIWindowScene })
+        .first(where: { $0.activationState == .foregroundActive })?.keyWindow?.rootViewController,
+        presenter.presentedViewController == nil, presenter.view.window != nil
+      else { result(failure); return }
+      saving = call.method == "chooseDestination"
+      let controller = UIDocumentPickerViewController(
+        forOpeningContentTypes: saving ? [.folder] : [.data], asCopy: false)
+      controller.delegate = self
+      controller.modalPresentationStyle = .fullScreen
+      picker = controller
+      pending = result
+      presenter.present(controller, animated: true)
+    case "writeDestination":
+      guard let destination, let args = call.arguments as? [String: Any],
+        let name = args["name"] as? String, !name.isEmpty, name != ".", name != "..",
+        !name.contains("/"), !name.utf8.contains(0),
+        let bytes = args["bytes"] as? FlutterStandardTypedData, bytes.data.count <= limit
+      else { result(failure); return }
+      pending = result
+      coordinate(destination, writing: true) { directory in
+        guard try directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+          throw CocoaError(.fileWriteUnknown)
+        }
+        try bytes.data.write(to: directory.appendingPathComponent(name), options: .withoutOverwriting)
+        return nil
+      }
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func finish(_ value: Any?) {
+    let result = pending
+    pending = nil
+    picker = nil
+    transfer = nil
+    result?(value)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    guard controller === picker else { return }
+    finish(saving ? false : nil)
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    guard controller === picker else { return }
+    guard urls.count == 1, let url = urls.first, url.isFileURL else { finish(failure); return }
+    if saving {
+      folder = url
+      finish(true)
+      return
+    }
+    picker = nil
+    coordinate(url, writing: false) { [limit] file in
+      guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+        throw CocoaError(.fileReadUnknown)
+      }
+      let handle = try FileHandle(forReadingFrom: file)
+      defer { try? handle.close() }
+      var data = Data()
+      while let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty {
+        data.append(chunk)
+        guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+      }
+      return ["name": url.lastPathComponent, "bytes": FlutterStandardTypedData(bytes: data)]
+    }
+  }
+
+  private func coordinate(_ url: URL, writing: Bool, operation: @escaping (URL) throws -> Any?) {
+    let id = UUID()
+    transfer = id
+    DispatchQueue.global(qos: .userInitiated).async { [self] in
+      let outcome = Result<Any?, Error> {
+        guard url.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
+        defer { url.stopAccessingSecurityScopedResource() }
+        var error: NSError?
+        var response: Result<Any?, Error>?
+        let access: (URL) -> Void = { coordinated in
+          guard DispatchQueue.main.sync(execute: { self.transfer == id }) else { return }
+          response = Result { try operation(coordinated) }
+        }
+        let coordinator = NSFileCoordinator()
+        if writing {
+          coordinator.coordinate(writingItemAt: url, options: [], error: &error, byAccessor: access)
+        } else {
+          coordinator.coordinate(readingItemAt: url, options: [], error: &error, byAccessor: access)
+        }
+        guard error == nil, let response else { throw CocoaError(.fileReadUnknown) }
+        return try response.get()
+      }
+      DispatchQueue.main.async { [self] in
+        guard transfer == id else { return }
+        switch outcome {
+        case .success(let value): finish(value)
+        case .failure: finish(failure)
+        }
+      }
+    }
+  }
 }

@@ -402,12 +402,13 @@ class Vault {
     Entry file, {
     String? source,
     String? text,
+    Uint8List? document,
   }) async {
-    if ((source == null) == (text == null) ||
+    if ([source, text, document].nonNulls.length != 1 ||
         (source != null && !p.isAbsolute(source))) {
       throw const VaultError();
     }
-    final bytes = text == null ? null : utf8.encode(text);
+    final bytes = text == null ? document : utf8.encode(text);
     try {
       if (bytes != null && bytes.length > 4 * 1024 * 1024) {
         throw const VaultError();
@@ -419,7 +420,7 @@ class Vault {
         if (bytes != null) 'data': base64Encode(bytes),
       });
     } finally {
-      bytes?.fillRange(0, bytes.length, 0);
+      if (text != null) bytes?.fillRange(0, bytes.length, 0);
     }
   }
 
