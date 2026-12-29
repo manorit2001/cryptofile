@@ -154,6 +154,9 @@ impl Invitation {
     pub fn head(&self) -> String {
         blake3::Hash::from_bytes(self.head.0).to_hex().to_string()
     }
+    pub fn announcement_prefix(&self) -> String {
+        format!("cf-head-v1-{}-", blake3::hash(&self.header).to_hex())
+    }
     pub fn announcement(&self) -> String {
         blake3::Hash::from_bytes(self.announcement.0)
             .to_hex()

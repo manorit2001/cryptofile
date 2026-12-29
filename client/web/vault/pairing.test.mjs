@@ -33,6 +33,7 @@ test('WASM pairs once and preserves the native invitation pins', async (t) => {
   const pins = await destination.receive();
   assert.equal(pins.head(), '01'.repeat(32));
   assert.equal(pins.announcement(), '02'.repeat(32));
+  assert.equal(pins.announcement_prefix(), `cf-head-v1-${envelope.subarray(8, 40).toString('hex')}-`);
   assert.equal(Buffer.from(pins.header()).toString(), 'abc');
   pins.free();
   await assert.rejects(destination.receive());
