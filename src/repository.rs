@@ -221,7 +221,7 @@ impl Repository {
         }
         Self::header_prf_mode(&bytes)
     }
-    fn header_prf_mode(bytes: &[u8]) -> io::Result<crate::keys::PrfMode> {
+    pub(crate) fn header_prf_mode(bytes: &[u8]) -> io::Result<crate::keys::PrfMode> {
         HardwareHeader::decode(bytes)?.prf_mode()
     }
     pub fn open_hardware(
