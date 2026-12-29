@@ -95,7 +95,7 @@ export async function openVaultStorage(verify) {
   }
 
   // Pairing installs a complete signed history, independently of file batches.
-  async function installHistory(core, invitation, snapshots, unlock, signal) {
+  async function installHistory(core, invitation, snapshots, unlock, signal, permissionId) {
     signal.throwIfAborted();
     const head = objectKey(invitation.head());
     const header = invitation.header();
@@ -106,20 +106,24 @@ export async function openVaultStorage(verify) {
     try {
       const vaultId = vaultKey(session.vault_id());
       staged = new core.SnapshotObjects();
-      for (const bytes of snapshots) {
+      const { inventory, revisions } = await snapshots(session);
+      for await (const bytes of revisions) {
         signal.throwIfAborted();
         if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected snapshot bytes');
         checkSize(bytes.byteLength);
         size += bytes.byteLength;
         if (size > 32 * 1024 * 1024 || pending.size >= 4096) throw new RangeError('History too large');
         const copy = new Uint8Array(bytes);
-        pending.set(objectKey(staged.add(copy, true)), new Blob([copy]));
+        const id = objectKey(staged.add(copy, true));
+        if (!inventory.has(id)) throw new Error('Missing snapshot in signed inventory');
+        pending.set(id, new Blob([copy]));
       }
-      const [latest] = JSON.parse(session.verify_history(staged, head));
+      const history = JSON.parse(session.verify_history(staged, head));
+      const [latest] = history;
       if (latest.snapshot !== head || !Number.isSafeInteger(latest.generation)) {
         throw new Error('Invalid checkpoint');
       }
-      const record = { head, header, generation: latest.generation, ids: [...pending.keys()] };
+      const record = { head, header, permissionId, inventory, generation: latest.generation, ids: [...pending.keys()] };
       signal.throwIfAborted();
       await new Promise((resolve, reject) => {
         const tx = db.transaction(['checkpoints', 'objects'], 'readwrite', { durability: 'strict' });
@@ -134,16 +138,18 @@ export async function openVaultStorage(verify) {
         const store = tx.objectStore('objects');
         for (const [id, blob] of pending) store.add(blob, [vaultId, id]);
       });
-      return vaultId;
-    } finally {
+      signal.throwIfAborted();
+      return { session, objects: staged, history, head, permissionId, inventory };
+    } catch (error) {
       staged?.free();
       session.dispose();
+      throw error;
     }
   }
 
   async function reopenHistory(core, vaultId, unlock, signal) {
     const record = await result(db.transaction('checkpoints').objectStore('checkpoints').get(vaultKey(vaultId)));
-    if (!record || !Array.isArray(record.ids) || record.ids.length > 4096 ||
+    if (!record || !(record.inventory instanceof Set) || !Array.isArray(record.ids) || record.ids.length > 4096 ||
         !Number.isSafeInteger(record.generation) || !(record.header instanceof Uint8Array) ||
         record.header.length > 24576) throw new Error('Invalid checkpoint');
     const head = objectKey(record.head);
@@ -156,11 +162,11 @@ export async function openVaultStorage(verify) {
       for (const id of record.ids) {
         signal.throwIfAborted();
         const bytes = await read(vaultId, id);
-        if (!bytes || objects.add(bytes, true) !== id) throw new Error('Invalid snapshot');
+        if (!record.inventory.has(id) || !bytes || objects.add(bytes, true) !== id) throw new Error('Invalid snapshot');
       }
       signal.throwIfAborted();
       const history = JSON.parse(session.verify_history(objects, head, record.generation));
-      return { session, objects, history, head };
+      return { session, objects, history, head, permissionId: record.permissionId, inventory: record.inventory };
     } catch (error) {
       objects?.free();
       session.dispose();
@@ -189,5 +195,10 @@ export async function openVaultStorage(verify) {
     });
   }
 
-  return { checkpoint, read, publish, installHistory, reopenHistory, acceptCounter, close: () => db.close() };
+  async function pairedVaults() {
+    const store = db.transaction('checkpoints').objectStore('checkpoints');
+    return (await result(store.getAllKeys())).map(vaultKey);
+  }
+
+  return { checkpoint, read, publish, pairedVaults, installHistory, reopenHistory, acceptCounter, close: () => db.close() };
 }
