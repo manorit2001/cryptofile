@@ -1,4 +1,4 @@
-const cacheName = 'localhost-passkey-preview-v13';
+const cacheName = 'localhost-passkey-preview-v14';
 const files = ['/preview/', '/preview/index.html', '/preview/style.css', '/preview/locker.mjs', '/preview/diagnostics.mjs', '/preview/crypto.mjs',
   '/preview/manifest.webmanifest', '/preview/icon-192.png', '/preview/icon-512.png', '/passkeys.mjs'];
 

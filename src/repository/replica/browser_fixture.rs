@@ -179,6 +179,15 @@ fn generate() -> io::Result<()> {
         "credential": provider.keys.last().unwrap().credential()
     });
     if let Some(secret) = recovery {
+        let legacy = tmp.path().join("legacy");
+        let key = Repository::create(&legacy)?;
+        let old = Repository::open(&legacy, &key)?;
+        old.import(name, content.as_bytes())?;
+        old.import(name, b"second revision")?;
+        let copy = tmp.path().join("legacy-copy");
+        old.backup(&copy)?;
+        fixture["legacyFiles"] = json!(backup_files(&copy)?);
+        fixture["legacyRecovery"] = json!(hex(ObjectId(*key)));
         fixture["backupFiles"] = json!(backup_files(&backup_path)?);
         fixture["backupCredential"] = provider.keys[0].credential();
         fixture["recovery"] = json!(hex(ObjectId(*secret)));

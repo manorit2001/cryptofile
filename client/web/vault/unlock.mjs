@@ -1,6 +1,6 @@
 import { createPasskeyAdapter } from '../passkeys.mjs';
 
-// Only pass a header pinned by the pairing channel or a trusted local checkpoint.
+// Writer headers must be pinned by pairing and the local checkpoint.
 export async function unlockVault(core, storage, header, signal, backup = false, writer = false, evidence) {
   signal.throwIfAborted();
   const { origin, hostname: rpId } = window.location;
@@ -39,9 +39,10 @@ export async function unlockVault(core, storage, header, signal, backup = false,
   }
 }
 
-export function recoverVault(core, header, secret, signal) {
+export function recoverVault(core, header, secret, signal, legacy = false) {
   signal.throwIfAborted();
-  return manageSession(core.VaultSession.recover(header, window.location.origin, secret), signal);
+  const recover = legacy ? core.VaultSession.recover_legacy : core.VaultSession.recover;
+  return manageSession(recover(header, window.location.origin, secret), signal);
 }
 
 function manageSession(session, signal) {
@@ -55,9 +56,8 @@ function manageSession(session, signal) {
   return session;
 }
 
-// A receipt alone says nothing about this device's access to a separate copy.
-export async function verifyBackup(core, storage, header, files, signal) {
-  if (!files.length || files.length > 12290) throw Error();
+async function stageBackup(core, files, signal, expectedHeader) {
+  if (!files.length || files.length > 16386) throw Error();
   const entries = new Map();
   const root = files[0].webkitRelativePath.split('/')[0];
   for (const file of files) {
@@ -74,33 +74,66 @@ export async function verifyBackup(core, storage, header, files, signal) {
     signal.throwIfAborted();
     return bytes;
   }
-  if (entries.has('header-v1')) throw Error();
-  const copy = await read(entries.get('header-v2'), 24576);
-  if (copy.length !== header.length || !copy.every((byte, i) => byte === header[i])) throw Error();
-  const marker = await read(entries.get('drill-v2'), 32);
-  if (marker.length !== 32) throw Error();
+  const legacy = entries.has('header-v1');
+  if (legacy === entries.has('header-v2') || (legacy && entries.has('drill-v2'))) throw Error();
+  const header = await read(entries.get(legacy ? 'header-v1' : 'header-v2'), 24576);
+  if (expectedHeader && (legacy || header.length !== expectedHeader.length ||
+      !header.every((byte, i) => byte === expectedHeader[i]))) throw Error();
+  const marker = legacy ? new Uint8Array() : await read(entries.get('drill-v2'), 32);
+  if (!legacy && marker.length !== 32) throw Error();
+  const layouts = [];
   const refs = new Set();
   for (const path of entries.keys()) {
     if (!path.startsWith('refs/')) continue;
-    const match = /^refs\/([0-9a-f]{64})\.ref$/.exec(path);
-    if (!match) throw Error(); // Redundancy layouts require native scrub support.
-    refs.add(match[1]);
+    const match = /^refs\/([0-9a-f]{64})\.(ref|stripe)$/.exec(path);
+    if (!match || entries.get(path).size !== 0) throw Error();
+    if (match[2] === 'stripe') layouts.push(match[1]);
+    else refs.add(match[1]);
   }
+  if (!refs.size || refs.size > 4096 || layouts.length > 4096) throw Error();
   const objects = new core.SnapshotObjects();
   try {
     for (const [name, file] of entries) {
       if (!/^[0-9a-f]{64}$/.test(name)) continue;
-      const bytes = await read(file, 4 * 1024 * 1024 + 54);
+      // Maximum native ciphertext plus the parity shard prefix.
+      const bytes = await read(file, 4 * 1024 * 1024 + 54 + 'vault-parity-v1'.length);
       if (objects.add(bytes, refs.delete(name)) !== name) throw Error();
     }
     if (refs.size) throw Error();
-    const backup = await unlockVault(core, storage, copy, signal, true);
-    try {
-      return backup.verify_backup_copy(copy, marker, objects);
-    } finally {
-      backup.dispose();
-    }
-  } finally {
+    return { objects, header, marker, layouts, legacy };
+  } catch (error) {
     objects.free();
+    throw error;
+  }
+}
+
+export async function verifyBackup(core, storage, header, files, signal) {
+  const { objects, marker, layouts } = await stageBackup(core, files, signal, header);
+  let backup;
+  try {
+    backup = await unlockVault(core, storage, header, signal, true);
+    return backup.verify_backup_copy(header, marker, objects, layouts);
+  } finally {
+    backup?.dispose();
+    objects.free();
+  }
+}
+
+export async function openBackup(core, storage, files, signal, mode, secret) {
+  const { objects, header, marker, layouts, legacy } = await stageBackup(core, files, signal);
+  let session;
+  try {
+    if (mode === 'recovery') session = recoverVault(core, header, secret, signal, legacy);
+    else {
+      if (legacy || !['primary', 'backup'].includes(mode)) throw Error();
+      session = await unlockVault(core, storage, header, signal, mode === 'backup');
+    }
+    signal.throwIfAborted();
+    const history = JSON.parse(session.backup_history(header, marker, objects, layouts));
+    return { session, objects, history, standalone: true, recoveryOnly: true };
+  } catch (error) {
+    session?.dispose();
+    objects.free();
+    throw error;
   }
 }

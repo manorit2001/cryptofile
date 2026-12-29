@@ -5,6 +5,26 @@ Windows hardware vaults need `header-v2` and the complete backup. Use the
 restore with an explicitly provisioned offline key; it cannot unlock a
 hardware-only vault or certify that an offline copy is current.
 
+## Standalone browser restore (localhost development only)
+
+Under **Native vaults**, choose **Restore a native backup** and select the
+complete backup folder, including `refs`. Use a trusted copy. For `header-v2`,
+choose an enrolled browser-compatible passkey or the provisioned offline
+recovery key. For legacy `header-v1`, choose the offline recovery key.
+This flow needs neither Drive nor a paired vault. It does not import a vault,
+create a trusted checkpoint, or enable edits.
+
+The Rust core authenticates the available revision history and file contents,
+the v2 recovery probe, and each listed redundancy layout with its data and
+parity objects. Missing or damaged referenced objects stop the restore. A
+standalone copy cannot prove freshness or detect omitted publication markers.
+Select a revision and download the files you need. Downloads are unencrypted.
+Lock the vault to release the staged backup.
+
+Use the native app for repair or larger backups. The browser stages up to
+8,192 objects (about 104 MiB total), with at most 4,096 revisions and 4,096
+layouts. Downloads are limited to 64 MiB per file.
+
 ## Paired browser vaults (localhost development only)
 
 For an already paired vault, choose **Open with backup passkey** or **Use
@@ -19,8 +39,8 @@ check of a separate native backup folder and the matching live vault's
 `recovery-verified-v2` receipt from a successful native drill. Select both,
 verify the backup passkey, then confirm with the primary passkey. The
 browser checks the header, probe, revision history and file contents
-locally. The proof is consumed on this attempt. Backups with redundancy
-layouts or exceeding the browser staging limits require the native app.
+locally. The proof is consumed on this attempt. The same redundancy checks
+and browser staging limits apply as for standalone restore.
 
 ## Legacy recovery-only CLI
 

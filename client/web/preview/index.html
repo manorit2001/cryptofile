@@ -53,6 +53,18 @@
       <h2>Native vaults</h2>
       <p>Open a read-only snapshot from another device. Connect Google Drive to pair or fetch files you haven’t saved offline.</p>
       <div id="paired-list"></div>
+      <details id="native-backup" hidden>
+        <summary>Restore a native backup</summary>
+        <p>Choose a trusted backup folder. Files open read-only without Drive. This copy may be out of date.</p>
+        <label>Native backup folder<input type="file" id="backup-folder" webkitdirectory multiple></label>
+        <label>Unlock with <select id="backup-method">
+          <option value="primary">Primary passkey</option>
+          <option value="backup">Backup passkey</option>
+          <option value="recovery">Offline recovery key</option>
+        </select></label>
+        <label id="backup-key-label" hidden>64-digit hexadecimal key<input id="backup-key" type="password" maxlength="64" autocomplete="off"></label>
+        <button id="backup-open">Verify and open backup</button>
+      </details>
       <button id="pair" hidden>Pair with another device</button>
     </div>
     <section id="compare" hidden>

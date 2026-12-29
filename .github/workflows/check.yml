@@ -57,6 +57,10 @@ jobs:
           trap 'kill "$server"; rm -f "$CF_BROWSER_FIXTURE"' EXIT
           curl --fail --silent --retry-connrefused --retry 5 http://localhost:8787/preview/ -o /dev/null
           NODE_PATH="$RUNNER_TEMP/paired/node_modules" node --test client/web/vault/storage.test.cjs client/test/paired_browser.cjs
+          rm -f "$CF_BROWSER_FIXTURE"
+          CF_BROWSER_BACKUP=1 CF_BROWSER_REDUNDANCY=1 \
+            cargo +stable test --locked -p vault-core --lib browser_fixture::generate -- --ignored
+          NODE_PATH="$RUNNER_TEMP/paired/node_modules" node --test client/test/paired_browser.cjs
       - name: Exercise Drive on a disposable macOS Keychain
         if: runner.os == 'macOS'
         run: |

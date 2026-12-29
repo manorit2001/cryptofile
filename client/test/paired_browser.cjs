@@ -9,16 +9,17 @@ const { test } = require('node:test');
 test('native invitation, primary passkey, verified download and offline reopen', async t => {
   const fixture = JSON.parse(await readFile(process.env.CF_BROWSER_FIXTURE, 'utf8'));
   const { installPasskey } = await import('./browser_fixture.mjs');
-  let copy;
-  if (fixture.backupCredential) {
-    copy = await mkdtemp(path.join(path.dirname(process.env.CF_BROWSER_FIXTURE), 'native-backup-'));
-    t.after(() => rm(copy, { recursive: true, force: true }));
-    await mkdir(path.join(copy, 'refs'));
-    for (const [name, bytes] of Object.entries(fixture.backupFiles)) {
-      assert.match(name, /^(?:header-v2|drill-v2|[0-9a-f]{64}|refs\/[0-9a-f]{64}\.ref)$/);
-      await writeFile(path.join(copy, name), Buffer.from(bytes, 'base64url'));
+  async function materialize(files) {
+    const dir = await mkdtemp(path.join(path.dirname(process.env.CF_BROWSER_FIXTURE), 'native-backup-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await mkdir(path.join(dir, 'refs'));
+    for (const [name, bytes] of Object.entries(files)) {
+      assert.match(name, /^(?:header-v[12]|drill-v2|[0-9a-f]{64}|refs\/[0-9a-f]{64}\.(?:ref|stripe))$/);
+      await writeFile(path.join(dir, name), Buffer.from(bytes, 'base64url'));
     }
+    return dir;
   }
+  const copy = fixture.backupCredential && await materialize(fixture.backupFiles);
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 360, height: 720 } });
@@ -116,6 +117,66 @@ test('native invitation, primary passkey, verified download and offline reopen',
     return route.fulfill({ body, contentType: 'application/octet-stream' });
   });
   await page.goto(`${origin}/preview/`);
+  if (copy) {
+    await page.waitForSelector('#native-backup');
+    await page.context().setOffline(true);
+    const before = driveRequests;
+    const start = async (mode, dir = copy, key = fixture.recovery) => {
+      await page.click('#native-backup summary');
+      await page.setInputFiles('#backup-folder', dir);
+      await page.selectOption('#backup-method', mode);
+      if (mode === 'recovery') await page.fill('#backup-key', key);
+      await page.click('#backup-open');
+      await page.waitForSelector('#snapshot:not([hidden]), #status.error');
+      assert.equal(await page.inputValue('#backup-key'), '');
+    };
+    const reject = async () => {
+      await start('recovery');
+      assert.match(await page.textContent('#status'), /Could not verify the native backup/);
+      assert.equal(await page.textContent('#vault-files'), '');
+    };
+    const stripe = Object.keys(fixture.backupFiles).find(name => name.endsWith('.stripe'));
+    if (stripe) {
+      const parity = Object.keys(fixture.backupFiles).find(name =>
+        Buffer.from(fixture.backupFiles[name], 'base64url').subarray(0, 15).toString() === 'vault-parity-v1');
+      assert.ok(parity);
+      for (const id of [stripe.slice(5, -7), parity]) {
+        const file = path.join(copy, id);
+        const saved = await readFile(file);
+        await rm(file);
+        await reject();
+        await writeFile(file, Buffer.alloc(saved.length));
+        await reject();
+        await writeFile(file, saved);
+      }
+      console.log('Rejected missing and corrupt layout and parity objects');
+    }
+    for (const mode of ['recovery', 'backup', 'primary']) {
+      await start(mode);
+      assert.match(await page.textContent('#status'), /Read-only recovery/);
+      for (const id of ['edit-vault', 'vault-sync', 'vault-import']) assert.equal(await page.isVisible(`#${id}`), false);
+      assert.equal(await page.getByText('Save offline', { exact: true }).count(), 0);
+      const [download] = await Promise.all([page.waitForEvent('download'), page.click('#vault-files button')]);
+      assert.equal(download.suggestedFilename(), fixture.fileName);
+      assert.equal(await readFile(await download.path(), 'utf8'), fixture.content);
+      await page.click('#vault-lock');
+      assert.equal(await page.textContent('#vault-files'), '');
+      assert.equal(await page.textContent('#paired-list'), '');
+    }
+    const legacy = await materialize(fixture.legacyFiles);
+    await start('recovery', legacy, fixture.legacyRecovery);
+    assert.match(await page.textContent('#status'), /Read-only recovery/);
+    for (const [index, expected] of ['second revision', fixture.content].entries()) {
+      await page.selectOption('#vault-revision', String(index));
+      const [file] = await Promise.all([page.waitForEvent('download'), page.click('#vault-files button')]);
+      assert.equal(await readFile(await file.path(), 'utf8'), expected);
+    }
+    await page.click('#vault-lock');
+    console.log('Restored both revisions of a standalone legacy native backup');
+    assert.equal(driveRequests, before);
+    await page.context().setOffline(false);
+    console.log('Standalone offline backup restored with recovery key and both passkeys before pairing');
+  }
   await page.click('#pair');
   await page.waitForSelector('#pair-code');
   assert.equal(await page.textContent('#pair-code'), sender.code());

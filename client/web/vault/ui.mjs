@@ -4,7 +4,7 @@ import { connectDrive } from './drive.mjs';
 import { openDownloads } from './download.mjs';
 import { joinVault } from './pairing.mjs';
 import { openVaultStorage } from './storage.mjs';
-import { recoverVault, unlockVault, verifyBackup } from './unlock.mjs';
+import { openBackup, recoverVault, unlockVault, verifyBackup } from './unlock.mjs';
 
 export async function setupVaults({ $, run, show, message, lock, download }) {
   await init();
@@ -54,7 +54,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     controller = join = account = current = undefined;
     $('drill-proof').hidden = $('edit-vault').hidden = $('local-edits').hidden = true;
     $('vault-import').value = '';
-    for (const details of $('paired-list').querySelectorAll('details')) details.open = false;
+    for (const details of $('paired').querySelectorAll('details')) details.open = false;
     $('pair-code').textContent = '';
     $('vault-revision').replaceChildren();
     $('vault-files').replaceChildren();
@@ -85,7 +85,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
         button.onclick = () => operation(async () => {
           const { signal } = controller = new AbortController();
           const secret = input && new TextEncoder().encode(input.value);
-          for (const field of $('paired-list').querySelectorAll('input')) field.value = '';
+          for (const field of $('paired').querySelectorAll('input')) field.value = '';
           try {
             const opened = await storage.reopenHistory(core, id, header => secret
               ? recoverVault(core, header, secret, signal)
@@ -122,6 +122,29 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     }));
     $('paired-list').replaceChildren(...rows);
   }
+
+  const folder = $('native-backup');
+  folder.hidden = location.hostname !== 'localhost';
+  folder.ontoggle = () => {
+    if (!folder.open) $('backup-key').value = $('backup-folder').value = '';
+  };
+  $('backup-method').onchange = () => {
+    $('backup-key').value = '';
+    $('backup-key-label').hidden = $('backup-method').value !== 'recovery';
+  };
+  $('backup-open').onclick = () => operation(async () => {
+    const files = Array.from($('backup-folder').files);
+    const mode = $('backup-method').value;
+    if (!files.length) return message('Choose the folder containing the native backup header and refs.', true);
+    const { signal } = controller = new AbortController();
+    const secret = new TextEncoder().encode($('backup-key').value);
+    for (const field of $('paired').querySelectorAll('input')) field.value = '';
+    try {
+      display(await openBackup(core, storage, files, signal, mode, secret), signal);
+    } finally {
+      secret.fill(0);
+    }
+  }, 'Could not verify the native backup. Check the credential and complete folder, or use the native app for large backups.');
 
   $('pair').onclick = () => operation(async () => {
     const { signal } = controller = new AbortController();
@@ -271,18 +294,19 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     $('drill-proof').hidden = $('edit-vault').hidden = true;
     $('vault-history').hidden = opened.history.length < 2;
     $('vault-revision').replaceChildren(...opened.history.map(({ generation, changed }, index) =>
-      new Option(`${index ? '' : 'Latest · '}${generation} · ${changed}`, String(index))));
+      new Option(`${index || opened.standalone ? '' : 'Latest · '}${generation} · ${changed}`, String(index))));
     showRevision(opened, signal, 0);
   }
 
   $('vault-revision').onchange = () => operation(async () => {
     const index = Number($('vault-revision').value);
-    current.objects.select_revision(current.head, current.history[index].snapshot);
+    if (!current.standalone) current.objects.select_revision(current.head, current.history[index].snapshot);
     showRevision(current, controller.signal, index);
   }, 'Could not verify the selected revision.');
 
   function showRevision(opened, signal, index) {
     const { generation, files } = opened.history[index];
+    if (opened.standalone) opened.revision = opened.history[index].snapshot;
     $('local-edits').hidden = !opened.writable || index !== 0;
     $('vault-files').replaceChildren(...files.map(({ name, size }) => {
       const row = document.createElement('li');
@@ -291,6 +315,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       const button = document.createElement('button');
       button.textContent = 'Download';
       button.onclick = () => operation(() => restore(opened, signal, name),
+        opened.standalone ? 'Could not restore this file. Try the native app for large files.' :
         opened.recoveryOnly ? 'Recovery requires a verified copy saved offline in this browser.' :
           'Download failed. Reconnect the original Drive account and check the file is still available.');
       const save = document.createElement('button');
@@ -330,7 +355,14 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       `Verified revision ${generation} · ${files.length} files`);
   }
 
-  async function restore({ session, objects, head, permissionId, inventory, recoveryOnly }, signal, name, saveOffline = false, recover) {
+  async function restore({ session, objects, head, permissionId, inventory, recoveryOnly, revision }, signal, name, saveOffline = false, recover) {
+    if (revision) {
+      signal.throwIfAborted();
+      const bytes = session.restore_backup_file(objects, revision, name);
+      try { download(new Blob([bytes]), name); }
+      finally { bytes.fill(0); }
+      return message('Downloaded an unencrypted copy.');
+    }
     const id = session.vault_id();
     const encrypted = saveOffline ? new Map() : null;
     let fetchObject;

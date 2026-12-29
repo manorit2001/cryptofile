@@ -53,7 +53,12 @@ impl SnapshotObjects {
     /// Stage ciphertext; set snapshot only for directory revisions. Adding a
     /// revision invalidates verification. File objects can be added on demand.
     pub fn add(&mut self, bytes: &[u8], snapshot: bool) -> Result<String, JsError> {
-        if !(crate::HEADER + crate::TAG..=MAX_OBJECT).contains(&bytes.len())
+        let max = if !snapshot && bytes.starts_with(b"vault-parity-v1") {
+            crate::redundancy::MAX_SHARD
+        } else {
+            MAX_OBJECT
+        };
+        if !(crate::HEADER + crate::TAG..=max).contains(&bytes.len())
             || bytes.len() > MAX_BYTES - self.bytes
             || self.objects.len() >= 2 * LIMIT
             || (snapshot && self.snapshots.len() >= LIMIT)
@@ -239,6 +244,17 @@ mod tests {
         let (header, signer) = admin()?.initialize()?;
         let vault = admin()?.open(&header, header.state)?;
         Ok((VaultSession::for_test(vault), signer))
+    }
+
+    #[test]
+    fn full_size_parity_is_only_staged_as_a_shard() {
+        let mut objects = SnapshotObjects::new();
+        let mut bytes = b"vault-parity-v1".to_vec();
+        bytes.resize(crate::redundancy::MAX_SHARD, 0);
+        assert!(objects.add(&bytes, true).is_err());
+        assert!(objects.add(&bytes, false).is_ok());
+        bytes.push(0);
+        assert!(objects.add(&bytes, false).is_err());
     }
 
     #[test]
