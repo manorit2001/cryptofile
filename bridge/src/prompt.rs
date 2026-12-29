@@ -79,10 +79,7 @@ pub(crate) struct SetupPrompts {
     registered_backup: Option<bool>,
 }
 impl SetupPrompts {
-    #[cfg(any(
-        test,
-        all(not(windows), any(not(target_os = "linux"), feature = "ctap2"))
-    ))]
+    #[cfg(all(not(windows), any(test, not(target_os = "linux"), feature = "ctap2")))]
     pub fn new(provider: Option<&Provider>, generation: u64) -> Self {
         Self {
             listener: provider.cloned().map(|provider| (provider, generation)),
