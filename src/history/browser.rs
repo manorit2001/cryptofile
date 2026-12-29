@@ -25,6 +25,13 @@ impl SnapshotObjects {
         Self::default()
     }
 
+    /// Release staged manifests and chunks without invalidating verified history.
+    pub fn clear_files(&mut self) {
+        let snapshots: BTreeSet<_> = self.snapshots.iter().copied().collect();
+        self.objects.retain(|id, _| snapshots.contains(id));
+        self.bytes = self.objects.values().map(Vec::len).sum();
+    }
+
     /// Stage ciphertext; set snapshot only for directory revisions. Adding a
     /// revision invalidates verification. File objects can be added on demand.
     pub fn add(&mut self, bytes: &[u8], snapshot: bool) -> Result<String, JsError> {
@@ -365,6 +372,16 @@ mod tests {
             b"native fixture"
         );
         assert!(session_a.restore_snapshot(&objects, &root, "file").is_err());
+        objects.clear_files();
+        assert_eq!(objects.bytes, first.len() + second.len());
+        assert_eq!(objects.objects.len(), 2);
+        assert!(session_a.file_chunks(&objects, &head, "file").is_err());
+        objects.add(&store.0.read_object(manifest)?, false)?;
+        objects.add(&store.0.read_object(chunks[0])?, false)?;
+        assert_eq!(
+            session_a.restore_snapshot(&objects, &head, "file")?,
+            b"native fixture"
+        );
         let (mut other, _) = session()?;
         assert!(other.snapshot_parents(&second, &head).is_err());
         assert!(other.file_manifest(&objects, &head, "file").is_err());
