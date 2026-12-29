@@ -39,6 +39,11 @@ test('native Drive discovery and invitation, primary passkey, verified download 
   page.setDefaultTimeout(8000);
   await installPasskey(page, fixture);
   const origin = 'http://localhost:8787';
+  // Establish the real local checkpoint session before serving mocked Drive status.
+  const status = await page.request.get(`${origin}/drive/status`);
+  assert.ok(status.ok(), `local Drive status returned HTTP ${status.status()}`);
+  const { writerEnabled } = await status.json();
+  await status.dispose();
   const offer = core.Offer.create();
   const account = 'testaccount';
   const envelope = Buffer.from(fixture.invitation, 'base64url');
@@ -65,8 +70,7 @@ test('native Drive discovery and invitation, primary passkey, verified download 
     if (url.pathname !== '/drive/status') driveRequests++;
     if (url.pathname === '/drive/status') {
       if (!connected) return route.abort();
-      const response = await route.fetch();
-      return route.fulfill({ response, json: { ...await response.json(), configured: true, connected } });
+      return route.fulfill({ json: { configured: true, connected, writerEnabled } });
     }
     assert.equal(connected, true);
     assert.equal(req.method(), 'POST');
