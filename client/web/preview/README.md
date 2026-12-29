@@ -59,7 +59,9 @@ CRYPTOFILE_BROWSER_CHECKPOINTS="$HOME/.cryptofile-preview-pins" python3 scripts/
 
 Select **Enable local edits** and verify the primary passkey again. Add or
 replace files up to 64 MiB, rename or delete them. The browser retains the new
-signed revisions locally. Drive and the original device do not receive them.
+signed revisions locally. Select a revision to download older files or use
+**Restore to latest** to create a new revision from an earlier file. Drive and
+the original device do not receive local changes.
 Export important files separately. Browser storage eviction can erase local edits.
 Backup-enrolled vaults stay read-only pending support for native drill receipts.
 

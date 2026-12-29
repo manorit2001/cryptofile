@@ -17,6 +17,7 @@ pub struct SnapshotObjects {
     bytes: usize,
     snapshots: Vec<ObjectId>,
     verified: Option<ObjectId>,
+    selected: Option<ObjectId>,
 }
 
 #[wasm_bindgen]
@@ -24,6 +25,18 @@ impl SnapshotObjects {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Select an authenticated ancestor for reads without moving the writer head.
+    pub fn select_revision(&mut self, head: &str, revision: &str) -> Result<(), JsError> {
+        self.verified_head(head)?;
+        let id = parse_id(revision)?;
+        if !self.snapshots.contains(&id) {
+            return Err(invalid().into());
+        }
+        self.clear_files();
+        self.selected = Some(id);
+        Ok(())
     }
 
     /// Release staged manifests and chunks without invalidating verified history.
@@ -91,6 +104,7 @@ impl VaultSession {
         name: &str,
     ) -> io::Result<Entry> {
         let id = objects.verified_head(head)?;
+        let id = objects.selected.unwrap_or(id);
         let bytes = objects.objects.get(&id).ok_or_else(invalid)?;
         self.directory(bytes, id)?
             .files
@@ -177,6 +191,7 @@ impl VaultSession {
         generation: Option<f64>,
     ) -> Result<String, JsError> {
         objects.verified = None;
+        objects.selected = None;
         let head = parse_id(trusted_head)?;
         let store = Store::from_storage(&*objects);
         let bytes = objects.objects.get(&head).ok_or_else(invalid)?;
@@ -200,6 +215,7 @@ impl VaultSession {
         name: &str,
     ) -> Result<Vec<u8>, JsError> {
         let head = objects.verified_head(trusted_head)?;
+        let head = objects.selected.unwrap_or(head);
         Ok(self
             .vault
             .restore_snapshot(&Store::from_storage(objects), head, name)?)
@@ -373,6 +389,11 @@ mod tests {
             b"native fixture"
         );
         assert!(session_a.restore_snapshot(&objects, &root, "file").is_err());
+        assert!(objects.select_revision(&root, &head).is_err());
+        assert!(objects.select_revision(&head, &hex(manifest)).is_err());
+        objects.select_revision(&head, &root)?;
+        assert_eq!(objects.verified_head(&head)?, parse_id(&head)?);
+        objects.select_revision(&head, &head)?;
         objects.clear_files();
         assert_eq!(objects.bytes, first.len() + second.len());
         assert_eq!(objects.objects.len(), 2);

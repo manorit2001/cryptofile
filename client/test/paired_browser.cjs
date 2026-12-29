@@ -186,7 +186,18 @@ test('native invitation, primary passkey, verified download and offline reopen',
     await renamed.waitFor({ state: 'detached' });
     await page.waitForSelector('#vault-files li');
     assert.equal(await page.locator('#vault-files li').count(), 1);
-    console.log('Local signed add, replace, rename, reopen and delete passed');
+    await page.selectOption('#vault-revision', '1');
+    await renamed.waitFor();
+    assert.equal(await page.isVisible('#vault-import'), false);
+    await renamed.getByText('Restore to latest').click();
+    await page.waitForFunction(() => document.querySelector('#vault-revision').value === '0');
+    await renamed.getByText('Delete').waitFor();
+    const [restored] = await Promise.all([page.waitForEvent('download'), renamed.getByText('Download').click()]);
+    assert.equal(await readFile(await restored.path(), 'utf8'), 'second version');
+    await renamed.getByText('Delete').click();
+    await renamed.waitFor({ state: 'detached' });
+    await page.waitForSelector('#vault-files li');
+    console.log('Signed add, replace, rename, reopen, delete and historical restore passed');
   }
   const beforeCorruption = downloads;
   await page.evaluate(vaultId => new Promise((resolve, reject) => {

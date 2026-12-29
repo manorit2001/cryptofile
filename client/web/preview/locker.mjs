@@ -41,7 +41,7 @@ function lock() {
   driveStatus();
 }
 function busy(value) {
-  for (const el of document.querySelectorAll('button, input')) {
+  for (const el of document.querySelectorAll('button, input, select')) {
     if (!['lock', 'cancel', 'vault-lock'].includes(el.id)) el.disabled = value;
   }
   if (value) {

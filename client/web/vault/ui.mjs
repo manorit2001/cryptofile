@@ -47,6 +47,7 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     $('edit-vault').hidden = $('local-edits').hidden = true;
     $('vault-import').value = '';
     $('pair-code').textContent = '';
+    $('vault-revision').replaceChildren();
     $('vault-files').replaceChildren();
   }
 
@@ -153,7 +154,8 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     const opened = current;
     if (!opened.writable || file?.size > 64 * 1024 * 1024) throw Error();
     await checkpoint('check', opened, signal);
-    const data = file ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array();
+    const data = file instanceof Uint8Array ? file
+      : file ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array();
     let revision;
     try {
       signal.throwIfAborted();
@@ -200,8 +202,21 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
     }
     current = opened;
     $('edit-vault').hidden = true;
-    $('local-edits').hidden = !opened.writable;
-    const files = opened.history[0].files;
+    $('vault-history').hidden = opened.history.length < 2;
+    $('vault-revision').replaceChildren(...opened.history.map(({ generation, changed }, index) =>
+      new Option(`${index ? '' : 'Latest · '}${generation} · ${changed}`, String(index))));
+    showRevision(opened, signal, 0);
+  }
+
+  $('vault-revision').onchange = () => operation(async () => {
+    const index = Number($('vault-revision').value);
+    current.objects.select_revision(current.head, current.history[index].snapshot);
+    showRevision(current, controller.signal, index);
+  }, 'Could not verify the selected revision.');
+
+  function showRevision(opened, signal, index) {
+    const { generation, files } = opened.history[index];
+    $('local-edits').hidden = !opened.writable || index !== 0;
     $('vault-files').replaceChildren(...files.map(({ name, size }) => {
       const row = document.createElement('li');
       const label = document.createElement('span');
@@ -215,7 +230,17 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       save.onclick = () => operation(() => restore(opened, signal, name, true),
         'Could not save the encrypted file. Check Drive access and available browser storage.');
       row.append(label, button, save);
-      if (opened.writable) {
+      if (opened.writable && index !== 0) {
+        const recover = document.createElement('button');
+        recover.textContent = 'Restore to latest';
+        recover.onclick = () => {
+          const exists = opened.history[0].files.some(entry => entry.name === name);
+          if (!confirm(`${exists ? 'Replace' : 'Restore'} ${name} in a new local revision?`)) return;
+          return operation(() => restore(opened, signal, name, false, exists ? 'replace' : 'add'), editFailure);
+        };
+        row.append(recover);
+      }
+      if (opened.writable && index === 0) {
         const rename = document.createElement('button');
         rename.textContent = 'Rename';
         rename.onclick = () => {
@@ -232,10 +257,10 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       for (const action of row.querySelectorAll('button')) action.disabled = true;
       return row;
     }));
-    show('snapshot', `Verified revision ${opened.history[0].generation} · ${files.length} files`);
+    show('snapshot', `Verified revision ${generation} · ${files.length} files`);
   }
 
-  async function restore({ session, objects, head, permissionId, inventory }, signal, name, saveOffline = false) {
+  async function restore({ session, objects, head, permissionId, inventory }, signal, name, saveOffline = false, recover) {
     const id = session.vault_id();
     const encrypted = saveOffline ? new Map() : null;
     let fetchObject;
@@ -257,6 +282,10 @@ export async function setupVaults({ $, run, show, message, lock, download }) {
       signal.throwIfAborted();
       const bytes = session.restore_snapshot(objects, head, name);
       try {
+        if (recover) {
+          objects.clear_files();
+          return await change(recover, name, bytes);
+        }
         if (!saveOffline) download(new Blob([bytes]), name);
       } finally {
         bytes.fill(0);
