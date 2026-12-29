@@ -157,18 +157,29 @@ impl<B: crate::ObjectStorage> Store<B> {
         id: ObjectId,
         mut visit: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<(u64, Vec<ObjectId>)> {
-        let manifest = self.get(&blake3::derive_key(KEY_CONTEXT, key), id)?;
-        let mut ids = Vec::new();
-        let len = version.validate(&manifest)?;
+        self.visit_manifest(key, version, id, |id, size| {
+            let chunk = Zeroizing::new(self.get(key, id)?);
+            if chunk.len() != size as usize {
+                return Err(invalid());
+            }
+            visit(&chunk)
+        })
+    }
 
+    pub(crate) fn visit_manifest(
+        &self,
+        key: &[u8; 32],
+        version: FileVersion,
+        id: ObjectId,
+        mut visit: impl FnMut(ObjectId, u32) -> io::Result<()>,
+    ) -> io::Result<(u64, Vec<ObjectId>)> {
+        let manifest = self.get(&blake3::derive_key(KEY_CONTEXT, key), id)?;
+        let len = version.validate(&manifest)?;
+        let mut ids = Vec::new();
         for entry in manifest[HEADER..].as_chunks::<ENTRY>().0 {
             let id = ObjectId(entry[..32].try_into().unwrap());
             ids.push(id);
-            let chunk = Zeroizing::new(self.get(key, id)?);
-            if chunk.len() != u32::from_le_bytes(entry[32..].try_into().unwrap()) as usize {
-                return Err(invalid());
-            }
-            visit(&chunk)?;
+            visit(id, u32::from_le_bytes(entry[32..].try_into().unwrap()))?;
         }
         Ok((len, ids))
     }
