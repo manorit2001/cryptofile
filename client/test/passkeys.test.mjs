@@ -16,7 +16,7 @@ function setup() {
   class Credential {
     static parseCreationOptionsFromJSON(options) { return options; }
     static parseRequestOptionsFromJSON(options) { return options; }
-    static async getClientCapabilities() { return { prf: true }; }
+    static async getClientCapabilities() { return { 'extension:prf': true }; }
     getClientExtensionResults() { return { prf: { results: { first: new ArrayBuffer(32) } } }; }
     toJSON() { return { id: 'credential', clientExtensionResults: { prf: { results: { first: 'encoded' } } } }; }
   }
@@ -67,10 +67,22 @@ test('rejects mismatched origin, RP ID and invalid options', async () => {
   await assert.rejects(adapter.get(JSON.stringify({ ...request, userVerification: 'preferred' })), /Invalid/);
 });
 
+test('detects explicit and unknown PRF capability', async () => {
+  const { adapter, Credential } = setup();
+  for (const [capabilities, expected] of [
+    [{ 'extension:prf': false }, false],
+    [{}, true],
+    [{ 'extension:prf': true }, true],
+  ]) {
+    Credential.getClientCapabilities = async () => capabilities;
+    assert.equal(await adapter.available(), expected);
+  }
+  Credential.getClientCapabilities = undefined;
+  assert.equal(await adapter.available(), true);
+});
+
 test('rejects unsupported environments and missing PRF results', async () => {
   const { adapter, Credential, credentials, window } = setup();
-  Credential.getClientCapabilities = async () => ({ prf: false });
-  assert.equal(await adapter.available(), false);
   Credential.getClientCapabilities = async () => ({});
   window.top = {};
   assert.equal(await adapter.available(), false);

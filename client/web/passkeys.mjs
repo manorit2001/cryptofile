@@ -17,7 +17,7 @@ export function createPasskeyAdapter({ rpId, origin }) {
           typeof PublicKeyCredential.prototype.toJSON !== 'function') return false;
       if (typeof PublicKeyCredential.getClientCapabilities === 'function') {
         const capabilities = await PublicKeyCredential.getClientCapabilities();
-        if (capabilities.prf === false) return false;
+        if (capabilities['extension:prf'] === false) return false;
       }
       return true;
     } catch {
