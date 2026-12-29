@@ -15,8 +15,7 @@ jobs:
       matrix:
         # Playwright 1.58.2 cannot install Chromium on Ubuntu 26.04.
         os: [ubuntu-24.04, windows-latest, macos-latest]
-    # Keep the Windows preview gate running during hosted macOS ARM capacity shortages.
-    runs-on: ${{ matrix.os == 'macos-latest' && github.ref == 'refs/heads/preview/windows-desktop' && 'macos-15-intel' || matrix.os }}
+    runs-on: ${{ matrix.os }}
     env:
       CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID }}
       CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID }}
