@@ -9,6 +9,7 @@ footer { color: #bbe0d5; padding: 1.5rem .5rem; font-size: .9rem; }
 #status.error { background: #ffe1da; color: #872508; }
 button,input { font: inherit; max-width: 100%; border-radius: .65rem; padding: .65rem .9rem; margin: .5rem 0; }
 button { background: #135d51; color: white; cursor: pointer; font-weight: 600; border: 1px solid #135d51; }
+#drive-vault-list button { overflow-wrap: anywhere; }
 button:disabled { opacity: .55; cursor: wait; }
 .secondary,li button { color: #135d51; background: transparent; }
 #lock { float: right; }

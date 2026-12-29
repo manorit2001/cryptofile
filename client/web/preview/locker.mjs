@@ -222,7 +222,7 @@ async function driveStatus() {
       ? 'Lock to import changes from another browser. Backups never merge automatically.'
       : 'Import a browser backup with its recovery key. Replacing local files requires confirmation.')
       : configured ? 'Google Drive is optional; connect to import or upload browser backups.' : 'Google Drive is not configured.';
-    $('pair').hidden = !connected;
+    $('find-vaults').hidden = $('pair').hidden = !connected;
     $('drive-connect').hidden = !configured || connected;
     $('drive-option').hidden = $('drive-upload').hidden = !connected || !session;
     if (!connected) $('drive-auto').checked = false;
@@ -231,7 +231,7 @@ async function driveStatus() {
   } catch {
     if (request !== statusRequest) return;
     $('drive-auto').checked = false;
-    $('pair').hidden = true;
+    $('find-vaults').hidden = $('pair').hidden = true;
     $('drive-status').textContent = 'Google Drive backup unavailable offline.';
   }
 }

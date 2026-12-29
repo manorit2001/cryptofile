@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const core = require(process.env.VAULT_WASM_NODE);
 const { test } = require('node:test');
 
-test('native invitation, primary passkey, verified download and offline reopen', async t => {
+test('native Drive discovery and invitation, primary passkey, verified download and offline reopen', async t => {
   const fixture = JSON.parse(await readFile(process.env.CF_BROWSER_FIXTURE, 'utf8'));
   const { installPasskey } = await import('./browser_fixture.mjs');
   let copy;
@@ -45,7 +45,7 @@ test('native invitation, primary passkey, verified download and offline reopen',
   const offer = core.Offer.create();
   const account = 'testaccount';
   const envelope = Buffer.from(fixture.invitation, 'base64url');
-  const files = new Map([['offer', Buffer.from(offer.message())]]);
+  const files = new Map();
   const prefix = `cf-head-v1-${envelope.subarray(8, 40).toString('hex')}-`;
   const listing = Object.entries(fixture.objects).map(([hash, data]) => {
     files.set(hash, Buffer.from(data, 'base64url'));
@@ -61,7 +61,7 @@ test('native invitation, primary passkey, verified download and offline reopen',
   let uploaded = 0, interrupt = false, driveRequests = 0, objectDownloads = 0;
   let sender, connected = true, corrupt = false;
   page.on('dialog', dialog => dialog.type() === 'prompt' ? dialog.accept('renamed.txt') : dialog.accept());
-  await page.route(`${origin}/drive/**`, async route => {
+  async function driveRoute(route) {
     const req = route.request();
     const url = new URL(req.url());
     // Locking refreshes the preview's local connection indicator.
@@ -76,6 +76,17 @@ test('native invitation, primary passkey, verified download and offline reopen',
     assert.equal(req.headers().authorization, undefined);
     const method = req.headers()['x-vault-method'];
     const path = url.pathname.slice('/drive/vault'.length);
+    if (path.startsWith('/headers/')) {
+      assert.equal(method, 'POST');
+      assert.equal(req.headers()['x-vault-account'], account);
+      const bytes = req.postDataBuffer();
+      const id = core.object_id(bytes);
+      assert.equal(path, `/headers/${fixture.vaultId}/${id}`);
+      assert.deepEqual(bytes, Buffer.from(fixture.header, 'base64url'));
+      files.set(id, bytes);
+      listing.push({ id, name: `cf-header-v1-${fixture.vaultId}-${id}` });
+      return route.fulfill({ json: { id } });
+    }
     if (path.startsWith('/objects/')) {
       assert.equal(method, 'POST');
       assert.equal(req.headers()['x-vault-account'], account);
@@ -109,17 +120,60 @@ test('native invitation, primary passkey, verified download and offline reopen',
       const query = url.searchParams.get('q');
       const mailbox = /^name = 'cf-pair-v1-([^']+)'/.exec(query);
       const matches = mailbox ? (files.has(mailbox[1]) ? [{ id: mailbox[1] }] : [])
-        : query.includes('mimeType') ? [{ id: 'folder' }] : listing;
+        : query.includes('mimeType') ? [{ id: 'folder', appProperties: { cryptofileVault: fixture.vaultId } }] : listing;
       return route.fulfill({ json: { files: matches } });
     }
     const id = path.split('/').pop();
-    if (listing.some(file => file.id === id && !file.name.startsWith(prefix))) objectDownloads++;
+    if (listing.some(file => file.id === id && file.name === id)) objectDownloads++;
     const data = files.get(id);
     assert.ok(data, 'unexpected Drive object');
     const body = Buffer.from(data);
     if (corrupt) body[0] ^= 1;
     return route.fulfill({ body, contentType: 'application/octet-stream' });
+  }
+  const fresh = await browser.newPage({ viewport: { width: 360, height: 720 } });
+  fresh.setDefaultTimeout(8000);
+  await installPasskey(fresh, { credential: fixture.credential });
+  fresh.on('dialog', dialog => dialog.accept());
+  await fresh.route(`${origin}/drive/**`, route => {
+    if (route.request().url().endsWith('/drive/status')) {
+      return route.fulfill({ json: { configured: true, connected: true } });
+    }
+    return driveRoute(route);
   });
+  const header = Buffer.from(fixture.header, 'base64url');
+  const digest = core.object_id(header);
+  files.set(digest, header);
+  listing.push({ id: digest, name: `cf-header-v1-${fixture.vaultId}-${digest}` });
+  await fresh.goto(`${origin}/preview/`);
+  async function openFromDrive() {
+    await fresh.click('#find-vaults');
+    await fresh.getByRole('button', { name: `Unlock ${fixture.vaultId}` }).click();
+  }
+  const announcement = files.get(fixture.announcement);
+  announcement[0] ^= 1;
+  await openFromDrive();
+  await fresh.waitForSelector('#status.error');
+  assert.equal(await fresh.textContent('#paired-list'), '');
+  announcement[0] ^= 1;
+  await openFromDrive();
+  await fresh.waitForSelector('#snapshot:not([hidden]), #status.error');
+  assert.match(await fresh.textContent('#status'), /Verified revision/);
+  assert.equal(sender, undefined);
+  const [direct] = await Promise.all([fresh.waitForEvent('download'),
+    fresh.getByRole('button', { name: 'Download', exact: true }).click()]);
+  assert.equal(await readFile(await direct.path(), 'utf8'), fixture.content);
+  await fresh.click('#vault-lock');
+  await fresh.click('#find-vaults');
+  await fresh.getByText(/No new vaults found/).waitFor();
+  await fresh.click('#paired-list button');
+  await fresh.waitForSelector('#vault-files li');
+  assert.ok((await fresh.textContent('#vault-files')).includes(fixture.fileName));
+  await fresh.context().close();
+  listing.pop();
+  files.delete(digest);
+  files.set('offer', Buffer.from(offer.message()));
+  await page.route(`${origin}/drive/**`, driveRoute);
   await page.goto(`${origin}/preview/`);
   await page.click('#pair');
   await page.waitForSelector('#pair-code');
