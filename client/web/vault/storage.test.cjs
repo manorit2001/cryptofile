@@ -122,15 +122,51 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
     };
     const install = head => restored.installHistory(core, {
       header: () => new Uint8Array([42]), head: () => head,
-    }, () => ({ inventory: new Set([a, b]), revisions: [bytes(1), bytes(2)] }), unlock, controller.signal);
+    }, () => ({ inventory: new Set([a, b, c, d]), revisions: [bytes(1), bytes(2)] }), unlock, controller.signal);
     await rejects(install(a), /Wrong pin/);
     check(await restored.checkpoint(paired) === null, 'failed pairing was committed');
     const installed = await install(b);
     installed.session.dispose();
     installed.objects.free();
     await rejects(install(b), /Constraint/);
+    const file = new Map([[c, bytes(3)], [d, bytes(4)]]);
+    const cache = (objects = file, signal = controller.signal) => restored.cacheFile(paired, b, objects, signal);
+    await rejects(restored.cacheFile(other, a, file, controller.signal), /Invalid checkpoint/);
+    await rejects(restored.cacheFile(paired, a, file, controller.signal), /Stale checkpoint/);
+    await rejects(cache(new Map([...file, [extra, bytes(5)]])), /inventory/);
+    await rejects(cache(new Map([...file, [a, bytes(1)]])), /snapshot ID/);
+    await rejects(cache(new Map()), /Invalid batch/);
+    huge.objects.delete(a); // 18 objects fit a publish batch but exceed one file.
+    await rejects(cache(huge.objects), /Invalid batch/);
+    await rejects(cache(new Map([[c, new Uint8Array(53)]])), /object size/);
+    await rejects(cache(file, AbortSignal.abort()), /AbortError/);
+    const cancel = new AbortController();
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function (...args) {
+      const request = add.apply(this, args);
+      request.onsuccess = () => cancel.abort();
+      return request;
+    };
+    try {
+      await rejects(cache(file, cancel.signal), /AbortError/);
+    } finally {
+      IDBObjectStore.prototype.add = add;
+    }
+    check(!await restored.read(paired, c) && !await restored.read(paired, d), 'partial file committed');
+    await cache(new Map([[d, bytes(4)]]));
+    await rejects(cache(new Map([[c, bytes(3)], [d, bytes(5)]])), /collision/);
+    check(!await restored.read(paired, c), 'collision committed part of a file');
+    const saving = cache();
+    file.get(c).fill(9);
+    await saving;
+    await rejects(cache(), /collision/);
+    file.get(c).fill(3);
+    await cache();
+    check(await restored.checkpoint(paired) === b, 'cache moved checkpoint');
     restored.close();
     const fresh = await openVaultStorage(verify);
+    check((await fresh.read(paired, c))[0] === 3 && (await fresh.read(paired, d))[0] === 4,
+      'cached ciphertext changed');
     const reopen = () => fresh.reopenHistory(core, paired, unlock, controller.signal);
     const opened = await reopen();
     check(opened.head === b && opened.history[0].generation === 2, 'lost paired head');

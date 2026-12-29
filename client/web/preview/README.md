@@ -40,8 +40,10 @@ source. Continue in the browser and verify the primary passkey.
 
 The paired snapshot is read-only. Its signed history is retained in IndexedDB;
 after the service worker caches the browser bindings, you can reopen the file
-list offline with a locally available passkey. Downloading a file needs
-the original Drive account. The downloaded copy is plaintext. Browser storage
+list offline with a locally available passkey. Select **Save offline** while
+connected to the original Drive account to retain an encrypted file in this
+browser. **Download** verifies the saved ciphertext or fetches missing objects
+from Drive and exports a plaintext copy. Browser storage
 can be cleared or rolled back independently of the source. Keep the source
 vault and recovery material. Legacy `.locker` backups remain separate.
 
