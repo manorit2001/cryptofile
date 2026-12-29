@@ -638,15 +638,59 @@ impl Drive {
         validate_id(&id)?;
         Ok(Some(self.folder.get_or_init(|| id)))
     }
-    fn vault_folders(&self) -> Result<Vec<String>> {
-        let vault = self.vault.get().ok_or(Error::InvalidResponse)?;
+    /// List candidate vault IDs visible to this drive.file token. Folder metadata
+    /// is unauthenticated; verify the selected vault before trusting its contents.
+    pub fn vaults(&self) -> Result<Vec<String>> {
+        let mut vaults = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut token = None;
+        for _ in 0..100 {
+            let data = self.folder_page(None, token)?;
+            for file in data["files"].as_array().ok_or(Error::InvalidResponse)? {
+                if let Some(id) = file["appProperties"]["cryptofileVault"].as_str() {
+                    if id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    {
+                        vaults.insert(id.to_owned());
+                    }
+                }
+            }
+            let Some(next) = data.get("nextPageToken") else {
+                return Ok(vaults.into_iter().collect());
+            };
+            let next = next.as_str().ok_or(Error::InvalidResponse)?;
+            if next.is_empty()
+                || next.len() > 4096
+                || next.chars().any(char::is_control)
+                || !seen.insert(next.to_owned())
+            {
+                return Err(Error::InvalidResponse);
+            }
+            token = Some(next.to_owned());
+        }
+        Err(Error::InvalidResponse)
+    }
+
+    fn folder_page(&self, vault: Option<&str>, token: Option<String>) -> Result<serde_json::Value> {
+        let mut query =
+            String::from("trashed = false and mimeType = 'application/vnd.google-apps.folder'");
+        let fields = if let Some(vault) = vault {
+            query.push_str(&format!(
+                " and appProperties has {{ key='cryptofileVault' and value='{vault}' }}"
+            ));
+            "nextPageToken,incompleteSearch,files(id)"
+        } else {
+            "nextPageToken,incompleteSearch,files(id,appProperties)"
+        };
         let mut url = Url::parse(&format!("{}/drive/v3/files", self.base))
             .map_err(|_| Error::InvalidResponse)?;
         url.query_pairs_mut()
-            .append_pair("q", &format!("trashed = false and mimeType = 'application/vnd.google-apps.folder' and appProperties has {{ key='cryptofileVault' and value='{vault}' }}"))
+            .append_pair("q", &query)
             .append_pair("spaces", "drive")
             .append_pair("pageSize", "100")
-            .append_pair("fields", "nextPageToken,incompleteSearch,files(id)");
+            .append_pair("fields", fields);
+        if let Some(token) = token {
+            url.query_pairs_mut().append_pair("pageToken", &token);
+        }
         let mut response = check(
             self.agent
                 .get(url.as_str())
@@ -658,7 +702,7 @@ impl Drive {
         }
         let data = json(&mut response)?;
         if data.get("error").is_some()
-            || data.get("nextPageToken").is_some()
+            || (vault.is_some() && data.get("nextPageToken").is_some())
             || data.get("incompleteSearch").is_some_and(|v| v != false)
         {
             return Err(Error::InvalidResponse);
@@ -670,13 +714,18 @@ impl Drive {
         if files.len() > 100 {
             return Err(Error::InvalidResponse);
         }
-        let mut folders = BTreeSet::new();
         for file in files {
-            let id = file
-                .get("id")
-                .and_then(|v| v.as_str())
-                .ok_or(Error::InvalidResponse)?;
-            validate_id(id)?;
+            validate_id(file["id"].as_str().ok_or(Error::InvalidResponse)?)?;
+        }
+        Ok(data)
+    }
+
+    fn vault_folders(&self) -> Result<Vec<String>> {
+        let vault = self.vault.get().ok_or(Error::InvalidResponse)?;
+        let data = self.folder_page(Some(vault), None)?;
+        let mut folders = BTreeSet::new();
+        for file in data["files"].as_array().ok_or(Error::InvalidResponse)? {
+            let id = file["id"].as_str().ok_or(Error::InvalidResponse)?;
             if !folders.insert(id.to_owned()) {
                 return Err(Error::InvalidResponse);
             }
@@ -1085,6 +1134,57 @@ mod tests {
         let requests = server.join().unwrap();
         let body: serde_json::Value = serde_json::from_slice(&requests[1].1).unwrap();
         assert_eq!(body["parents"], serde_json::json!(["afolder"]));
+    }
+
+    #[test]
+    fn vaults_list_only_valid_distinct_folder_markers() {
+        let a = "01abcdef0123456789abcdef01234567";
+        let b = "b".repeat(32);
+        let folder = |id: &str, vault: &str| {
+            serde_json::json!({
+                "id": id, "appProperties": {"cryptofileVault": vault}
+            })
+        };
+        let (drive, server) = mock(vec![
+            (200, "", serde_json::json!({"files": [folder("one", &b), {"id":"other"},
+                folder("short", "abc"), folder("upper", &a.to_uppercase()), folder("bad", &"g".repeat(32))],
+                "nextPageToken":"next+/="}).to_string().into_bytes()),
+            (200, "", serde_json::json!({"files": [folder("two", a), folder("three", &b)]}).to_string().into_bytes()),
+        ]);
+        drive.permission_id().unwrap();
+        assert_eq!(drive.vaults().unwrap(), [a, b.as_str()]);
+        let requests = server.join().unwrap();
+        let url = Url::parse(&format!(
+            "http://mock{}",
+            requests[0].0.split_whitespace().nth(1).unwrap()
+        ))
+        .unwrap();
+        let query: BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(
+            query["q"],
+            "trashed = false and mimetype = 'application/vnd.google-apps.folder'"
+        );
+        assert_eq!(
+            query["fields"],
+            "nextpagetoken,incompletesearch,files(id,appproperties)"
+        );
+        assert!(requests[1].0.contains("pagetoken=next%2b%2f%3d"));
+    }
+
+    #[test]
+    fn vaults_reject_partial_or_repeated_pages() {
+        let page = br#"{"files":[],"nextPageToken":"more"}"#;
+        for last in [
+            page.as_slice(),
+            br#"{"files":[],"incompleteSearch":true}"#,
+            br#"{"files":[{}]}"#,
+            br#"{"files":[],"nextPageToken":""}"#,
+        ] {
+            let (drive, server) = mock(vec![(200, "", page.to_vec()), (200, "", last.to_vec())]);
+            drive.permission_id().unwrap();
+            assert!(matches!(drive.vaults(), Err(Error::InvalidResponse)));
+            server.join().unwrap();
+        }
     }
 
     #[test]
