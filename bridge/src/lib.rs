@@ -15,6 +15,8 @@ mod diagnostics;
 mod linux_drive;
 #[cfg(target_os = "macos")]
 mod macos_drive;
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
+mod mobile;
 #[cfg(any(
     test,
     all(feature = "ctap2", any(target_os = "android", target_os = "ios"))
@@ -74,7 +76,15 @@ fn client(
         .filter(|p| p.is_absolute())
         .ok_or(std::io::ErrorKind::NotFound)?
         .join(".local/state/cryptofile/checkpoints-v2");
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let base = mobile::checkpoints()?;
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios"
+    )))]
     let base = root.parent().unwrap_or(root).join("checkpoints-v2");
     #[allow(unused_mut)]
     let mut host = vault_core::client::HardwareHost {

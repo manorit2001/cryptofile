@@ -9,6 +9,7 @@ import 'package:ffi/ffi.dart';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'browser_passkeys.dart';
 import 'vault.dart';
@@ -48,7 +49,9 @@ bool get nativeAvailable {
   }
   try {
     final lib = _library();
-    return lib.providesSymbol('vault_request_at') &&
+    return (!(Platform.isAndroid || Platform.isIOS) ||
+            lib.providesSymbol('vault_configure_mobile')) &&
+        lib.providesSymbol('vault_request_at') &&
         lib.providesSymbol('vault_generation') &&
         lib.providesSymbol('vault_lock') &&
         lib.providesSymbol('vault_free');
@@ -169,12 +172,29 @@ Future<Map<String, dynamic>> nativeRequest(
   () => _nativeRequest(root, request, confirmSetup),
 );
 
+// Integration tests and secondary engines can call nativeRequest before main.
+final _mobileConfigured = _configureMobile();
+
+Future<void> _configureMobile() async {
+  final support = (await getApplicationSupportDirectory()).path;
+  if (support.contains('\u0000')) throw const VaultError();
+  final configure = _library()
+      .lookupFunction<
+        Bool Function(Pointer<Utf8>),
+        bool Function(Pointer<Utf8>)
+      >('vault_configure_mobile');
+  if (!using((arena) => configure(support.toNativeUtf8(allocator: arena)))) {
+    throw const VaultError();
+  }
+}
+
 Future<Map<String, dynamic>> _nativeRequest(
   String root,
   Map<String, Object> request,
   SetupConfirmation? confirmSetup,
 ) async {
   final generation = _generation();
+  if (Platform.isAndroid || Platform.isIOS) await _mobileConfigured;
   final origin =
       _rp.isNotEmpty &&
           (request.containsKey('hardware') || request['op'] == 'get-config')
