@@ -227,3 +227,32 @@ test('forwards cancellation and stops before creating or reading more files', as
   await assert.rejects(drive.download('obj'), { name: 'AbortError' });
   assert.equal(calls[1].signal, controller.signal);
 });
+
+test('local uploads bind encrypted objects and announcements to the connected account and vault', async t => {
+  globalThis.location = { hostname: 'localhost' };
+  t.after(() => { delete globalThis.location; });
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === '/drive/vault/drive/v3/about?fields=user(permissionId)') return Response.json(about);
+    calls.push({ url, ...options });
+    return Response.json({ id: 'fresh' });
+  });
+  const local = { localProxy: true, permissionId: auth.permissionId };
+  const drive = await connectDrive({ ...local, vaultId });
+  const data = new Uint8Array(54);
+  data.set(new TextEncoder().encode('vault-chunk-v1'));
+  await assert.rejects((await connectDrive(local)).uploadObject(name, data));
+  await assert.rejects(drive.uploadObject(prefix + name, data));
+  await assert.rejects(drive.uploadAnnouncement('bad', name, data));
+  await assert.rejects(drive.uploadObject(name, new Uint8Array(54)));
+  assert.equal(await drive.uploadObject(name, data), 'fresh');
+  assert.equal(await drive.uploadAnnouncement(prefix, name, data), 'fresh');
+  assert.deepEqual(calls.map(c => c.url), [name, prefix + name].map(n => `/drive/vault/objects/${vaultId}/${n}`));
+  for (const call of calls) {
+    assert.equal(call.method, 'POST');
+    assert.equal(call.credentials, 'same-origin');
+    assert.deepEqual(call.headers, { 'X-Vault-Method': 'POST', 'X-Vault-Account': auth.permissionId,
+      'X-Cryptofile': '1', 'Content-Type': 'application/octet-stream' });
+    assert.deepEqual(new Uint8Array(await call.body.arrayBuffer()), data);
+  }
+});

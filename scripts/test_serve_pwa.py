@@ -140,7 +140,7 @@ class DriveTest(unittest.TestCase):
                                  path in ("/preview/", "/preview/index.html"))
 
     def test_vault_assets(self):
-        paths = [f"/vault/{name}.mjs" for name in ("drive", "storage", "pairing", "download", "unlock", "ui")]
+        paths = [f"/vault/{name}.mjs" for name in ("drive", "storage", "pairing", "download", "unlock", "sync", "ui")]
         paths += ["/vault/pkg/vault_core.js", "/vault/pkg/vault_core_bg.wasm"]
         # Generated assets need not exist for the offline server tests.
         with patch.object(app.Path, "is_file", return_value=True), patch.object(app.Path, "read_bytes", return_value=b"asset"):
@@ -319,6 +319,59 @@ class DriveTest(unittest.TestCase):
             self.assertEqual(self.vault(files + "/new", "DELETE"), (204, b""))
             self.assertEqual(network.call_args.args[0].get_method(), "DELETE")
             self.assertEqual(self.vault(files + "/new", "DELETE")[0], 400)
+
+    def test_vault_upload(self):
+        self.connect()
+        vault = "a" * 32
+        path = "/drive/vault/objects/" + vault + "/"
+        body = b"vault-chunk-v1" + bytes(40)
+        headers = {"X-Cryptofile": "1", "X-Vault-Method": "POST", "X-Vault-Account": "account",
+                   "Content-Type": "application/octet-stream", "Origin": app.ORIGIN}
+        name = "b" * 64
+        head = "cf-head-v1-" + "c" * 64 + "-" + name
+
+        def upload(target=path + name, data=body, **changes):
+            return self.request("POST", target, data, **(headers | changes))[0]
+
+        with patch.object(app, "drive_get") as get, patch.object(app, "drive_bytes") as send:
+            self.assertEqual(upload(), 400)
+            get.return_value = {"user": {"permissionId": "account"}}
+            self.assertEqual(self.vault("/drive/v3/about?fields=user(permissionId)")[0], 200)
+            get.reset_mock()
+            for bad in (path + name.upper(), path + head[:-1], path + name + "?fields=id", path + "../x",
+                        path.replace(vault, "root") + name, path + "cf-pair-v1-" + name):
+                self.assertEqual(upload(bad), 400)
+            for key, value in (("Content-Type", "text/plain"), ("X-Vault-Account", "other"), ("X-Vault-Method", "PUT")):
+                self.assertEqual(upload(**{key: value}), 400)
+            self.assertEqual(upload(Origin="http://other"), 403)
+            self.assertEqual(upload(**{"X-Cryptofile": "0"}), 403)
+            self.assertEqual(upload(data=body[:-1]), 400)
+            self.assertEqual(upload(data=bytes(54)), 400)
+            with patch.object(app, "OBJECT_LIMIT", 54):
+                self.assertEqual(upload(data=body + b"x"), 413)
+            get.assert_not_called()
+            send.assert_not_called()
+            get.side_effect = [{"files": [{"id": "z"}, {"id": "a"}]}, {"ids": ["fresh"]},
+                               {"files": []}, {"ids": ["announcement"]}]
+            send.side_effect = [b'{"id":"fresh"}', b'{"id":"folder"}', b'{"id":"announcement"}']
+            self.assertEqual(upload(), 200)
+            self.assertEqual(upload(path + head), 200)
+            first, folder, last = [call.args[0] for call in send.call_args_list]
+            self.assertEqual(json.loads(folder.data), {"name": "Cryptofile", "mimeType": "application/vnd.google-apps.folder",
+                                                       "appProperties": {"cryptofileVault": vault}})
+            for req, parent, label in ((first, "a", name), (last, "folder", head)):
+                self.assertEqual(req.get_method(), "POST")
+                self.assertEqual(req.full_url, "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
+                meta = json.loads(req.data.split(b"\r\n")[3])
+                self.assertEqual(meta["parents"], [parent])
+                self.assertEqual(meta["name"], label)
+                self.assertIn(body, req.data)
+                self.assertEqual(self.vault("/drive/v3/files/" + meta["id"], "DELETE")[0], 400)
+            get.side_effect = [{"files": [], "nextPageToken": "more"}, {"files": [{"id": "a"}]}, {"ids": ["fresh"]}]
+            send.side_effect = [b'{"id":"wrong"}']
+            self.assertEqual(upload(), 502)
+            self.assertEqual(upload(), 502)
+            self.assertEqual(send.call_count, 4)
 
     def test_vault_rejections(self):
         about = "/drive/v3/about?fields=user(permissionId)"
