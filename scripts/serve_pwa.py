@@ -120,6 +120,10 @@ MAILBOX_LIMIT = 96 * 1024
 OBJECT_PATH = re.compile(VAULT_PREFIX + r"/objects/([a-f0-9]{32})/((?:cf-head-v1-[a-f0-9]{64}-)?[a-f0-9]{64})")
 
 
+PAGE_TOKEN = re.compile(r"[^\x00-\x1f\x7f-\x9f]{1,2048}")
+VAULT_FIELDS = "nextPageToken,incompleteSearch,files(appProperties)"
+
+
 def vault_list(params):
     query = params.get("q", "")
     if params == {"spaces": "drive", "pageSize": "1", "q": query, "orderBy": "createdTime desc",
@@ -132,12 +136,15 @@ def vault_list(params):
             r"trashed = false and mimeType = 'application/vnd\.google-apps\.folder' and "
             r"appProperties has \{ key='cryptofileVault' and value='[a-f0-9]{32}' \}", query):
         return 0  # Folder IDs are never media.
-    expected["fields"] = "nextPageToken,incompleteSearch,files(id,name)"
     if "pageToken" in params:
         token = params["pageToken"]
-        if not re.fullmatch(r"[^\x00-\x1f\x7f-\x9f]{1,2048}", token):
+        if not PAGE_TOKEN.fullmatch(token):
             return None
         expected["pageToken"] = token
+    expected["fields"] = VAULT_FIELDS
+    if params == expected and query == "trashed = false and mimeType = 'application/vnd.google-apps.folder'":
+        return 0
+    expected["fields"] = "nextPageToken,incompleteSearch,files(id,name)"
     if params == expected and re.fullmatch(
             r"trashed = false(?: and \('root' in parents(?: or '[A-Za-z0-9_-]{1,2048}' in parents){0,100}\))?", query):
         return OBJECT_LIMIT
@@ -183,6 +190,20 @@ def vault_request(session, target, method, body, content_type):
         if "error" in page or not isinstance(files, list) or len(files) > int(params["pageSize"]) or page.get("incompleteSearch", False) is not False:
             raise ValueError()
         visible = []
+        if params["fields"] == VAULT_FIELDS:
+            result = {"files": visible}
+            if "nextPageToken" in page:
+                token_value = page["nextPageToken"]
+                if not PAGE_TOKEN.fullmatch(token_value):
+                    raise ValueError()
+                result["nextPageToken"] = token_value
+            for item in files:
+                if not isinstance(item, dict) or not isinstance(item.get("appProperties", {}), dict):
+                    raise ValueError()
+                vault = item.get("appProperties", {}).get("cryptofileVault")
+                if isinstance(vault, str) and re.fullmatch(r"[a-f0-9]{32}", vault):
+                    visible.append({"appProperties": {"cryptofileVault": vault}})
+            return result
         for item in files:
             if not VAULT_ID.fullmatch(item["id"]):
                 raise ValueError()
