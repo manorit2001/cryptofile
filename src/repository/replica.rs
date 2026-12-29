@@ -7,32 +7,38 @@ impl Repository {
         format!("cf-head-v1-{}-", blake3::hash(&self.header).to_hex())
     }
 
-    fn announcement_key(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(blake3::derive_key(
-            "cryptofile Drive announcements v1",
-            &*self.key,
-        ))
-    }
     fn seal_announcement(
         &self,
         id: ObjectId,
         objects: &BTreeSet<ObjectId>,
     ) -> io::Result<ObjectId> {
-        self.store
-            .put(&self.announcement_key(), &self.announcement(id, objects)?)
+        self.store.put(
+            &crate::history::announcement::key(&self.key),
+            &self.announcement(id, objects)?,
+        )
     }
     pub(super) fn open_announcement(
         &self,
         digest: ObjectId,
     ) -> io::Result<(ObjectId, BTreeSet<ObjectId>)> {
-        self.read_announcement(&self.store.get(&self.announcement_key(), digest)?)
+        self.read_announcement(
+            &self
+                .store
+                .get(&crate::history::announcement::key(&self.key), digest)?,
+        )
     }
     pub(super) fn decode_announcement(
         &self,
         id: ObjectId,
         bytes: &[u8],
     ) -> io::Result<(ObjectId, BTreeSet<ObjectId>)> {
-        self.read_announcement(&Store::decrypt_chunk(&self.announcement_key(), id, bytes)?)
+        crate::history::announcement::decode(
+            bytes,
+            id,
+            &self.key,
+            &self.header,
+            self.signing.verifying_key(),
+        )
     }
     pub(crate) fn bind_replica(&self, token: &str) -> io::Result<()> {
         let drive = Drive::new(token);

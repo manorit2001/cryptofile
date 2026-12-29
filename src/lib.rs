@@ -187,13 +187,6 @@ pub fn decrypt_chunk(key: &[u8; 32], id: ObjectId, bytes: &[u8]) -> io::Result<V
         .map_err(|_| invalid())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl Store {
-    pub(crate) fn decrypt_chunk(key: &[u8; 32], id: ObjectId, bytes: &[u8]) -> io::Result<Vec<u8>> {
-        decrypt_chunk(key, id, bytes)
-    }
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
