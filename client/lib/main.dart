@@ -592,8 +592,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   Vault setupVault(int token) {
     final transport = widget.transport;
-    if (defaultTargetPlatform != TargetPlatform.windows ||
-        transport is! SetupTransport) {
+    if (transport is! SetupTransport) {
       return vault;
     }
     var check = 0;
@@ -679,9 +678,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ? 'Drive recovery failed. Check the Google client, account, inventory fingerprint and a new destination directory.'
             : e is VaultError &&
                   creationPicker != null &&
-                  defaultTargetPlatform == TargetPlatform.windows &&
                   e.detail.startsWith('init: Interrupted')
-            ? 'Windows verification was cancelled or timed out. Setup stopped before saving the vault. A credential may already be registered.'
+            ? '${defaultTargetPlatform == TargetPlatform.windows ? 'Windows verification' : 'Verification'} was cancelled or timed out. Setup stopped before saving the vault. A credential may already be registered.'
             : e is VaultError && e.detail.contains('Unsupported')
             ? creationPicker != null
                   ? credentialError(creationPicker)
@@ -2235,7 +2233,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             FilledButton(
               onPressed: () => setState(() {
                 finishSetupStep(true);
-                message = 'Follow the Windows Security prompt.';
+                message = defaultTargetPlatform == TargetPlatform.windows
+                    ? 'Follow the Windows Security prompt.'
+                    : 'Follow the prompts for your key.';
               }),
               child: Text(setupButton),
             ),

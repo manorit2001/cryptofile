@@ -127,6 +127,7 @@ impl Drop for Device {
 pub type SelectDevice<'a> = dyn FnMut(&str) -> io::Result<(CString, Zeroizing<Vec<u8>>)> + 'a;
 pub struct Direct<'a> {
     select: &'a mut SelectDevice<'a>,
+    pub(crate) setup: crate::prompt::SetupPrompts,
     device: Option<Device>,
     public: Option<[u8; 64]>,
 }
@@ -134,6 +135,7 @@ impl<'a> Direct<'a> {
     pub fn new(select: &'a mut SelectDevice<'a>) -> Self {
         Self {
             select,
+            setup: Default::default(),
             device: None,
             public: None,
         }
@@ -191,6 +193,7 @@ impl Authenticator for Direct<'_> {
         backup: bool,
     ) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let rp = scope(rp)?;
+        self.setup.before_registration(backup)?;
         self.public = None;
         self.device = None;
         let d = self.device(if backup {
@@ -204,7 +207,7 @@ impl Authenticator for Direct<'_> {
             .fill(&mut random)
             .map_err(|_| reject())?;
         // SAFETY: setters copy inputs. Result buffers are read before freeing c.
-        unsafe {
+        let registered = unsafe {
             ok(fido_cred_set_type(c.0, ES256))?;
             ok(fido_cred_set_rp(c.0, rp.as_ptr(), c"Cryptofile".as_ptr()))?;
             ok(fido_cred_set_user(
@@ -249,11 +252,13 @@ impl Authenticator for Direct<'_> {
             {
                 return Err(reject());
             }
-            Ok((
+            (
                 std::slice::from_raw_parts(id, n).to_vec(),
                 std::slice::from_raw_parts(pk, 64).to_vec(),
-            ))
-        }
+            )
+        };
+        self.setup.registered(backup, exclude);
+        Ok(registered)
     }
 }
 fn request(rp: &str, id: &[u8], salt: &[u8; 32], challenge: &[u8; 32]) -> io::Result<Owned> {
@@ -305,6 +310,7 @@ impl VerifiedPrf for Direct<'_> {
     ) -> io::Result<Secret> {
         let public = self.public.ok_or_else(reject)?;
         let a = request(rp, id, salt, challenge)?;
+        self.setup.before_assertion()?;
         let d = self.device("Cryptofile: use only the selected key and enter its PIN")?;
         // SAFETY: the device and its NUL-terminated PIN live through the call.
         unsafe {

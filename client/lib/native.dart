@@ -121,7 +121,7 @@ Future<void> _prompt(
     final method = text.substring(0, split);
     if (_generation() != generation) return;
     final options = text.substring(split + 1);
-    if (method == 'setup' && Platform.isWindows && confirmSetup != null) {
+    if (method == 'setup' && confirmSetup != null) {
       if (await confirmSetup(options)) result = 'continue';
       return;
     }
@@ -180,7 +180,7 @@ Future<Map<String, dynamic>> _nativeRequest(
           (request.containsKey('hardware') || request['op'] == 'get-config')
       ? await _origin()
       : null;
-  if (origin == null && !(Platform.isWindows && confirmSetup != null)) {
+  if (origin == null && confirmSetup == null) {
     return _worker(root, request, generation, null);
   }
   final listener = NativeCallable<_Notify>.listener((
@@ -191,7 +191,7 @@ Future<Map<String, dynamic>> _nativeRequest(
   });
   try {
     return await _worker(root, request, generation, (
-      _rp,
+      origin == null ? '' : _rp,
       origin ?? '',
       listener.nativeFunction.address,
     ));

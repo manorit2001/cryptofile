@@ -336,6 +336,9 @@ mod windows {
             notify(id, message);
         }
 
+        let _guard = crate::prompt::TEST_PROMPT
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let mut auth = WindowsAuth::ctap2();
         let provider = Provider::mock(notify);
         auth.setup_prompts(&provider, 0);

@@ -7,7 +7,10 @@ import 'package:cryptofile/native.dart';
 import 'package:cryptofile/vault.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart'
-    show debugDefaultTargetPlatformOverride, TargetPlatform;
+    show
+        debugDefaultTargetPlatformOverride,
+        defaultTargetPlatform,
+        TargetPlatform;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -370,72 +373,124 @@ void main() {
     expect(attempts, ['passkey-only', 'hardware-only', 'hardware-only']);
   });
 
-  testWidgets('Windows waits for each verification and optional recovery', (
+  testWidgets('Direct key setup can be cancelled without a passkey provider', (
     tester,
   ) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    var approvals = 0;
+    bool? approved;
     await tester.pumpWidget(
       VaultApp(
         root: p.absolute('private', 'vault'),
         runtimeConfig: true,
         transport: (_, request, {SetupConfirmation? confirmSetup}) async {
           if (request['op'] == 'init') {
-            expect(request['hardware'], 'passkey-with-recovery');
-            for (final step in [
-              'verify-backup',
-              'verify-backup',
-              'register-primary',
-              'verify-primary',
-              'verify-primary',
-              'verify-primary',
-            ]) {
-              expect(await confirmSetup!(step), isTrue);
-              approvals++;
-            }
-            return {'ok': true, 'secret': 'a' * 64};
+            expect(request['hardware'], 'hardware-only');
+            approved = await confirmSetup!('verify-primary');
+            throw const VaultError('init: Interrupted (0)');
           }
           return {
             'ok': true,
             'hardware_available': true,
             'enrollment_available': true,
-            'passkey_available': true,
+            'passkey_available': false,
             'drive_available': false,
             'google_configured': false,
           };
         },
       ),
     );
-    Future<void> tap(String text) async {
-      final button = find.text(text);
-      await tester.ensureVisible(button);
-      await tester.pumpAndSettle();
-      await tester.tap(button);
-      await tester.pumpAndSettle();
-    }
-
     await tester.pumpAndSettle();
-    await tap('New vault');
-    await tap('Set up two keys now');
-    await tap('Add an offline recovery key');
-    await tap('Create with two passkeys');
-    expect(approvals, 0);
-    expect(find.textContaining('backup key is registered'), findsOneWidget);
-    await tap('Verify');
-    await tap('Verify');
-    expect(approvals, 2);
-    await tap('Register primary key');
-    expect(find.textContaining('Verify 1 of 3'), findsOneWidget);
-    await tap('Verify');
-    await tap('Verify');
-    expect(find.textContaining('Verify 3 of 3'), findsOneWidget);
-    expect(approvals, 5);
-    await tap('Verify');
-    expect(approvals, 6);
-    expect(find.text('Cancel setup'), findsNothing);
-    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.tap(find.text('New vault'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('select Verify before each prompt'),
+      findsOneWidget,
+    );
+    final create = find.text('Create with one security key');
+    await tester.ensureVisible(create);
+    await tester.tap(create);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Verify 1 of 2'), findsOneWidget);
+    expect(approved, isNull);
+    await tester.tap(find.text('Cancel setup'));
+    await tester.pumpAndSettle();
+    expect(approved, isFalse);
+    expect(find.textContaining('Verification was cancelled'), findsOneWidget);
   });
+
+  testWidgets(
+    'Native setup waits for each verification and optional recovery',
+    (tester) async {
+      var approvals = 0;
+      await tester.pumpWidget(
+        VaultApp(
+          root: p.absolute('private', 'vault'),
+          runtimeConfig: true,
+          transport: (_, request, {SetupConfirmation? confirmSetup}) async {
+            if (request['op'] == 'init') {
+              expect(request['hardware'], 'passkey-with-recovery');
+              for (final step in [
+                'verify-backup',
+                'verify-backup',
+                'register-primary',
+                'verify-primary',
+                'verify-primary',
+                'verify-primary',
+              ]) {
+                expect(await confirmSetup!(step), isTrue);
+                approvals++;
+              }
+              return {'ok': true, 'secret': 'a' * 64};
+            }
+            return {
+              'ok': true,
+              'hardware_available': true,
+              'enrollment_available': true,
+              'passkey_available': true,
+              'drive_available': false,
+              'google_configured': false,
+            };
+          },
+        ),
+      );
+      Future<void> tap(String text) async {
+        final button = find.text(text);
+        await tester.ensureVisible(button);
+        await tester.pumpAndSettle();
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+      }
+
+      await tester.pumpAndSettle();
+      await tap('New vault');
+      expect(
+        find.textContaining('select Verify before each'),
+        defaultTargetPlatform == TargetPlatform.linux
+            ? findsNothing
+            : findsOneWidget,
+      );
+      await tap('Set up two keys now');
+      await tap('Add an offline recovery key');
+      await tap('Create with two passkeys');
+      expect(approvals, 0);
+      expect(find.textContaining('backup key is registered'), findsOneWidget);
+      await tap('Verify');
+      await tap('Verify');
+      expect(approvals, 2);
+      await tap('Register primary key');
+      expect(find.textContaining('Verify 1 of 3'), findsOneWidget);
+      await tap('Verify');
+      await tap('Verify');
+      expect(find.textContaining('Verify 3 of 3'), findsOneWidget);
+      expect(approvals, 5);
+      await tap('Verify');
+      expect(approvals, 6);
+      expect(find.text('Cancel setup'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: TargetPlatformVariant.all(),
+  );
 
   testWidgets('shared capabilities control hardware without settings', (
     tester,

@@ -58,7 +58,8 @@ fn client(
         windows,
         target_os = "linux",
         target_os = "macos",
-        all(feature = "ctap2", any(target_os = "ios", target_os = "android"))
+        target_os = "ios",
+        target_os = "android"
     )))]
     if provider.is_none() {
         return vault_core::client::dispatch_guarded(root, input, None, None, check);
@@ -112,6 +113,7 @@ fn client(
     let mut direct = ctap2::Direct::new(&mut select);
     #[cfg(all(target_os = "linux", feature = "ctap2"))]
     if ctap2::desktop::available() {
+        direct.setup = prompt::SetupPrompts::new(provider.as_ref(), generation);
         host.direct = Some(&mut direct);
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -134,10 +136,11 @@ fn client(
     let mut direct = ctap2::Direct::new(&mut select);
     #[cfg(all(feature = "ctap2", any(target_os = "android", target_os = "ios")))]
     if nfc::available() {
+        direct.setup = prompt::SetupPrompts::new(provider.as_ref(), generation);
         host.direct = Some(&mut direct);
     }
     #[cfg(windows)]
-    if let Some(ref provider) = provider {
+    if let Some(provider) = provider.as_ref().filter(|provider| !provider.rp.is_empty()) {
         let mut picker = prf::WindowsAuth::passkey();
         picker.setup_prompts(provider, generation);
         let passkeys = host.direct.is_some().then_some((
@@ -148,7 +151,7 @@ fn client(
             root, input, host, &base, check, ac, passkeys,
         );
     }
-    if let Some(provider) = provider {
+    if let Some(provider) = provider.as_ref().filter(|provider| !provider.rp.is_empty()) {
         let mut exchange = |method: &str, options: &str| {
             check()?;
             let reply = provider.exchange(method, options, generation)?;
@@ -156,6 +159,11 @@ fn client(
             Ok(reply)
         };
         let mut adapter = passkey::Passkey::new(&provider.rp, &provider.origin, &mut exchange);
+        // The Linux browser already waits for a click on every WebAuthn operation.
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            adapter.setup = prompt::SetupPrompts::new(Some(provider), generation);
+        }
         vault_core::client::dispatch_with_passkeys(
             root,
             input,

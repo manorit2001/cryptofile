@@ -348,6 +348,11 @@ extension _Onboarding on _HomeState {
           if (defaultTargetPlatform == TargetPlatform.windows)
             const Text(
               'After registration, select Verify before each Windows prompt. Each key needs two checks. Offline recovery adds one more.',
+            )
+          else if (widget.transport is SetupTransport &&
+              !(defaultTargetPlatform == TargetPlatform.linux && passkeys))
+            const Text(
+              'After registration, select Verify before each prompt. Each key needs two checks. Offline recovery adds one more.',
             ),
           FilledButton(
             onPressed: () => withLocation((token) async {

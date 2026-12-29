@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 type Notify = extern "C" fn(u64, *mut c_char);
 type Reply = Zeroizing<String>;
 static NEXT: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+pub(crate) static TEST_PROMPT: Mutex<()> = Mutex::new(());
 static PENDING: Mutex<Option<(u64, mpsc::Sender<Reply>)>> = Mutex::new(None);
 #[derive(Clone)]
 pub(super) struct Provider {
@@ -71,6 +73,51 @@ impl Provider {
         response.map_err(|_| io::ErrorKind::Interrupted.into())
     }
 }
+#[derive(Default)]
+pub(crate) struct SetupPrompts {
+    listener: Option<(Provider, u64)>,
+    registered_backup: Option<bool>,
+}
+impl SetupPrompts {
+    #[cfg(any(
+        test,
+        all(not(windows), any(not(target_os = "linux"), feature = "ctap2"))
+    ))]
+    pub fn new(provider: Option<&Provider>, generation: u64) -> Self {
+        Self {
+            listener: provider.cloned().map(|provider| (provider, generation)),
+            registered_backup: None,
+        }
+    }
+    fn confirm(&self, step: &str) -> io::Result<()> {
+        if let Some((provider, generation)) = &self.listener {
+            let reply = provider.exchange("setup", step, *generation)?;
+            if reply.as_str() != "continue" || super::vault_generation() != *generation {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
+        Ok(())
+    }
+    pub fn before_registration(&self, backup: bool) -> io::Result<()> {
+        if self.registered_backup == Some(true) && !backup {
+            self.confirm("register-primary")?;
+        }
+        Ok(())
+    }
+    pub fn registered(&mut self, backup: bool, exclude: &[u8]) {
+        // Adding a backup later starts with an existing credential, unlike setup.
+        if exclude.is_empty() || self.registered_backup.is_some() {
+            self.registered_backup = Some(backup);
+        }
+    }
+    pub fn before_assertion(&self) -> io::Result<()> {
+        match self.registered_backup {
+            Some(true) => self.confirm("verify-backup"),
+            Some(false) => self.confirm("verify-primary"),
+            None => Ok(()),
+        }
+    }
+}
 /// # Safety
 /// Response must be null (cancel) or a live NUL-terminated UTF-8 string.
 #[no_mangle]
@@ -112,8 +159,8 @@ pub unsafe extern "C" fn vault_passkey_request(
     ) else {
         return std::ptr::null_mut();
     };
-    // A Windows direct-key build can send setup confirmations without a passkey RP.
-    if !(valid(rp, origin) || (cfg!(windows) && rp.is_empty() && origin.is_empty())) {
+    // Direct-key builds can send setup confirmations without a passkey RP.
+    if !(valid(rp, origin) || (rp.is_empty() && origin.is_empty())) {
         return std::ptr::null_mut();
     }
     super::request(
@@ -129,6 +176,54 @@ pub unsafe extern "C" fn vault_passkey_request(
 }
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
+    #[test]
+    fn setup_requires_current_confirmation_and_skips_later_enrollment() {
+        use super::*;
+
+        extern "C" fn notify(id: u64, message: *mut c_char) {
+            // SAFETY: exchange transfers ownership of the prompt to its listener.
+            let message = unsafe { CString::from_raw(message) };
+            std::thread::spawn(move || {
+                let reply = match message.as_bytes() {
+                    b"setup\nverify-backup" | b"setup\nregister-primary" => c"continue".as_ptr(),
+                    b"setup\nverify-primary" => {
+                        // SAFETY: the reply points to static data and belongs to an older prompt.
+                        unsafe { vault_passkey_reply(id - 1, c"continue".as_ptr()) };
+                        std::ptr::null()
+                    }
+                    _ => c"cancel".as_ptr(),
+                };
+                // SAFETY: the reply is null or points to a static C string.
+                unsafe { vault_passkey_reply(id, reply) };
+            });
+        }
+
+        let _guard = TEST_PROMPT.lock().unwrap_or_else(|err| err.into_inner());
+        let provider = Provider::mock(notify);
+        let mut setup = SetupPrompts::new(Some(&provider), 0);
+        setup.before_assertion().unwrap();
+        setup.before_registration(true).unwrap();
+        setup.registered(true, b"existing primary");
+        setup.before_assertion().unwrap(); // Later backup enrollment never asks for setup confirmation.
+        setup.registered(true, &[]);
+        assert_eq!(
+            setup.before_assertion().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+
+        let mut setup = SetupPrompts::new(Some(&provider), super::super::vault_generation());
+        setup.registered(true, &[]);
+        setup.before_assertion().unwrap();
+        setup.before_assertion().unwrap();
+        setup.before_registration(false).unwrap();
+        setup.registered(false, b"backup");
+        assert_eq!(
+            setup.before_assertion().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
     #[test]
     fn reject_untrusted_origins() {
         assert!(!super::valid("localhost", "http://localhost:8080.attacker"));

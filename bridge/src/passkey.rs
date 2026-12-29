@@ -155,6 +155,7 @@ pub(crate) struct Passkey<'a> {
     origin: &'a str,
     exchange: &'a mut dyn FnMut(&str, &str) -> io::Result<Zeroizing<String>>,
     public: Vec<u8>,
+    pub(crate) setup: crate::prompt::SetupPrompts,
 }
 impl<'a> Passkey<'a> {
     pub(crate) fn new(
@@ -167,6 +168,7 @@ impl<'a> Passkey<'a> {
             origin,
             exchange,
             public: Vec::new(),
+            setup: Default::default(),
         }
     }
     fn request(&mut self, method: &str, options: Value) -> io::Result<Value> {
@@ -217,6 +219,7 @@ impl Authenticator for Passkey<'_> {
             return Err(reject());
         }
         let mut challenge = [0; 32];
+        self.setup.before_registration(backup)?;
         let mut user = [0; 32];
         let rng = SystemRandom::new();
         rng.fill(&mut challenge).map_err(|_| reject())?;
@@ -269,6 +272,7 @@ impl Authenticator for Passkey<'_> {
             return Err(reject());
         }
         let public = registration_key(data, 55 + id.len(), false)?;
+        self.setup.registered(backup, exclude);
         Ok((id, public))
     }
     fn select(&mut self, public: &[u8]) -> io::Result<()> {
@@ -291,6 +295,7 @@ impl VerifiedPrf for Passkey<'_> {
         challenge: &[u8; 32],
     ) -> io::Result<Secret> {
         self.check_rp(rp)?;
+        self.setup.before_assertion()?;
         if id.is_empty() || id.len() > 1023 || self.public.len() != 65 {
             return Err(reject());
         }

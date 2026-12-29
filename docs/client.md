@@ -97,7 +97,8 @@ Copy-Item "$bin\vault_bridge.dll", "$bin\vault.exe" build\windows\x64\runner\Rel
 
 - When available, the system passkey picker is selected by default. Windows
   Security controls which providers appear. For two credentials, register
-  and verify the backup first, then the primary.
+  and verify the backup first, then the primary. Choose **Verify** before each
+  setup check. Linux browser passkeys use **Continue** in the browser.
   Unlock opens a hardware-backed session for routine vault operations; privileged
   actions such as key changes and Drive setup may require fresh hardware
   authorization. If selected, the independent recovery key must be saved offline
