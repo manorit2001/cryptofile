@@ -412,6 +412,7 @@ class DriveTest(unittest.TestCase):
             first, folder, last = [call.args[0] for call in send.call_args_list]
             self.assertEqual(json.loads(folder.data), {"name": "Cryptofile", "mimeType": "application/vnd.google-apps.folder",
                                                        "appProperties": {"cryptofileVault": vault}})
+            send.side_effect = [body, body]
             for req, parent, label in ((first, "a", name), (last, "folder", head)):
                 self.assertEqual(req.get_method(), "POST")
                 self.assertEqual(req.full_url, "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
@@ -419,12 +420,26 @@ class DriveTest(unittest.TestCase):
                 self.assertEqual(meta["parents"], [parent])
                 self.assertEqual(meta["name"], label)
                 self.assertIn(body, req.data)
-                self.assertEqual(self.vault("/drive/v3/files/" + meta["id"], "DELETE")[0], 400)
-            get.side_effect = [{"files": [], "nextPageToken": "more"}, {"files": [{"id": "a"}]}, {"ids": ["fresh"]}]
+                target = "/drive/v3/files/" + meta["id"]
+                self.assertEqual(self.vault(target + "?alt=media"), (200, body))
+                read, limit = send.call_args.args
+                self.assertEqual(read.get_method(), "GET")
+                self.assertEqual(read.full_url, "https://www.googleapis.com" + target + "?alt=media")
+                self.assertEqual(limit, app.OBJECT_LIMIT)
+                self.assertEqual(self.vault(target, "DELETE")[0], 400)
+            get.side_effect = [{"files": [], "nextPageToken": "more"}, {"files": [{"id": "a"}]}, {"ids": ["failed"]}]
             send.side_effect = [b'{"id":"wrong"}']
             self.assertEqual(upload(), 502)
             self.assertEqual(upload(), 502)
-            self.assertEqual(send.call_count, 4)
+            for file_id in ("failed", "wrong"):
+                self.assertEqual(self.vault("/drive/v3/files/" + file_id + "?alt=media")[0], 400)
+            get.side_effect = [{"files": [{"id": "a"}]}, {"ids": ["fresh"]}]
+            self.assertEqual(upload(), 502)
+            self.assertEqual(send.call_count, 6)
+            get.reset_mock()
+            with patch.object(app, "MEDIA_LIMIT", 2):
+                self.assertEqual(upload(), 502)
+            get.assert_not_called()
 
     def test_vault_rejections(self):
         about = "/drive/v3/about?fields=user(permissionId)"

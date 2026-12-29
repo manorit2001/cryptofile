@@ -114,6 +114,7 @@ def backup_metadata(item):
 VAULT_PREFIX = "/drive/vault"
 FILES = "/drive/v3/files"
 VAULT_ID = re.compile(r"[A-Za-z0-9_-]{1,2048}")
+MEDIA_LIMIT = 131072
 OBJECT_LIMIT = 4 * 1024 * 1024 + 54
 MAILBOX_LIMIT = 96 * 1024
 OBJECT_PATH = re.compile(VAULT_PREFIX + r"/objects/([a-f0-9]{32})/((?:cf-head-v1-[a-f0-9]{64}-)?[a-f0-9]{64})")
@@ -188,7 +189,7 @@ def vault_request(session, target, method, body, content_type):
             if limit == OBJECT_LIMIT and not re.fullmatch(r"(?:cf-head-v1-[a-f0-9]{64}-)?[a-f0-9]{64}", item["name"]):
                 continue
             if limit:
-                if len(media) >= 131072 and item["id"] not in media:
+                if len(media) >= MEDIA_LIMIT and item["id"] not in media:
                     raise ValueError()
                 media[item["id"]] = limit
             visible.append(item)
@@ -222,6 +223,9 @@ def vault_request(session, target, method, body, content_type):
 
 
 def upload_object(session, vault, name, body):
+    media = session.setdefault("vault_media", {})
+    if len(media) >= MEDIA_LIMIT:
+        raise ValueError()
     base = "https://www.googleapis.com"
     token = session["token"]
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
@@ -248,6 +252,8 @@ def upload_object(session, vault, name, body):
     ids = generated["ids"]
     if "error" in generated or not isinstance(ids, list) or len(ids) != 1 or not VAULT_ID.fullmatch(ids[0]):
         raise ValueError()
+    if ids[0] in media or ids[0] in session["vault_owned"] or ids[0] in session["vault_pending"]:
+        raise ValueError()
     metadata = json.dumps({"id": ids[0], "name": name, "parents": [parent]}).encode()
     boundary = "cf-" + secrets.token_hex(16)
     marker = b"--" + boundary.encode()
@@ -260,6 +266,7 @@ def upload_object(session, vault, name, body):
     result = json.loads(drive_bytes(Request(url, data=data, headers=headers), 65536))
     if "error" in result or result["id"] != ids[0]:
         raise ValueError()
+    media[ids[0]] = OBJECT_LIMIT
     return {"id": ids[0]}
 
 
