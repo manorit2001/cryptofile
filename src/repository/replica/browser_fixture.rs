@@ -15,22 +15,52 @@ use serde_json::json;
 struct Passkey {
     id: [u8; 32],
     public: Vec<u8>,
+    doc: ring::pkcs8::Document,
     prf: Secret,
     salt: Option<[u8; 32]>,
 }
 
-impl Authenticator for Passkey {
+impl Passkey {
+    fn credential(&self) -> serde_json::Value {
+        json!({"id": B64.encode(self.id), "pkcs8": B64.encode(self.doc.as_ref()),
+            "prf": B64.encode(*self.prf), "salt": B64.encode(self.salt.unwrap())})
+    }
+}
+
+#[derive(Default)]
+struct Provider {
+    keys: Vec<Passkey>,
+    selected: usize,
+}
+
+impl Authenticator for Provider {
     fn register(&mut self, rp: &str, exclude: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
         assert_eq!(rp, "localhost");
-        assert!(exclude.is_empty());
-        Ok((self.id.to_vec(), self.public.clone()))
+        assert_eq!(exclude, self.keys.first().map_or(&[][..], |key| &key.id));
+        let rng = SystemRandom::new();
+        let alg = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let doc = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(alg, doc.as_ref(), &rng).unwrap();
+        self.keys.push(Passkey {
+            doc,
+            id: random()?,
+            public: key.public_key().as_ref().to_vec(),
+            prf: Secret::new(random()?),
+            salt: None,
+        });
+        let key = self.keys.last().unwrap();
+        Ok((key.id.to_vec(), key.public.clone()))
     }
     fn select(&mut self, public: &[u8]) -> io::Result<()> {
-        assert_eq!(public, self.public);
+        self.selected = self
+            .keys
+            .iter()
+            .position(|key| key.public == public)
+            .unwrap();
         Ok(())
     }
 }
-impl VerifiedPrf for Passkey {
+impl VerifiedPrf for Provider {
     fn mode(&self) -> PrfMode {
         PrfMode::Passkey
     }
@@ -42,37 +72,63 @@ impl VerifiedPrf for Passkey {
         _: &[u8; 32],
     ) -> io::Result<Secret> {
         assert_eq!(rp, "localhost");
-        assert_eq!(id, self.id);
-        assert_eq!(self.salt.get_or_insert(*salt), salt);
-        Ok(self.prf.clone())
+        let key = &mut self.keys[self.selected];
+        assert_eq!(id, key.id);
+        assert_eq!(key.salt.get_or_insert(*salt), salt);
+        Ok(key.prf.clone())
     }
+}
+
+fn backup_files(root: &Path) -> io::Result<BTreeMap<String, String>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                dirs.push(path);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/");
+                files.insert(relative, B64.encode(std::fs::read(path)?));
+            }
+        }
+    }
+    Ok(files)
 }
 
 #[test]
 #[ignore = "set CF_BROWSER_FIXTURE to a new JSON path for browser E2E tests"]
 fn generate() -> io::Result<()> {
     let path = std::env::var_os("CF_BROWSER_FIXTURE").expect("set CF_BROWSER_FIXTURE");
-    let rng = SystemRandom::new();
-    let alg = &ECDSA_P256_SHA256_ASN1_SIGNING;
-    let doc = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
-    let key = EcdsaKeyPair::from_pkcs8(alg, doc.as_ref(), &rng).unwrap();
-    let mut provider = Passkey {
-        id: random()?,
-        public: key.public_key().as_ref().to_vec(),
-        prf: Secret::new(random()?),
-        salt: None,
-    };
+    let backup = std::env::var("CF_BROWSER_BACKUP").as_deref() == Ok("1");
+    let mut provider = Provider::default();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("vault");
     let pins = tmp.path().join("pins");
-    Repository::setup_hardware(&root, "localhost", &mut provider, false, true)?;
+    let recovery = Repository::setup_hardware(&root, "localhost", &mut provider, backup, !backup)?;
     Repository::initialize_checkpoint(&root, &pins)?;
     let repo =
         Repository::open_hardware(&root, "localhost", &mut provider, false)?.checked(&pins)?;
+    if backup {
+        let copy = tmp.path().join("copy");
+        repo.backup(&copy)?;
+        Repository::drill(&root, &copy, "localhost", &mut provider)?;
+        assert!(!repo.needs_drill()?);
+    }
     let name = "hello.txt";
     let content = "Hello from the native vault!\n";
     let head = repo.import(name, content.as_bytes())?;
     assert_eq!(repo.restore(head, name)?, content.as_bytes());
+    let backup_path = tmp.path().join("backup");
+    if backup {
+        repo.backup(&backup_path)?;
+    }
     let mut ids = repo.verify(head)?.into_iter().collect();
     let announcement = repo.seal_announcement(head, &ids)?;
     assert_eq!(repo.open_announcement(announcement)?, (head, ids.clone()));
@@ -109,15 +165,21 @@ fn generate() -> io::Result<()> {
         }
         updates.push(json!({"objects": data, "announcement": hex(digest), "content": text}));
     }
-    let fixture = json!({
+    let mut fixture = json!({
         "updates": updates,
         "header": B64.encode(&repo.header), "invitation": B64.encode(invitation),
         "vaultId": format!("{:032x}",u128::from_be_bytes(repo.vault)),
         "head": hex(head), "snapshots": [hex(head)], "announcement": hex(announcement),
         "objects": objects, "fileName": name, "content": content,
-        "credential": {"id": B64.encode(provider.id), "pkcs8": B64.encode(doc.as_ref()),
-            "prf": B64.encode(*provider.prf), "salt": B64.encode(provider.salt.unwrap())}
+        // Native setup registers the primary last in both modes.
+        "credential": provider.keys.last().unwrap().credential()
     });
+    if let Some(secret) = recovery {
+        fixture["backupFiles"] = json!(backup_files(&backup_path)?);
+        fixture["backupCredential"] = provider.keys[0].credential();
+        fixture["recovery"] = json!(hex(ObjectId(*secret)));
+        fixture["receipt"] = json!(B64.encode(std::fs::read(root.join(RECEIPT))?));
+    }
     serde_json::to_writer(File::create_new(path)?, &fixture)?;
     Ok(())
 }

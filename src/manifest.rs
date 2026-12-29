@@ -19,6 +19,19 @@ pub struct FileVersion {
     pub generation: u64,
 }
 
+pub(crate) const DRILL_CONTENT: &[u8] = b"Cryptofile offline recovery check v2";
+
+pub(crate) fn drill_probe(vault: [u8; 16], key: &[u8; 32]) -> (crate::keys::Secret, FileVersion) {
+    (
+        Zeroizing::new(blake3::derive_key("cryptofile recovery check v2", key)),
+        FileVersion {
+            vault_id: vault,
+            file_id: vault,
+            generation: 1,
+        },
+    )
+}
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid file manifest")
 }

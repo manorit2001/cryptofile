@@ -13,7 +13,8 @@ mod rotation;
 mod stream;
 mod sync;
 use crate::keys::{
-    random, Admin, HardwareHeader, Header, Secret, Slot, Token, VerifiedPrf, HEADER_LIMIT,
+    drill_payload, random, verify_drill, Admin, HardwareHeader, Header, Secret, Slot, Token,
+    VerifiedPrf, HEADER_LIMIT,
 };
 use crate::{publish, FileVersion, ObjectId, Store, MAX_CHUNK};
 use ed25519_dalek::{Signature, Signer, SigningKey};
@@ -43,7 +44,7 @@ pub trait Authenticator: VerifiedPrf {
     }
     fn select(&mut self, public: &[u8]) -> io::Result<()>;
 }
-const PROBE: &[u8] = b"Cryptofile offline recovery check v2";
+use crate::manifest::DRILL_CONTENT as PROBE;
 const RECEIPT: &str = "recovery-verified-v2";
 impl Token {
     fn second(
@@ -483,24 +484,7 @@ impl Repository {
         })
     }
     fn probe(&self) -> (Secret, FileVersion) {
-        (
-            Zeroizing::new(blake3::derive_key(
-                "cryptofile recovery check v2",
-                &*self.key,
-            )),
-            FileVersion {
-                vault_id: self.vault,
-                file_id: self.vault,
-                generation: 1,
-            },
-        )
-    }
-    fn receipt(&self) -> Vec<u8> {
-        [
-            &b"cryptofile verified backup v2\0"[..],
-            blake3::hash(&self.header).as_bytes(),
-        ]
-        .concat()
+        crate::manifest::drill_probe(self.vault, &self.key)
     }
     pub(crate) fn needs_backup_key(&self) -> io::Result<bool> {
         Ok(self.is_hardware() && HardwareHeader::decode(&self.header)?.backup.is_none())
@@ -519,16 +503,17 @@ impl Repository {
         if self.header_name != HARDWARE {
             return Ok(false);
         }
-        let mut sig = [0; 64];
+        let mut receipt = Vec::new();
         match File::open(self.store.0.join(RECEIPT)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Ok(mut file) => file.read_exact(&mut sig)?,
+            Ok(file) => file.take(65).read_to_end(&mut receipt)?,
             Err(e) => return Err(e),
-        }
-        self.signing
-            .verifying_key()
-            .verify_strict(&self.receipt(), &Signature::from_bytes(&sig))
-            .map_err(|_| invalid())?;
+        };
+        verify_drill(
+            self.signing.verifying_key().as_bytes(),
+            &self.header,
+            &receipt,
+        )?;
         Ok(false)
     }
     /// Verify a separate backup using its backup slot, never the live repository key.
@@ -557,7 +542,10 @@ impl Repository {
             backup.scrub()?;
             publish(
                 &root.join(RECEIPT),
-                &backup.signing.sign(&backup.receipt()).to_bytes(),
+                &backup
+                    .signing
+                    .sign(&drill_payload(&backup.header))
+                    .to_bytes(),
             )
         })()
         .inspect_err(|_| {

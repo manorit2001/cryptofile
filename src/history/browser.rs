@@ -1,4 +1,6 @@
 //! Verify staged ciphertext and prepare local revisions against a paired checkpoint.
+mod drill;
+pub(crate) use drill::BackupDrill;
 mod publication;
 mod sync;
 mod writer;
