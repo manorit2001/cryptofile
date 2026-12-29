@@ -218,9 +218,18 @@ impl Slot {
         Ok((&credential.id, &credential.salt))
     }
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn open_passkey(&self, header: &Header, prf: Secret) -> io::Result<Vault> {
-        self.unlock(header.state.admin, PRF, &prf)?
-            .open(header, header.state)
+    pub(crate) fn open_passkey(
+        &self,
+        header: &Header,
+        prf: Secret,
+        writer: bool,
+    ) -> io::Result<Vault> {
+        let admin = self.unlock(header.state.admin, PRF, &prf)?;
+        let mut vault = Vault::new(header.state, admin.vault_key(header, header.state)?);
+        if writer {
+            vault.writer = Some(signing(&admin.master));
+        }
+        Ok(vault)
     }
 
     pub(crate) fn prf_mode(&self) -> io::Result<PrfMode> {
@@ -519,6 +528,8 @@ pub struct Vault {
     state: VaultState,
     key: Option<Secret>,
     last: Instant,
+    #[cfg(target_arch = "wasm32")]
+    writer: Option<SigningKey>,
 }
 impl Vault {
     fn new(state: VaultState, key: Secret) -> Self {
@@ -526,10 +537,23 @@ impl Vault {
             state,
             key: Some(key),
             last: Instant::now(),
+            #[cfg(target_arch = "wasm32")]
+            writer: None,
         }
     }
     pub fn lock(&mut self) {
         self.key = None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.writer = None;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn writer(&mut self) -> io::Result<&SigningKey> {
+        self.active_key()?;
+        self.writer
+            .as_ref()
+            .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
     }
     fn key(&mut self, version: FileVersion) -> io::Result<&Key> {
         if version.vault_id != self.state.id {
