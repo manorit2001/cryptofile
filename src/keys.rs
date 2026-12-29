@@ -156,6 +156,21 @@ pub(crate) struct HardwareHeader {
     pub(crate) backup: Option<Token>,
     pub(crate) recovery: Option<Slot>,
 }
+pub(crate) fn drill_payload(header: &[u8]) -> Vec<u8> {
+    [
+        &b"cryptofile verified backup v2\0"[..],
+        blake3::hash(header).as_bytes(),
+    ]
+    .concat()
+}
+
+pub(crate) fn verify_drill(admin: &Key, header: &[u8], receipt: &[u8]) -> io::Result<()> {
+    let signature = Signature::from_slice(receipt).map_err(|_| invalid())?;
+    VerifyingKey::from_bytes(admin)
+        .and_then(|key| key.verify_strict(&drill_payload(header), &signature))
+        .map_err(|_| invalid())
+}
+
 impl HardwareHeader {
     pub(crate) fn prf_mode(&self) -> io::Result<PrfMode> {
         let mode = self.primary.slot.prf_mode()?;

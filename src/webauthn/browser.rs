@@ -1,6 +1,7 @@
 //! One-use browser assertions over a hardware header pinned during pairing.
 use super::{assertion_options, verify_assertion};
-use crate::keys::{random, HardwareHeader, PrfMode, Vault};
+use crate::history::browser::BackupDrill;
+use crate::keys::{random, verify_drill, HardwareHeader, PrfMode, Vault};
 use ed25519_dalek::SigningKey;
 use std::io;
 use wasm_bindgen::prelude::*;
@@ -23,6 +24,16 @@ fn expected_rp(origin: &str) -> Result<&'static str, JsError> {
         return Ok("localhost");
     }
     Err(failed())
+}
+
+#[wasm_bindgen]
+pub fn has_backup(header: &[u8]) -> Result<bool, JsError> {
+    Ok(HardwareHeader::decode(header)?.backup.is_some())
+}
+
+#[wasm_bindgen]
+pub fn has_recovery(header: &[u8]) -> Result<bool, JsError> {
+    Ok(HardwareHeader::decode(header)?.recovery.is_some())
 }
 
 #[wasm_bindgen]
@@ -80,13 +91,35 @@ impl PasskeyRequest {
         origin: &str,
         previous_counter: f64,
     ) -> Result<PasskeyRequest, JsError> {
+        Self::local_writer(header, origin, previous_counter, None)
+    }
+
+    /// Require native drill evidence before requesting the primary assertion.
+    pub fn begin_verified_writer(
+        header: &[u8],
+        origin: &str,
+        previous_counter: f64,
+        receipt: &[u8],
+        drill: BackupDrill,
+    ) -> Result<PasskeyRequest, JsError> {
+        drill.authorize(header)?;
+        Self::local_writer(header, origin, previous_counter, Some(receipt))
+    }
+
+    fn local_writer(
+        header: &[u8],
+        origin: &str,
+        previous_counter: f64,
+        receipt: Option<&[u8]>,
+    ) -> Result<PasskeyRequest, JsError> {
         if expected_rp(origin)? != "localhost" {
             return Err(failed());
         }
         let mut request = Self::begin(header, false, origin, previous_counter)?;
-        // Backup enrollment requires signed native drill evidence we cannot yet verify.
-        if request.header.backup.is_some() {
-            return Err(failed());
+        match (request.header.backup.is_some(), receipt) {
+            (false, None) => (),
+            (true, Some(sig)) => verify_drill(&request.header.header.state.admin, header, sig)?,
+            _ => return Err(failed()),
         }
         request.writer = true;
         Ok(request)
@@ -122,6 +155,7 @@ impl PasskeyRequest {
             identity: Default::default(),
             vault,
             counter,
+            backup: self.backup,
             header_hash: self.header_hash,
         })
     }
@@ -129,6 +163,7 @@ impl PasskeyRequest {
 
 #[wasm_bindgen]
 pub struct VaultSession {
+    pub(crate) backup: bool,
     pub(crate) identity: std::rc::Rc<()>,
     pub(crate) vault: Vault,
     counter: u32,
@@ -147,6 +182,7 @@ impl VaultSession {
         Self {
             vault,
             counter: 0,
+            backup: false,
             identity: Default::default(),
             header_hash: [0; 32],
         }
@@ -194,9 +230,14 @@ mod tests {
         }
     }
     fn header(public: &[u8], rp: &str, mode: PrfMode) -> Vec<u8> {
-        signed_header(public, rp, mode, false)
+        signed_header(public, rp, mode, false).0
     }
-    fn signed_header(public: &[u8], rp: &str, mode: PrfMode, backup: bool) -> Vec<u8> {
+    fn signed_header(
+        public: &[u8],
+        rp: &str,
+        mode: PrfMode,
+        backup: bool,
+    ) -> (Vec<u8>, SigningKey) {
         let mut provider = Fixture(mode);
         let slot = Admin::provision_prf(rp, vec![9], &mut provider).unwrap();
         let (header, signer) = slot
@@ -204,7 +245,7 @@ mod tests {
             .unwrap()
             .initialize()
             .unwrap();
-        HardwareHeader {
+        let bytes = HardwareHeader {
             header,
             backup: backup.then(|| Token {
                 slot: slot
@@ -221,7 +262,8 @@ mod tests {
             recovery: None,
         }
         .encode(&signer)
-        .unwrap()
+        .unwrap();
+        (bytes, signer)
     }
 
     fn reply(key: &EcdsaKeyPair, request: &PasskeyRequest, prf: u8) -> String {
@@ -229,7 +271,8 @@ mod tests {
         let rp = expected_rp(&request.origin).unwrap();
         let options: Value = serde_json::from_str(&request.options().unwrap()).unwrap();
         assert_eq!(options["rpId"], rp);
-        assert_eq!(options["allowCredentials"][0]["id"], "CQ");
+        let id = if request.backup { "Cg" } else { "CQ" };
+        assert_eq!(options["allowCredentials"][0]["id"], id);
         let client =
             json!({"type":"webauthn.get","origin":request.origin,"challenge":options["challenge"]})
                 .to_string();
@@ -241,7 +284,7 @@ mod tests {
                 &[&auth[..], super::super::hash(client.as_bytes()).as_ref()].concat(),
             )
             .unwrap();
-        json!({"type":"public-key", "rawId":"CQ", "id":"CQ",
+        json!({"type":"public-key", "rawId":id, "id":id,
                 "response":{"clientDataJSON": B64.encode(&client), "authenticatorData": B64.encode(auth), "signature": B64.encode(sig.as_ref())},
                 "clientExtensionResults":{"prf":{"results":{"first":B64.encode([prf;32])}}}}).to_string()
     }
@@ -255,9 +298,33 @@ mod tests {
         let key = EcdsaKeyPair::from_pkcs8(alg, doc.as_ref(), &rng).unwrap();
         let public = key.public_key().as_ref();
         let origin = "http://localhost:8765";
-        let paired = signed_header(public, "localhost", PrfMode::Passkey, true);
+        let (paired, signer) = signed_header(public, "localhost", PrfMode::Passkey, true);
         assert!(PasskeyRequest::begin_writer(&paired, origin, 6.0).is_err());
-        assert!(PasskeyRequest::begin(&paired, true, origin, 6.0).is_ok());
+        let backup = PasskeyRequest::begin(&paired, true, origin, 6.0).unwrap();
+        let response = reply(&key, &backup, 42);
+        let mut session = backup.finish(&response).unwrap();
+        assert!(session.backup);
+        assert!(session.writer().is_err());
+        use ed25519_dalek::Signer;
+        assert!(has_backup(&paired).unwrap());
+        assert!(!has_recovery(&paired).unwrap());
+        assert!(has_backup(&paired[1..]).is_err());
+        assert!(has_recovery(&paired[1..]).is_err());
+        let receipt = signer.sign(&crate::keys::drill_payload(&paired)).to_bytes();
+        let begin = |h: &[u8], sig: &[u8]| PasskeyRequest::local_writer(h, origin, 6.0, Some(sig));
+        assert!(begin(&paired, &receipt[..63]).is_err());
+        assert!(begin(&paired, &[&receipt[..], &[0]].concat()).is_err());
+        assert!(begin(&paired, &[0; 64]).is_err());
+        let mut changed = HardwareHeader::decode(&paired).unwrap();
+        changed.backup.as_mut().unwrap().public[1] ^= 1;
+        assert!(begin(&changed.encode(&signer).unwrap(), &receipt).is_err());
+        changed.backup = None;
+        let single = changed.encode(&signer).unwrap();
+        let single_receipt = signer.sign(&crate::keys::drill_payload(&single)).to_bytes();
+        assert!(begin(&single, &single_receipt).is_err());
+        let request = begin(&paired, &receipt).unwrap();
+        let response = reply(&key, &request, 42);
+        assert!(request.finish(&response).unwrap().writer().is_ok());
         let bytes = header(public, "localhost", PrfMode::Passkey);
         let read = PasskeyRequest::begin(&bytes, false, origin, 6.0).unwrap();
         let response = reply(&key, &read, 42);

@@ -1,7 +1,7 @@
 //! Signed v1 directory snapshots and complete history verification.
 pub(crate) mod announcement;
 #[cfg(target_arch = "wasm32")]
-mod browser;
+pub(crate) mod browser;
 pub(crate) mod edit;
 
 use crate::{FileVersion, ObjectId, ObjectStorage, Store};
