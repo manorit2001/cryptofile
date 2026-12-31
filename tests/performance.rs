@@ -15,6 +15,7 @@ fn disk_bytes(path: &std::path::Path) -> io::Result<u64> {
 }
 
 #[test]
+#[ignore = "run the release benchmark via the performance workflow"]
 fn synthetic_vault_operations() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("vault");

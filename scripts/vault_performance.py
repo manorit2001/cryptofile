@@ -21,8 +21,9 @@ def benchmark_binary(lines):
 def main():
     binary = benchmark_binary(Path(sys.argv[1]).read_text().splitlines())
     output = Path("performance.json").resolve()
+    output.unlink(missing_ok=True)
     start = time.monotonic()
-    subprocess.run([binary, "--exact", "synthetic_vault_operations", "--nocapture"],
+    subprocess.run([binary, "--ignored", "--exact", "synthetic_vault_operations", "--nocapture"],
                    env={**os.environ, "VAULT_PERFORMANCE_JSON": str(output)}, check=True)
     metrics = json.loads(output.read_text())
     metrics.update(wall_seconds=time.monotonic() - start,
