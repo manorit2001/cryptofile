@@ -1,0 +1,287 @@
+name: CryptoFile platform previews
+on:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: cargo build --release --workspace --locked
+      - name: Verify Linux OAuth client in release library
+        run: |
+          if [[ -n "$CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID" ]]; then
+            LC_ALL=C grep -aFq -- "$CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID" target/release/libvault_bridge.so
+          fi
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Check browser WebAuthn adapter
+        run: node --test client/test/passkeys.test.mjs
+      - name: Exercise Dart and both Rust transports
+        working-directory: client
+        run: |
+          flutter pub get --enforce-lockfile
+          dart format --output=none --set-exit-if-changed lib test integration_test test_driver
+          flutter analyze --no-pub
+          flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true --dart-define="VAULT_CLI=$GITHUB_WORKSPACE/target/release/vault" --dart-define="VAULT_LIBRARY=$GITHUB_WORKSPACE/target/release/libvault_bridge.so"
+      - name: Exercise two browser authenticators through Flutter and Rust
+        timeout-minutes: 6
+        run: |
+          cargo build --locked -p vault-bridge
+          node scripts/browser-e2e.mjs
+      - name: Run the Linux desktop app under Xvfb
+        timeout-minutes: 12
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libfido2-1 xvfb ninja-build
+          cargo build --locked -p vault-bridge --features ctap2
+          cd client
+          xvfb-run -a flutter test --no-pub -d linux integration_test/native_test.dart --dart-define="VAULT_LIBRARY=$GITHUB_WORKSPACE/target/debug/libvault_bridge.so"
+      - name: Package Linux preview with direct YubiKey support
+        working-directory: client
+        run: |
+          cargo build --manifest-path ../Cargo.toml --release --locked -p vault-bridge --features ctap2
+          flutter build linux --release --target-platform linux-x64 --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+          git diff --exit-code -- pubspec.lock
+          bundle="$RUNNER_TEMP/cryptofile"
+          mv build/linux/x64/release/bundle "$bundle"
+          install -m 0755 ../target/release/vault "$bundle/vault"
+          install -m 0644 ../target/release/libvault_bridge.so "$bundle/lib/libvault_bridge.so"
+          test -x "$bundle/cryptofile"
+          tar -czf "$RUNNER_TEMP/cryptofile-linux-x64.tar.gz" -C "$RUNNER_TEMP" cryptofile
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cryptofile-linux-x64-preview
+          path: ${{ runner.temp }}/cryptofile-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+  windows:
+    runs-on: windows-2022
+    env:
+      CRYPTOFILE_PASSKEY_RP: ${{ vars.CRYPTOFILE_PASSKEY_RP }}
+      CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build with Windows WebAuthn
+        run: cargo build --release --workspace --locked
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$env:RUNNER_TEMP\flutter"
+          "$env:RUNNER_TEMP\flutter\bin" >> $env:GITHUB_PATH
+      - name: Test Windows CLI and FFI
+        working-directory: client
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin = "$env:GITHUB_WORKSPACE\target\release"
+          flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true "--dart-define=VAULT_CLI=$bin\vault.exe" "--dart-define=VAULT_LIBRARY=$bin\vault_bridge.dll"
+      - name: Run the Windows desktop app against the release DLL
+        working-directory: client
+        timeout-minutes: 12
+        run: flutter test --no-pub -d windows integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example "--dart-define=VAULT_LIBRARY=$env:GITHUB_WORKSPACE\target\release\vault_bridge.dll"
+      - name: Build portable Windows preview
+        working-directory: client
+        run: |
+          flutter build windows --release "--dart-define=CRYPTOFILE_PASSKEY_RP=$env:CRYPTOFILE_PASSKEY_RP"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git diff --exit-code -- pubspec.lock
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($file in 'vault_bridge.dll','vault.exe') {
+            Copy-Item "..\target\release\$file" build\windows\x64\runner\Release
+          }
+      - name: Test extracted Windows archive
+        working-directory: client
+        run: |
+          $archive = "$env:RUNNER_TEMP\cryptofile.zip"
+          $dir = "$env:RUNNER_TEMP\extracted preview"
+          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath $archive
+          Expand-Archive -Path $archive -DestinationPath $dir
+          foreach ($file in 'cryptofile.exe','flutter_windows.dll','vault.exe','vault_bridge.dll','data\app.so','data\icudtl.dat','data\flutter_assets\AssetManifest.bin') {
+            if ((Get-Item "$dir\$file" -ErrorAction Stop).Length -eq 0) { throw "Empty staged file: $file" }
+          }
+          if ($env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID) {
+            $dll = [System.IO.File]::ReadAllBytes("$dir\vault_bridge.dll")
+            if (-not [System.Text.Encoding]::ASCII.GetString($dll).Contains($env:CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID)) { throw 'OAuth client ID missing from staged DLL' }
+          }
+          & ..\.github\scripts\check-windows.ps1 -Directory $dir
+          flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true "--dart-define=VAULT_CLI=$dir\vault.exe" "--dart-define=VAULT_LIBRARY=$dir\vault_bridge.dll"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: cryptofile-windows-x64
+          # upload-artifact creates the download ZIP itself.
+          path: ${{ runner.temp }}/extracted preview/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Flutter and fetch locked Rust dependencies
+        run: |
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          cargo fetch --locked
+      - name: Fetch locked Flutter dependencies
+        working-directory: client
+        run: flutter pub get --enforce-lockfile
+      - name: Build ARM64 debug APK
+        run: |
+          rustup target add aarch64-linux-android
+          ndk=28.2.13676358
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk"
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk" sh scripts/android.sh arm64-v8a
+          cd client
+          flutter build apk --debug --no-pub --target-platform=android-arm64 --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: cryptofile-android-arm64-debug
+          path: client/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  apple:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Prepare unsigned device build
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+          cargo fetch --locked
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Compile and link iOS NFC and passkeys
+        working-directory: client
+        env:
+          CRYPTOFILE_GOOGLE_IOS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_IOS_CLIENT_ID }}
+        run: |
+          id="$CRYPTOFILE_GOOGLE_IOS_CLIENT_ID"
+          if [[ -n $id && ! $id =~ ^[0-9]+-[A-Za-z0-9-]+\.apps\.googleusercontent\.com$ ]]; then
+            echo 'Invalid publisher iOS OAuth client ID' >&2
+            exit 1
+          fi
+          flutter pub get --enforce-lockfile
+          flutter build ios --release --config-only --no-codesign --no-pub --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+          xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            "CRYPTOFILE_GOOGLE_IOS_CLIENT_ID=$id" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app/Runner"
+          if [[ -n $id ]]; then LC_ALL=C grep -aFq -- "$id" "$app"; fi
+          nm -gU "$app" | grep '_vault_request_at$'
+          nm -gU "$app" | grep '_vault_passkey_request$'
+      - name: Archive unsigned iOS device build
+        run: ditto -c -k --keepParent "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app" "$RUNNER_TEMP/ios-unsigned.zip"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: cryptofile-ios-unsigned
+          path: ${{ runner.temp }}/ios-unsigned.zip
+          if-no-files-found: error
+          retention-days: 30
+      - name: Build macOS with AuthenticationServices
+        working-directory: client
+        env:
+          CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID }}
+        run: |
+          id="$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID"
+          if [[ -n $id && ! $id =~ ^[A-Za-z0-9-]{1,128}\.apps\.googleusercontent\.com$ ]]; then
+            echo 'Invalid publisher macOS OAuth client ID' >&2
+            exit 1
+          fi
+          flutter build macos --release --no-pub --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+          if [[ -n "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" ]]; then
+            LC_ALL=C grep -aFq -- "$CRYPTOFILE_GOOGLE_MACOS_CLIENT_ID" build/macos/Build/Products/Release/cryptofile.app/Contents/MacOS/cryptofile
+          fi
+      - name: Archive the macOS preview with its framework symlinks
+        run: |
+          app=client/build/macos/Build/Products/Release/cryptofile.app
+          test -x "$app/Contents/MacOS/cryptofile"
+          ditto -c -k --keepParent --sequesterRsrc "$app" "$RUNNER_TEMP/cryptofile-macos.zip"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cryptofile-macos-preview
+          path: ${{ runner.temp }}/cryptofile-macos.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Package the local browser preview with the release WASM library
+        run: |
+          set -euo pipefail
+          mkdir downloads
+          rustup target add --toolchain stable wasm32-unknown-unknown
+          cargo +stable build --locked -p vault-core --lib --release --target wasm32-unknown-unknown
+          tool=wasm-bindgen-0.2.131-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/$tool.tar.gz" -o cli.tar.gz
+          echo '98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862  cli.tar.gz' | sha256sum -c -
+          tar -xzf cli.tar.gz "$tool/wasm-bindgen"
+          "$tool/wasm-bindgen" --target web --out-dir client/web/vault/pkg target/wasm32-unknown-unknown/release/vault_core.wasm
+          python3 -B - <<'PY'
+          from scripts.serve_pwa import STATIC_TYPES
+          from zipfile import ZipFile, ZIP_DEFLATED
+          with ZipFile('downloads/cryptofile-web-localhost.zip', 'w', ZIP_DEFLATED) as out:
+              for path in STATIC_TYPES:
+                  out.write('client/web' + path)
+              out.write('scripts/serve_pwa.py')
+              out.write('client/web/preview/README.md', 'README.md')
+          PY
+          unzip -q downloads/cryptofile-web-localhost.zip -d "$RUNNER_TEMP/browser"
+          cd "$RUNNER_TEMP/browser"
+          python3 -B scripts/serve_pwa.py &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --fail --retry 5 --retry-connrefused http://localhost:8787/preview/ -o /dev/null
+          curl --fail http://localhost:8787/vault/pkg/vault_core_bg.wasm -o served.wasm
+          node -e 'new WebAssembly.Module(require("fs").readFileSync("served.wasm"))'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: downloads/cryptofile-web-localhost.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+  preview:
+    needs: [linux, windows, android, apple, web]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    environment:
+      name: platform-previews
+      url: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts
+    steps:
+      - name: List preview downloads and SHA-256 digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo 'Test builds only. Android is debug, iOS requires signing, and macOS is not notarized.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'For web, extract and run `python3 scripts/serve_pwa.py`, then visit http://localhost:8787/preview/.' >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" |
+            jq -er --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" '
+              .artifacts | map(select(.expired == false)) |
+              if length != 6 then error("Expected six platform previews") else
+                sort_by(.name)[] | "- [\(.name)](\($url)/artifacts/\(.id)) `\(.digest)`"
+              end' >> "$GITHUB_STEP_SUMMARY"

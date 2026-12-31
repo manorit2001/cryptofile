@@ -49,3 +49,14 @@ Use the GitHub Actions environment settings for signing credentials. Configure
 [Drive authorization](oauth.md) separately. Each desktop build accepts its own
 Google Desktop client ID and matching secret. Without an ID, Drive is disabled.
 The iOS release requires its Google iOS client ID before the unsigned build.
+
+## Platform previews
+
+Each push to `master` also builds six test downloads in the
+[platform preview workflow](https://github.com/manorit2001/cryptofile/actions/workflows/platform-previews.yml).
+Open a successful run for download links and SHA-256 digests. Artifacts expire
+in 30 days. Use disposable data: Android is a debug APK, iOS needs signing,
+and the desktop builds lack publisher signing or notarization. For the local
+browser preview, extract the ZIP and run `python3 scripts/serve_pwa.py`, then
+open `http://localhost:8787/preview/`. The preview deployment is separate from
+the signed prerelease and does not grant signing access.
