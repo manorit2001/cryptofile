@@ -1,11 +1,16 @@
 name: Core checks
 on:
   push:
-    branches: ["**"]
+    branches-ignore: ["dependabot/**"]
+    paths-ignore: ["*.md", "docs/**"]
     tags: ["**"]
   pull_request:
+    paths-ignore: ["*.md", "docs/**"]
   workflow_dispatch:
   workflow_call:
+concurrency:
+  group: check-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'auto' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 permissions:
   contents: read
 jobs:
