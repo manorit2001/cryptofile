@@ -11,6 +11,12 @@ jobs:
     if: github.repository == 'manorit2001/cryptofile' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
     uses: ./.github/workflows/check.yml
 
+  inventory:
+    needs: checks
+    uses: ./.github/workflows/maintenance.yml
+    with:
+      inventory-only: true
+
   windows:
     needs: checks
     permissions:
@@ -166,7 +172,7 @@ jobs:
 
   publish:
     if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch'
-    needs: [windows, macos, linux, android, ios]
+    needs: [windows, macos, linux, android, ios, inventory]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -176,11 +182,12 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release
-          pattern: "@(signed-windows|signed-macos|signed-linux|cryptofile-android-arm64|cryptofile-ios)"
+          pattern: "@(source-sbom|signed-windows|signed-macos|signed-linux|cryptofile-android-arm64|cryptofile-ios)"
       - name: Stage signed packages and their checksums
         run: |
           set -euo pipefail
           assets=(
+            release/source-sbom/cryptofile-source.spdx.json
             release/signed-windows/cryptofile-windows-x64.zip
             release/signed-macos/cryptofile-macos-universal.zip
             release/signed-linux/cryptofile-linux-x64.tar.gz

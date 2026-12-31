@@ -7,8 +7,9 @@ request a signed prerelease, select **Run workflow** on the
 and choose the protected `master` branch. This reruns the core checks,
 builds and verifies the Windows x64,
 macOS, Linux x64, Android ARM64, and iOS packages, then publishes one GitHub
-prerelease tagged `master-<full commit SHA>`. The release includes the packages
-and `SHA256SUMS`. The workflow attests the packages and manifest before
+prerelease tagged `master-<full commit SHA>`. The release includes the packages,
+`cryptofile-source.spdx.json` and `SHA256SUMS`. The source inventory lists
+detected dependencies, not the exact contents of each binary. The workflow attests the packages and manifest before
 publication. From the directory containing all release downloads, verify:
 
 ```sh
