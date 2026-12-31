@@ -1,7 +1,7 @@
 # Signed releases from master
 
 The `android-release.yml` workflow handles both the standalone Android branch
-and the full release. Pushes to `master` run checks and build previews. To
+and the full release. Code pushes to `master` run checks and build previews. To
 request a signed prerelease, select **Run workflow** on the
 [signed release workflow](https://github.com/manorit2001/cryptofile/actions/workflows/android-release.yml)
 and choose the protected `master` branch. This reruns the core checks,
@@ -68,7 +68,7 @@ The iOS release requires its Google iOS client ID before the unsigned build.
 
 ## Platform previews
 
-Each push to `master` also builds six test downloads in the
+Each push to `master` except documentation-only changes builds six test downloads in the
 [platform preview workflow](https://github.com/manorit2001/cryptofile/actions/workflows/platform-previews.yml).
 Open a successful run for download links and SHA-256 digests. Artifacts expire
 in 30 days. Use disposable data: Android is a debug APK, iOS needs signing,

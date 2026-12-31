@@ -1,6 +1,7 @@
 name: CryptoFile platform previews
 on:
   push:
+    paths-ignore: ["*.md", "docs/**"]
     branches: [master]
 permissions:
   contents: read
@@ -294,7 +295,7 @@ jobs:
             end' artifacts.json > SHA256SUMS
           jq -r --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" '
             .artifacts[] | select(.expired == false) |
-            "- [\(.name)](\($url)/artifacts/\(.id)) `\(.digest)`"' artifacts.json >> "$GITHUB_STEP_SUMMARY"
+            "- [\(.name)](\($url)/artifacts/\(.id)) — \(.size_in_bytes) bytes `\(.digest)`"' artifacts.json >> "$GITHUB_STEP_SUMMARY"
       - name: Attest the six downloadable archives
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
