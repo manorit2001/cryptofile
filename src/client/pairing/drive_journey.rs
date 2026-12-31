@@ -89,19 +89,31 @@ fn enroll(device: &Path, drive: &Drive, key: &mut Key) -> io::Result<Value> {
     )
 }
 
+fn binary_file() -> Vec<u8> {
+    let mut bytes = vec![0xab; crate::MAX_CHUNK];
+    bytes.extend_from_slice(b"\x00unchanged\xff");
+    bytes
+}
+
 fn verify(device: &Path, state: &Value, memo: &[u8]) -> io::Result<()> {
     assert_eq!(state["needsBackupKey"], true);
     assert_eq!(state["hasRecoveryKey"], false);
     let head = &state["versions"][0];
     assert_eq!(head["head"], true);
-    for (name, bytes) in [("memo", memo), ("other", b"\x00unchanged\xff".as_slice())] {
-        let result = request(
-            device,
-            &mut Key(1),
-            json!({"op":"document","session":state["session"],"snapshot":head["snapshot"],"name":name}),
-        )?;
-        assert_eq!(result["data"], STANDARD.encode(bytes));
-    }
+    let result = request(
+        device,
+        &mut Key(1),
+        json!({"op":"document","session":state["session"],"snapshot":head["snapshot"],"name":"memo"}),
+    )?;
+    assert_eq!(result["data"], STANDARD.encode(memo));
+    let exports = tempfile::tempdir_in(device)?;
+    let path = exports.path().join("other.bin");
+    request(
+        device,
+        &mut Key(1),
+        json!({"op":"export","session":state["session"],"snapshot":head["snapshot"],"name":"other.bin","path":path}),
+    )?;
+    assert!(std::fs::read(path)? == binary_file());
     Ok(())
 }
 
@@ -119,16 +131,19 @@ fn primary_only_drive_round_trip_after_device_loss() -> io::Result<()> {
         &mut key,
         json!({"op":"init","hardware":"hardware-only","defer_backup":true}),
     )?;
-    for (name, bytes) in [
-        ("memo", b"original".as_slice()),
-        ("other", b"\x00unchanged\xff"),
-    ] {
-        request(
-            a,
-            &mut key,
-            json!({"op":"capture","hardware":"primary","name":name,"data":STANDARD.encode(bytes)}),
-        )?;
-    }
+    request(
+        a,
+        &mut key,
+        json!({"op":"capture","hardware":"primary","name":"memo","data":STANDARD.encode(b"original")}),
+    )?;
+    let source = a.join("other.bin");
+    std::fs::write(&source, binary_file())?;
+    request(
+        a,
+        &mut key,
+        json!({"op":"import","hardware":"primary","path":source}),
+    )?;
+    std::fs::remove_file(source)?;
     let drive = open(a)?.bind_offline_drive()?;
     assert_eq!(open(a)?.sync_fixture(&drive, None)?, ("current", 0));
     assert_eq!(
