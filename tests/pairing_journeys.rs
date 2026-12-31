@@ -641,7 +641,35 @@ fn first_use_rechecks_the_key_and_never_replaces_existing_data_or_trust() {
 }
 
 #[test]
-fn interrupted_publication_rolls_back_hard_links_and_trusted_pin() {
+fn publication_preserves_a_file_created_after_destination_setup() {
+    Journey::run(|j| {
+        let d = &j.receiver;
+        d.select()?;
+        let marker = d.root.join("header-v2");
+        let check = || {
+            if d.root.join("refs").exists() && !marker.exists() {
+                fs::File::create_new(&marker)?.write_all(b"existing header")?;
+            }
+            Ok(())
+        };
+        assert_eq!(
+            d.guarded(finish_request(), &mut Key::default(), check)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&marker)?, b"existing header");
+        assert_eq!(fs::read_dir(&d.root)?.count(), 1);
+        fs::remove_file(marker)?;
+        fs::remove_dir(&d.root)?;
+        d.unpublished()?;
+        d.select()?;
+        j.verify(d.finish()?)
+    });
+}
+
+#[test]
+fn interrupted_publication_rolls_back_files_and_trusted_pin() {
     Journey::run(|j| {
         let d = &j.receiver;
         for after_pin in [false, true] {
