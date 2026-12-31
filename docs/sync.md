@@ -57,6 +57,19 @@ if it hides a newer one, an older valid history can appear current. Existing
 checkpoints retain rollback protection. For an independent starting version,
 use the owner-assisted option below.
 
+If native **Open from Google Drive** stops, sign in to the same account, select the
+same vault and authenticate again at the same destination. Setup lists the
+inventory again and checks each saved ciphertext against its signed object ID.
+Only complete objects can be reused; an interrupted object starts over. A
+private `.cryptofile-resume-*` directory beside the destination can temporarily
+use up to another copy of the encrypted inventory. Setup prunes obsolete entries
+on retry and clears the cache before final verification and checkpoint creation,
+both best effort. If staging runs out of space, setup clears the cache, retries
+the write once and continues without caching. A failure after cleanup requires
+downloading the objects again. If you abandon
+setup, you can delete this directory while setup is stopped. This cache does
+not apply to owner-assisted pairing or single-snapshot recovery.
+
 #### Pair with another device
 
 1. On the unlocked owner device, finish two-way sync with one current version.

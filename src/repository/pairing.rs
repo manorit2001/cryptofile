@@ -164,7 +164,7 @@ impl Repository {
             Self::unlock_hardware_header(stage.path(), header.to_vec(), rp, adapter, false)?;
         check()?;
         let drive = drive.for_vault(&repo.vault);
-        drive.permission_id().map_err(sync_error)?;
+        let account = drive.permission_id().map_err(sync_error)?;
         let announcements = drive
             .announcements(&repo.announcement_prefix(), check)
             .map_err(sync_error)?;
@@ -199,14 +199,39 @@ impl Repository {
         if found.len() != wanted.len() {
             return Err(invalid());
         }
+        let mut cache = if pin.is_none() {
+            check()?;
+            Resume::open(stage.path(), root, &repo.vault, account).ok()
+        } else {
+            None
+        };
+        if let Some(cache) = &cache {
+            cache.prune(&wanted, check)?;
+        }
         for (&id, remote) in &found {
             check()?;
-            let bytes = drive.retrieve(id, remote).map_err(sync_error)?;
-            crate::publish_guarded(
-                &repo.store.path(id),
-                |f| std::io::Write::write_all(f, &bytes),
-                check,
-            )?;
+            let bytes = match cache.as_ref().and_then(|cache| cache.read(id).ok()) {
+                Some(bytes) => bytes,
+                None => {
+                    let bytes = drive.retrieve(id, remote).map_err(sync_error)?;
+                    if let Some(cache) = &cache {
+                        check()?;
+                        let _ = cache.save(id, &bytes);
+                    }
+                    bytes
+                }
+            };
+            Resume::stage(&mut cache, check, || {
+                crate::publish_guarded(
+                    &repo.store.path(id),
+                    |f| std::io::Write::write_all(f, &bytes),
+                    check,
+                )
+            })?;
+        }
+        // Leave room for history, queue and checkpoint writes.
+        if let Some(cache) = cache {
+            cache.clear(check)?;
         }
         repo.integrate(head, &wanted, check)?;
         if advertised.len() > 1 {
@@ -252,5 +277,206 @@ impl Repository {
     }
 }
 
+// A disposable sibling; only the fresh stage can reach checkpoint publication.
+struct Resume {
+    path: std::path::PathBuf,
+    scope: blake3::Hasher,
+    #[cfg(unix)]
+    dir: File,
+    #[cfg(windows)]
+    _guard: File,
+}
+
+impl Resume {
+    fn open(stage: &Path, root: &Path, vault: &[u8; 16], account: &str) -> io::Result<Self> {
+        let destination = blake3::hash(root.file_name().ok_or_else(invalid)?.as_encoded_bytes());
+        let path = stage
+            .parent()
+            .ok_or_else(invalid)?
+            .join(format!(".cryptofile-resume-{}", destination.to_hex()));
+        #[cfg(unix)]
+        let created =
+            std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&path);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&path);
+        if let Err(e) = created {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        #[cfg(unix)]
+        let dir = {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::os::unix::fs::MetadataExt;
+            let dir = File::from(open(
+                &path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            let meta = dir.metadata()?;
+            if meta.mode() & 0o077 != 0 || meta.uid() != stage.metadata()?.uid() {
+                return Err(invalid());
+            }
+            dir
+        };
+        #[cfg(windows)]
+        let guard = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            // Open the directory itself, denying rename/delete while using child paths.
+            let dir = File::options()
+                .read(true)
+                .share_mode(3)
+                .custom_flags(0x02000000 | 0x00200000)
+                .open(&path)?;
+            if !dir.metadata()?.is_dir() || dir.metadata()?.file_attributes() & 0x400 != 0 {
+                return Err(invalid());
+            }
+            dir
+        };
+        let mut scope = blake3::Hasher::new();
+        scope
+            .update(destination.as_bytes())
+            .update(vault)
+            .update(account.as_bytes());
+        Ok(Self {
+            path,
+            scope,
+            #[cfg(unix)]
+            dir,
+            #[cfg(windows)]
+            _guard: guard,
+        })
+    }
+
+    fn name(&self, id: ObjectId) -> String {
+        format!(
+            "{}.part",
+            self.scope.clone().update(&id.0).finalize().to_hex()
+        )
+    }
+
+    fn prune(
+        &self,
+        wanted: &BTreeSet<ObjectId>,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let keep: BTreeSet<_> = wanted.iter().map(|&id| self.name(id)).collect();
+        #[cfg(unix)]
+        let entries = rustix::fs::Dir::read_from(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().ok().map(str::to_owned));
+        #[cfg(not(unix))]
+        let entries = fs::read_dir(&self.path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok());
+        for name in entries {
+            check()?;
+            if name
+                .strip_suffix(".part")
+                .is_some_and(|s| parse_id(s).is_ok())
+                && !keep.contains(&name)
+            {
+                self.remove(&name);
+            }
+        }
+        Ok(())
+    }
+
+    fn clear(self, check: &impl Fn() -> io::Result<()>) -> io::Result<()> {
+        self.prune(&BTreeSet::new(), check)?;
+        #[cfg(windows)]
+        drop(self._guard);
+        let _ = fs::remove_dir(self.path);
+        Ok(())
+    }
+
+    fn stage(
+        cache: &mut Option<Self>,
+        check: &impl Fn() -> io::Result<()>,
+        write: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        match write() {
+            Err(e) if e.kind() == io::ErrorKind::StorageFull && cache.is_some() => {
+                cache.take().unwrap().clear(check)?;
+                check()?;
+                write()
+            }
+            result => result,
+        }
+    }
+
+    fn remove(&self, name: &str) {
+        #[cfg(unix)]
+        let _ = rustix::fs::unlinkat(&self.dir, name, rustix::fs::AtFlags::empty());
+        #[cfg(not(unix))]
+        let _ = fs::remove_file(self.path.join(name));
+    }
+
+    fn read(&self, id: ObjectId) -> io::Result<Vec<u8>> {
+        let name = self.name(id);
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{openat, Mode, OFlags};
+            use std::os::unix::fs::MetadataExt;
+            let file = File::from(openat(
+                &self.dir,
+                name.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            let meta = file.metadata()?;
+            if meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+                return Err(invalid());
+            }
+            file
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            let file = File::options()
+                .read(true)
+                .custom_flags(0x00200000)
+                .open(self.path.join(name))?;
+            if file.metadata()?.file_attributes() & 0x400 != 0 {
+                return Err(invalid());
+            }
+            file
+        };
+        if !file.metadata()?.is_file() {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(crate::MAX_OBJECT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        crate::sync::verify(id, &bytes).map_err(sync_error)?;
+        Ok(bytes)
+    }
+
+    fn save(&self, id: ObjectId, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let name = self.name(id);
+        self.remove(&name);
+        #[cfg(unix)]
+        let mut file = {
+            use rustix::fs::{openat, Mode, OFlags};
+            File::from(openat(
+                &self.dir,
+                name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )?)
+        };
+        #[cfg(not(unix))]
+        let mut file = File::create_new(self.path.join(&name))?;
+        file.write_all(bytes).inspect_err(|_| self.remove(&name))
+    }
+}
+
+#[cfg(test)]
+mod resume_tests;
 #[cfg(test)]
 mod tests;

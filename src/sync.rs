@@ -47,7 +47,7 @@ impl From<ureq::Error> for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
-fn verify(id: ObjectId, bytes: &[u8]) -> Result<()> {
+pub(crate) fn verify(id: ObjectId, bytes: &[u8]) -> Result<()> {
     if !(HEADER + TAG..=LIMIT).contains(&bytes.len())
         || !bytes.starts_with(PREFIX)
         || blake3::hash(bytes).as_bytes() != &id.0
