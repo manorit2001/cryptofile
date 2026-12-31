@@ -1,0 +1,132 @@
+name: CryptoFile platform previews
+on:
+  push:
+    branches: [preview/artifacts-50a0178]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: platform-previews
+      url: https://github.com/manorit2001/cryptofile/actions/runs/${{ github.run_id }}#artifacts
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 50a01784152fe0e9c10403d7b35ce2f021919ed03b91199891375cc5e357f2ef
+          persist-credentials: false
+      - name: Verify native previews against the original CI digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir downloads
+          cd downloads
+          gh api repos/manorit2001/cryptofile/actions/artifacts/18176851778/zip > cryptofile-android-arm64-debug.zip
+          echo '9608180d61c724cc0b0813819b47eb52237e63bf845691ed74199c198b99228f  cryptofile-android-arm64-debug.zip' | sha256sum -c -
+          unzip -tq cryptofile-android-arm64-debug.zip
+          gh api repos/manorit2001/cryptofile/actions/artifacts/18177392770/zip > cryptofile-ios-unsigned.zip
+          echo 'b059eadf6f5e6a138392964e519fac9c7c97ce43b929c928d34426e2af91808e  cryptofile-ios-unsigned.zip' | sha256sum -c -
+          unzip -tq cryptofile-ios-unsigned.zip
+          gh api repos/manorit2001/cryptofile/actions/artifacts/18175413440/zip > cryptofile-linux-x64-preview.zip
+          echo 'fb3209f3410f0cffc7917e50ebd8070cffb781c7273b4107fad428dd6e47bf7c  cryptofile-linux-x64-preview.zip' | sha256sum -c -
+          unzip -tq cryptofile-linux-x64-preview.zip
+          gh api repos/manorit2001/cryptofile/actions/artifacts/18178757389/zip > cryptofile-macos-preview.zip
+          echo '9b151dde72fc628bfc4f5b221a777a77a74d3e323e5aa432f911c4871acb0b1c  cryptofile-macos-preview.zip' | sha256sum -c -
+          unzip -tq cryptofile-macos-preview.zip
+          gh api repos/manorit2001/cryptofile/actions/artifacts/18174884391/zip > cryptofile-windows-x64.zip
+          echo '80e14e24a57c29fc130327945d05f3ad8ba74efb738c6d4808c3b8915e896492  cryptofile-windows-x64.zip' | sha256sum -c -
+          unzip -tq cryptofile-windows-x64.zip
+      - name: Package the local browser preview with the release WASM library
+        run: |
+          set -euo pipefail
+          rustup target add --toolchain stable wasm32-unknown-unknown
+          cargo +stable build --locked -p vault-core --lib --release --target wasm32-unknown-unknown
+          tool=wasm-bindgen-0.2.131-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/$tool.tar.gz" -o cli.tar.gz
+          echo '98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862  cli.tar.gz' | sha256sum -c -
+          tar -xzf cli.tar.gz "$tool/wasm-bindgen"
+          "$tool/wasm-bindgen" --target web --out-dir client/web/vault/pkg target/wasm32-unknown-unknown/release/vault_core.wasm
+          python3 -B - <<'PY'
+          from scripts.serve_pwa import STATIC_TYPES
+          from zipfile import ZipFile, ZIP_DEFLATED
+          with ZipFile('downloads/cryptofile-web-localhost.zip', 'w', ZIP_DEFLATED) as out:
+              for path in STATIC_TYPES:
+                  out.write('client/web' + path)
+              out.write('scripts/serve_pwa.py')
+              out.write('client/web/preview/README.md', 'README.md')
+          PY
+          unzip -q downloads/cryptofile-web-localhost.zip -d "$RUNNER_TEMP/browser"
+          cd "$RUNNER_TEMP/browser"
+          python3 -B scripts/serve_pwa.py &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --fail --retry 5 --retry-connrefused http://localhost:8787/preview/ -o /dev/null
+          curl --fail http://localhost:8787/vault/pkg/vault_core_bg.wasm -o served.wasm
+          node -e 'new WebAssembly.Module(require("fs").readFileSync("served.wasm"))'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: android
+        with:
+          path: downloads/cryptofile-android-arm64-debug.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: ios
+        with:
+          path: downloads/cryptofile-ios-unsigned.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: linux
+        with:
+          path: downloads/cryptofile-linux-x64-preview.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: macos
+        with:
+          path: downloads/cryptofile-macos-preview.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: windows
+        with:
+          path: downloads/cryptofile-windows-x64.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: web
+        with:
+          path: downloads/cryptofile-web-localhost.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - name: List verified preview downloads
+        run: |
+          cd downloads
+          cat >> "$GITHUB_STEP_SUMMARY" <<'END'
+          ## CryptoFile previews — 50a0178
+          Test builds only. Use disposable data. These are not publisher-signed releases.
+          Native CI built eb12e41; only workflows and documentation changed through 50a0178.
+          Android is a debug APK. iOS requires signing. macOS is not notarized.
+          For web, extract and run `python3 scripts/serve_pwa.py` then visit http://localhost:8787/preview/.
+
+          - [cryptofile-android-arm64-debug.zip](${{ steps.android.outputs.artifact-url }})
+          - [cryptofile-ios-unsigned.zip](${{ steps.ios.outputs.artifact-url }})
+          - [cryptofile-linux-x64-preview.zip](${{ steps.linux.outputs.artifact-url }})
+          - [cryptofile-macos-preview.zip](${{ steps.macos.outputs.artifact-url }})
+          - [cryptofile-windows-x64.zip](${{ steps.windows.outputs.artifact-url }})
+          - [cryptofile-web-localhost.zip](${{ steps.web.outputs.artifact-url }})
+
+          ### SHA-256
+          ```
+          END
+          sha256sum *.zip >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
