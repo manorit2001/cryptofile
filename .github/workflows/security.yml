@@ -1,0 +1,67 @@
+name: Dependency security
+on:
+  pull_request:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Review dependency changes
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          warn-only: true
+      - name: Install verified scanners
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output cargo-deny.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          echo 'f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  cargo-deny.tar.gz' | sha256sum --check
+          tar -xzf cargo-deny.tar.gz
+          curl --fail --location --retry 3 --output osv-scanner https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64
+          echo '57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f  osv-scanner' | sha256sum --check
+          chmod +x osv-scanner
+      - name: Check Rust dependency policy
+        shell: bash
+        run: |
+          set -uo pipefail
+          "$RUNNER_TEMP/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" --workspace --locked --format json check advisories bans sources 2>&1 | tee "$RUNNER_TEMP/deny.jsonl"
+          statuses=("${PIPESTATUS[@]}")
+          if (( statuses[1] != 0 )); then exit "${statuses[1]}"; fi
+          status=${statuses[0]}
+          python3 - "$RUNNER_TEMP/deny.jsonl" "$status" <<'PY'
+          import json, sys
+          records = [json.loads(line) for line in open(sys.argv[1])]
+          summary = next((r['fields'] for r in records if r.get('type') == 'summary'), None)
+          errors = any(r.get('type') == 'log' and r.get('fields', {}).get('level') == 'ERROR' for r in records)
+          if summary is None or errors:
+              sys.exit('cargo-deny failed to complete; see log above')
+          if int(sys.argv[2]):
+              if not any(summary.get(check, {}).get('errors', 0) for check in ('advisories', 'bans', 'sources')):
+                  sys.exit('cargo-deny failed without reporting policy findings')
+              print('::warning::cargo-deny reported dependency policy findings; see log above')
+          elif any(summary.get(check, {}).get('warnings', 0) for check in ('advisories', 'bans', 'sources')):
+              print('::warning::cargo-deny reported dependency policy warnings; see log above')
+          PY
+      - name: Scan Cargo and pub lockfiles
+        shell: bash
+        run: |
+          set +e
+          "$RUNNER_TEMP/osv-scanner" scan source --lockfile Cargo.lock --lockfile client/pubspec.lock
+          status=$?
+          set -e
+          case "$status" in
+            0) ;;
+            1) echo '::warning::OSV-Scanner reported vulnerabilities; see log above' ;;
+            *) echo "::error::OSV-Scanner failed with exit code $status"; exit "$status" ;;
+          esac
