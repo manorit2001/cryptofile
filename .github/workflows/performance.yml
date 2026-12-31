@@ -1,0 +1,40 @@
+name: Vault performance and compatibility
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vault-performance-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Record toolchain
+        run: |
+          rustc --version
+          cargo --version
+          node --version
+      # Existing Rust module and JS mock tests are supplementary, not integration coverage.
+      - name: Legacy integration and existing sync checks
+        run: |
+          cargo test --locked --release -p vault-core --lib repository::replica::tests
+          cargo test --locked --release -p vault-core --test portable --test performance_compatibility
+          node --test client/web/vault/sync.test.mjs
+      - name: Build benchmark once
+        run: cargo test --locked --release -p vault-core --test performance --no-run --message-format=json > performance-build.jsonl
+      - name: Measure synthetic vault operations
+        run: python3 -B scripts/vault_performance.py performance-build.jsonl
+      - name: Archive informational metrics
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: vault-performance-${{ github.run_id }}
+          path: performance.json
+          if-no-files-found: error
+          retention-days: 90
