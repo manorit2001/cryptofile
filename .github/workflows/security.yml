@@ -34,8 +34,9 @@ jobs:
       - name: Check Rust dependency policy
         shell: bash
         run: |
+          set +e
           set -uo pipefail
-          "$RUNNER_TEMP/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" --workspace --locked --format json check advisories bans sources 2>&1 | tee "$RUNNER_TEMP/deny.jsonl"
+          "$RUNNER_TEMP/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" --workspace --locked --format json check --hide-inclusion-graph advisories bans licenses sources 2>&1 | tee "$RUNNER_TEMP/deny.jsonl"
           statuses=("${PIPESTATUS[@]}")
           if (( statuses[1] != 0 )); then exit "${statuses[1]}"; fi
           status=${statuses[0]}
@@ -47,10 +48,10 @@ jobs:
           if summary is None or errors:
               sys.exit('cargo-deny failed to complete; see log above')
           if int(sys.argv[2]):
-              if not any(summary.get(check, {}).get('errors', 0) for check in ('advisories', 'bans', 'sources')):
+              if not any(summary.get(check, {}).get('errors', 0) for check in ('advisories', 'bans', 'licenses', 'sources')):
                   sys.exit('cargo-deny failed without reporting policy findings')
               print('::warning::cargo-deny reported dependency policy findings; see log above')
-          elif any(summary.get(check, {}).get('warnings', 0) for check in ('advisories', 'bans', 'sources')):
+          elif any(summary.get(check, {}).get('warnings', 0) for check in ('advisories', 'bans', 'licenses', 'sources')):
               print('::warning::cargo-deny reported dependency policy warnings; see log above')
           PY
       - name: Scan Cargo and pub lockfiles
