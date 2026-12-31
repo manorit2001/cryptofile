@@ -1,73 +1,71 @@
-# Cryptofile — vault-core
+# CryptoFile
 
-See [PLAN.md](PLAN.md) for the full design, release gates and next task.
+CryptoFile is a local-first encrypted file vault. Keep files on your device,
+use a compatible security key or passkey to unlock them, and optionally sync
+an encrypted copy through Google Drive. The native clients and browser preview
+share a Rust vault engine.
 
-Experimental local-first vault with a Rust core, offline recovery CLI and Flutter
-client. **Use synthetic data only.** Formats may change. Physical verification of the Windows security-key flow,
-live Google authorization and independent security review are outstanding.
+**Pre-release · Use disposable data only.** The format may change. Keep your
+original files and an independent backup. Live cross-platform Drive access,
+physical YubiKey interoperability and independent security review are still
+open release gates.
 
-- [Windows workflow audit and current gates](docs/windows-workflow-audit.md)
-- [Build and exercise the Flutter client](docs/client.md)
-- [Create, back up and restore a repository](docs/recovery.md)
-- [Keys and pairing](docs/keys.md) · [Drive transport](docs/sync.md) · [Parity](docs/redundancy.md)
+## Try a preview
 
-## Develop
+1. Choose a successful [platform preview run](https://github.com/manorit2001/cryptofile/actions/workflows/platform-previews.yml)
+   and download the archive for your platform. [Verify its provenance](docs/releases.md#verify-a-preview-download)
+   before extracting it.
+2. Follow the [client guide](docs/client.md) to create a test vault and add
+   a disposable file. Lock the vault, unlock it again, and check the file.
+3. For a sync trial, use a build with [Google authorization](docs/oauth.md)
+   configured. Sync the vault, then connect the same account on another device,
+   select the vault and unlock it with the enrolled primary credential.
+   Check that a locally saved copy reopens offline.
 
-Keep the checkout in a Linux home directory for WSL2 builds. Use a separate
-Windows checkout for native hardware integration. Use stable Rust with rustfmt
-and Clippy and a native C compiler.
+| Target | Preview limitations |
+| --- | --- |
+| Windows, Linux, macOS | Desktop test builds lack publisher signing or notarization. |
+| Android | ARM64 debug APK. |
+| iPhone and iPad | Unsigned build; installation requires Apple provisioning. |
+| Browser | [Local development server](docs/releases.md#platform-previews) only. Use disposable data. |
 
-    cargo fmt --check
-    cargo clippy --locked --all-targets -- -D warnings
-    cargo test --locked
+## What protects your files
 
-Keep Cargo.lock under review. For format changes add cross-version fixtures
-and document recovery implications before merging.
+- File contents, names and history are encrypted. Storage structure, sizes
+  and activity timing can remain visible. An unlocked, compromised device
+  can expose plaintext.
+- Drive access alone cannot unlock a vault. On a **new device**, first open
+  trusts Drive to show the latest complete history. An older valid history
+  can look current. Existing devices retain checkpoints to detect rollback.
+- A single primary credential supports local work and sync. A backup credential
+  and offline recovery are optional. After adding a second key, verify it
+  before editing or syncing. Losing the only unlock method can mean losing access.
+- Sync is not an independent backup. Rehearse [offline recovery](docs/recovery.md)
+  with test data before relying on a backup.
 
-## Chunk storage
+[Credentials](docs/keys.md) · [Drive sync](docs/sync.md) · [Redundancy](docs/redundancy.md) · [Storage format](docs/storage-v1.md)
 
-`Store::put` accepts byte slices up to 4 MiB and a caller-owned random 32-byte file key.
-It accepts no source file path, never traverses user folders and offers no
-update or delete method. Each write produces a fresh ciphertext object.
-Layout is ASCII vault-chunk-v1, 24 random nonce bytes, XChaCha20-Poly1305
-ciphertext and 16-byte tag. The prefix is authenticated as associated data.
-Object names are lowercase BLAKE3 hex digests over the entire encoded object.
-The caller must retain both key and expected ID. Sizes and timing remain visible.
+## Production readiness
 
-Use only an app-private local directory. File publication uses a same-directory
-temporary file and no-clobber persistence. This does not prevent deletion by the
-OS, malware, the account owner or a cloud provider. No protection against a
-hostile local filesystem or unlocked process compromise. No guaranteed memory
-erasure. Directory durability after power loss needs platform testing.
+The [release plan](PLAN.md) tracks acceptance criteria. Before recommending a
+release for real files, verify the same vault across supported devices with
+live authorization and physical keys, exercise interrupted sync, conflicts,
+offline recovery and storage failure, complete the security and dependency
+reviews, and verify signed distribution for each supported platform.
 
-## Single-file restore (experimental v1)
+[Assessment](docs/audit.md) · [Windows audit](docs/windows-workflow-audit.md) · [Dependency review](docs/dependency-review.md) · [Release process](docs/releases.md) · [Redacted diagnostics](docs/diagnostics.md)
 
-Path-based import and restore stream in 4 MiB chunks, bounded by the v1 manifest.
-The in-memory `Store::put_file` API writes up to 64 MiB in 4 MiB chunks, then stores an encrypted
-manifest in the same chunk envelope. The manifest key is derived from the
-random file key using `blake3::derive_key` with context `cryptofile file manifest v1`.
-Keep the returned manifest ID, expected `FileVersion` and file key separately
-in trusted storage. `Store::restore_file` authenticates and validates the
-manifest before reading chunks and returns the complete file in memory.
+## Contribute
 
-Manifest plaintext, in order (all integers little-endian):
+Read [AGENTS.md](AGENTS.md) for the integration and end-to-end test policy.
+Use stable Rust with rustfmt, Clippy and a native C compiler. For WSL2 use a
+Linux checkout; use a Windows checkout for native hardware tests.
 
-- ASCII `vault-file-v1`, 16-byte vault ID, 16-byte file ID, generation (u64),
-  total plaintext bytes (u64), chunk count (u32).
-- Zero to 16 ordered entries: raw 32-byte object ID and plaintext length (u32).
-  Only the last chunk can be short. Empty files have no entries.
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --locked -p vault-core --test '*'
+```
 
-Existing chunk objects are unchanged. A chunk alone carries no file identity
-or ordering. Interrupted writes can leave unreferenced objects. There is no
-persistent latest-version pointer: accepting an older ID and version from
-untrusted storage could silently restore old data.
-
-## Readiness
-
-See [the assessment](docs/audit.md) for local measurements and unresolved
-risks. The [phase checklist](PLAN.md) tracks the remaining release gates.
-No production deployment, automatic cleanup or real-data migration is supported.
-
-## Troubleshooting
-
-See [Local diagnostics](docs/diagnostics.md) for collecting a redacted report and interpreting Windows registration failures.
+See the [client guide](docs/client.md) for Flutter setup. Keep keys, tokens,
+real vaults and personal files out of commits, test fixtures and logs.

@@ -1,16 +1,25 @@
 # Cryptofile implementation and handoff plan
 
-Updated 2026-12-27 · manorit2001/cryptofile · master
+manorit2001/cryptofile · master
 
 ## Start here
 
-Goal: a local-first encrypted file vault for Android, iOS/iPadOS and Windows,
-with Linux and macOS desktop support planned. Google Drive is a redundant
-encrypted replica. Local access must survive loss of connectivity and loss of
-the Google account. Recovery must work without an app vendor or paid service.
+Goal: make the same encrypted vault usable across Android, iOS/iPadOS,
+Windows, Linux, macOS and the browser. Verify discovery through Google Drive,
+unlock with the enrolled YubiKey, efficient sync and offline access. Recovery
+must work without an app vendor or paid service. Browser writes are limited
+to local development pending production delivery and security review.
 
-**Prototype only. Use disposable data.** No independent security review or
-stable format. Keep keys, personal data and real vaults outside Git.
+**Pre-release. Use disposable data only.** The format is not stable and an
+independent security review is outstanding. Keep secrets and real vaults out of Git.
+
+### Acceptance and coverage
+
+Follow [AGENTS.md](AGENTS.md). Demonstrate each new behavior, bug fix and
+corner case with integration or end-to-end evidence. Only those suites count
+toward project coverage. Track uncovered journeys alongside line reports.
+An emulator, software credential or mock server cannot close a physical-key
+or live-service gate. Record the commit, platform and remaining limitations.
 
 | Phase | Implemented | Open gates |
 |---|---|---|
