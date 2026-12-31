@@ -283,6 +283,23 @@ mod browser_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Repository {
+        pub(crate) fn bind_offline_drive(&self) -> io::Result<Drive> {
+            Queue::open(&self.store, &self.key)?
+                .bind_account("fixture")
+                .map_err(sync_error)?;
+            Ok(Drive::offline().for_vault(&self.vault))
+        }
+
+        pub(crate) fn sync_fixture(
+            &self,
+            drive: &Drive,
+            reviewed: Option<ObjectId>,
+        ) -> io::Result<(&'static str, usize)> {
+            self.replication_pass(drive, reviewed, || Ok(()))
+        }
+    }
+
     #[derive(Default)]
     struct Hardware(u8);
     impl Authenticator for Hardware {

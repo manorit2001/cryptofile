@@ -1179,6 +1179,19 @@ mod tests {
         assert_eq!(body["parents"], serde_json::json!(["afolder"]));
     }
 
+    impl Drive {
+        pub(crate) fn discover_fixture(&self) -> Vec<String> {
+            // The offline object store has no folder metadata. Serve its vault marker locally.
+            let page = serde_json::json!({"files": [{"id":"fixture-folder",
+                "appProperties": {"cryptofileVault": self.vault.get().unwrap()}}]});
+            let (drive, server) = mock(vec![(200, "", page.to_string().into_bytes())]);
+            drive.permission_id().unwrap();
+            let ids = drive.vaults().unwrap();
+            server.join().unwrap();
+            ids
+        }
+    }
+
     #[test]
     fn vaults_list_only_valid_distinct_folder_markers() {
         let a = "01abcdef0123456789abcdef01234567";
