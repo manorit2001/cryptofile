@@ -60,3 +60,19 @@ and the desktop builds lack publisher signing or notarization. For the local
 browser preview, extract the ZIP and run `python3 scripts/serve_pwa.py`, then
 open `http://localhost:8787/preview/`. The preview deployment is separate from
 the signed prerelease and does not grant signing access.
+
+### Verify a preview download
+
+With a current GitHub CLI, verify the original ZIP before extracting it:
+
+```sh
+gh attestation verify cryptofile-windows-x64.zip \
+  --repo manorit2001/cryptofile \
+  --signer-workflow manorit2001/cryptofile/.github/workflows/platform-previews.yml \
+  --source-ref refs/heads/master
+```
+
+Substitute the ZIP for your platform. Add `--source-digest <full-commit-sha>`
+to pin a particular build. The attestation links the archive digest to this
+repository and workflow. It does not supply OS publisher trust or notarization.
+Archives built before this change have no preview attestation.
