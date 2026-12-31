@@ -325,6 +325,21 @@ fn guard(
         Ok(())
     }
 }
+// Selection and invitation expire, but a consumed grant may take longer to download.
+fn begin_transfer(
+    started: Instant,
+    epoch: u64,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<impl Fn() -> io::Result<()> + '_> {
+    guard(started, epoch, check)()?;
+    Ok(move || {
+        check()?;
+        if EPOCH.load(Ordering::SeqCst) != epoch {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    })
+}
 pub(super) fn finish(
     root: &Path,
     base: &Path,
@@ -334,37 +349,47 @@ pub(super) fn finish(
 ) -> io::Result<Repository> {
     let epoch = EPOCH.load(Ordering::SeqCst);
     let pair = take(root)?;
-    if let Step::Selected(header) = pair.step {
-        return Repository::accept_drive(
-            root,
-            base,
-            &header,
-            pair.drive,
-            rp,
-            adapter,
-            &guard(pair.started, epoch, check),
-        );
-    }
-    let Step::Ready(package) = pair.step else {
-        return Err(invalid());
-    };
-    guard(pair.started, epoch, check)()?;
-    if let Some(remote) = &pair.remote {
-        let _ = pair.drive.pairing_delete(remote);
-    }
-    // The invitation is consumed. Slow downloads still honor lock and cancellation.
-    Repository::accept_pairing(root, base, &package, pair.drive, rp, adapter, &|| {
-        check()?;
-        if EPOCH.load(Ordering::SeqCst) != epoch {
-            return Err(io::ErrorKind::Interrupted.into());
+    let active = begin_transfer(pair.started, epoch, check)?;
+    match pair.step {
+        Step::Selected(header) => {
+            Repository::accept_drive(root, base, &header, pair.drive, rp, adapter, &active)
         }
-        Ok(())
-    })
+        Step::Ready(package) => {
+            if let Some(remote) = &pair.remote {
+                let _ = pair.drive.pairing_delete(remote);
+            }
+            Repository::accept_pairing(root, base, &package, pair.drive, rp, adapter, &active)
+        }
+        _ => Err(invalid()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transfer_requires_fresh_selection_and_remains_revocable() -> io::Result<()> {
+        let _serial = CLIENT_STATE_TEST.lock().unwrap();
+        let epoch = EPOCH.load(Ordering::SeqCst);
+        let cancelled = std::cell::Cell::new(false);
+        let check = || {
+            if cancelled.get() {
+                Err(invalid())
+            } else {
+                Ok(())
+            }
+        };
+        assert!(begin_transfer(Instant::now() - TTL, epoch, &check).is_err());
+        let active = begin_transfer(Instant::now(), epoch, &check)?;
+        active()?;
+        cancelled.set(true);
+        assert!(active().is_err());
+        cancelled.set(false);
+        lock_session();
+        assert_eq!(active().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        Ok(())
+    }
+
     #[test]
     fn catalog_selection_is_bound_to_account_session_and_destination() -> io::Result<()> {
         let _serial = CLIENT_STATE_TEST.lock().unwrap();
