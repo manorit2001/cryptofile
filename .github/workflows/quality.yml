@@ -1,0 +1,58 @@
+name: Quality scans
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install verified scanners
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mkdir -p quality-bin
+          download() {
+            curl --fail --silent --show-error --location --retry 3 "$1" -o scanner.tar
+            echo "$2  scanner.tar" | sha256sum --check
+          }
+          download https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          tar -xzf scanner.tar -C quality-bin actionlint
+          download https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-unknown-linux-gnu.tar.gz 00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50
+          tar -xzf scanner.tar -C quality-bin zizmor
+          download https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+          tar -xJf scanner.tar -C quality-bin --strip-components=1 shellcheck-v0.12.0/shellcheck
+          download https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-x86_64-unknown-linux-gnu.tar.gz eb8f0373b712c82e328f85665d1db98ca3442c7e3a7bf6ba64bc9cbaaf94d5d5
+          tar -xzf scanner.tar -C quality-bin --strip-components=1 ruff-x86_64-unknown-linux-gnu/ruff
+          download https://github.com/bnjbvr/cargo-machete/releases/download/v0.10.1/cargo-machete-v0.10.1-x86_64-unknown-linux-musl.tar.gz 785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5
+          tar -xzf scanner.tar -C quality-bin --strip-components=1 cargo-machete-v0.10.1-x86_64-unknown-linux-musl/cargo-machete
+          echo "$RUNNER_TEMP/quality-bin" >> "$GITHUB_PATH"
+      - name: actionlint
+        continue-on-error: true
+        run: actionlint -color
+      - name: zizmor (offline)
+        continue-on-error: true
+        run: zizmor --offline --no-config --no-ignores .github/workflows
+      - name: ShellCheck
+        continue-on-error: true
+        run: git ls-files -z '*.sh' | xargs -0 -r shellcheck
+      - name: Ruff
+        continue-on-error: true
+        run: ruff check --isolated .
+      - name: cargo-machete
+        continue-on-error: true
+        run: cargo-machete --skip-target-dir
