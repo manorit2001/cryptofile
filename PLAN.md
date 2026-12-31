@@ -30,7 +30,10 @@ retains the full acceptance criteria.
     cargo clippy --workspace --locked --all-targets -- -D warnings
     cargo test --workspace --locked
 
-**Next acceptance gate: Windows hardware and recovery.** An approved app-owned
+**Next acceptance gate: [live cross-device Drive restore](docs/drive-drill.md).**
+Run the primary-only journey before the separate backup-key drill.
+
+**Windows hardware and recovery.** An approved app-owned
 RP ID, two distinct compatible tokens and permission to enroll disposable
 credentials are prerequisites. Validate the extracted build with both tokens,
 including reconnect, interrupted setup, cancellation and offline restore. The
