@@ -29,6 +29,12 @@ Get approval before changing trust assumptions, architecture or platform behavio
 
 ## Before merging
 
+Use a short-lived branch and open a pull request against `master`. Direct
+pushes are blocked. Keep the branch current with `master`, resolve review
+threads and wait for all required GitHub Actions checks on the latest revision.
+Use rebase merge for atomic series or squash for a single change. GitHub
+deletes merged head branches automatically. Never bypass the rules to publish.
+
 Run the affected integration suites and inspect CI for the exact commit.
 For Rust integration tests use `cargo test --locked -p vault-core --test '*'`.
 For the native app use `client/integration_test/` with its platform bridge;

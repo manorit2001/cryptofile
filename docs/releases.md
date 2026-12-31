@@ -1,7 +1,7 @@
 # Signed releases from master
 
 The `android-release.yml` workflow handles both the standalone Android branch
-and the full release. Code pushes to `master` run checks and build previews. To
+and the full release. Pull requests run checks. Merging code builds previews. To
 request a signed prerelease, select **Run workflow** on the
 [signed release workflow](https://github.com/manorit2001/cryptofile/actions/workflows/android-release.yml)
 and choose the protected `master` branch. This reruns the core checks,
@@ -30,7 +30,11 @@ release branches. A push starts CI immediately; environments that require
 reviewers wait for approval before using signing credentials. On `master`,
 Android signing waits for Windows, macOS, Linux and iOS to succeed so a
 failed platform cannot prompt an unnecessary Android approval. The master
-branch rules require linear history and block force-pushes and deletion.
+branch requires an up-to-date pull request, resolved review threads and
+passing Linux, Windows, macOS, Flutter, Android, iOS, quality and dependency
+jobs. Quality and dependency findings can still be advisory. The rules enforce
+linear history and block direct pushes, force-pushes and deletion. GitHub
+automatically deletes merged source branches.
 
 - **Windows:** Set `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
   `AZURE_SUBSCRIPTION_ID`, `AZURE_ARTIFACT_SIGNING_ENDPOINT`,
@@ -68,7 +72,7 @@ The iOS release requires its Google iOS client ID before the unsigned build.
 
 ## Platform previews
 
-Each push to `master` except documentation-only changes builds six test downloads in the
+Each merge to `master` except documentation-only changes builds six test downloads in the
 [platform preview workflow](https://github.com/manorit2001/cryptofile/actions/workflows/platform-previews.yml).
 Open a successful run for download links and SHA-256 digests. Artifacts expire
 in 30 days. Use disposable data: Android is a debug APK, iOS needs signing,
