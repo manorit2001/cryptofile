@@ -24,7 +24,11 @@ verification machine, keeping the original vault filenames.
    copying any vault files. Export both files to `from-b` and run
    `python3 scripts/drive_drill.py original inputs from-b`.
 4. On B use **Replace contents** on `original.txt` with `edited.txt`.
-   Reconnect Drive and sync until checked. Lock B and take it offline.
+   Reconnect Drive. One replacement out of two files triggers bulk review.
+   Check the change, verify the current version and start two-way sync.
+   Choose **Approve this version and sync all history** for that version only.
+   If ordinary sync pauses for review, unlock and complete these steps.
+   Sync until checked. Lock B and take it offline.
    Reconnect A, unlock and sync until the incoming change is visible. Export
    both files to `from-a`; run `python3 scripts/drive_drill.py edited inputs from-a`.
 5. Simulate loss by powering off both devices. Use a fresh installation on C

@@ -165,5 +165,13 @@ fn primary_only_drive_round_trip_after_device_loss() -> io::Result<()> {
     let restored = enroll(third.path(), &drive, &mut key)?;
     verify(third.path(), &restored, b"edited")?;
     lock_session();
+    drop(drive);
+    let reopened = request(
+        third.path(),
+        &mut key,
+        json!({"op":"unlock","hardware":"primary"}),
+    )?;
+    verify(third.path(), &reopened, b"edited")?;
+    lock_session();
     Ok(())
 }
