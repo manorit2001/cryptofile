@@ -217,10 +217,10 @@ impl Repository {
         Queue::open(&repo.store, &repo.key)?
             .seed_verified_downloads(&drive, found)
             .map_err(sync_error)?;
-        // Linking within one filesystem publishes without ever replacing an existing file.
+        // Android blocks hard links. Keep publication on the same filesystem and never replace a file.
         check()?;
         private_root(root)?;
-        let mut linked = Vec::new();
+        let mut published = Vec::new();
         let result = (|| {
             for (from, to) in [
                 (stage.path().to_path_buf(), root.to_path_buf()),
@@ -231,8 +231,20 @@ impl Repository {
                     let entry = entry?;
                     if entry.file_type()?.is_file() {
                         let destination = to.join(entry.file_name());
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        {
+                            use rustix::fs::{renameat_with, RenameFlags, CWD};
+                            renameat_with(
+                                CWD,
+                                entry.path(),
+                                CWD,
+                                &destination,
+                                RenameFlags::NOREPLACE,
+                            )?;
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
                         fs::hard_link(entry.path(), &destination)?;
-                        linked.push(destination);
+                        published.push(destination);
                     }
                 }
             }
@@ -242,7 +254,7 @@ impl Repository {
             repo.publish_paired_checkpoint(base, head, check)
         })();
         if result.is_err() {
-            for file in linked.into_iter().rev() {
+            for file in published.into_iter().rev() {
                 let _ = fs::remove_file(file);
             }
             let _ = fs::remove_dir(root.join("refs"));
