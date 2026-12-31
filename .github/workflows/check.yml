@@ -1,11 +1,8 @@
 name: Core checks
 on:
   push:
-    branches-ignore: ["dependabot/**"]
-    paths-ignore: ["*.md", "docs/**"]
-    tags: ["**"]
+    branches: [preview/windows-desktop]
   pull_request:
-    paths-ignore: ["*.md", "docs/**"]
   workflow_dispatch:
   workflow_call:
 concurrency:

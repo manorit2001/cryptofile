@@ -1,15 +1,13 @@
 name: Local PWA checks
 on:
-  push:
-    paths: &files
+  pull_request:
+    paths:
       - 'client/web/preview/**'
       - 'client/web/vault/**'
       - 'client/web/passkeys.mjs'
       - 'scripts/serve_pwa.py'
       - 'scripts/test_serve_pwa.py'
       - '.github/workflows/pwa.yml'
-  pull_request:
-    paths: *files
   workflow_dispatch:
 permissions:
   contents: read

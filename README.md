@@ -57,7 +57,8 @@ reviews, and verify signed distribution for each supported platform.
 
 ## Contribute
 
-Read [AGENTS.md](AGENTS.md) for the integration and end-to-end test policy.
+Open a pull request against `master`. See [AGENTS.md](AGENTS.md) for required
+checks and the integration and end-to-end test policy.
 Use stable Rust with rustfmt, Clippy and a native C compiler. For WSL2 use a
 Linux checkout; use a Windows checkout for native hardware tests.
 
