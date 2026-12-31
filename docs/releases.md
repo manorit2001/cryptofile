@@ -8,7 +8,18 @@ and choose the protected `master` branch. This reruns the core checks,
 builds and verifies the Windows x64,
 macOS, Linux x64, Android ARM64, and iOS packages, then publishes one GitHub
 prerelease tagged `master-<full commit SHA>`. The release includes the packages
-and `SHA256SUMS`. It stays unpublished if a required build, signature check,
+and `SHA256SUMS`. The workflow attests the packages and manifest before
+publication. From the directory containing all release downloads, verify:
+
+```sh
+gh attestation verify SHA256SUMS --repo manorit2001/cryptofile \
+  --signer-workflow manorit2001/cryptofile/.github/workflows/android-release.yml \
+  --source-ref refs/heads/master --source-digest <full-commit-sha>
+sha256sum -c SHA256SUMS
+```
+
+Replace `<full-commit-sha>` with the commit from the release tag. The release
+stays unpublished if a required build, signature check,
 notarization, or approval is missing. A rerun can finish a draft for the same
 commit without replacing an already published release.
 
