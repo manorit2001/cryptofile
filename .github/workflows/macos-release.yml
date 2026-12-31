@@ -57,7 +57,7 @@ jobs:
           flutter build macos --release --no-pub ${options[@]+"${options[@]}"}
           app=build/macos/Build/Products/Release/cryptofile.app
           bin="$app/Contents/MacOS/cryptofile"
-          xcrun lipo -verify_arch arm64 x86_64 "$bin"
+          xcrun lipo "$bin" -verify_arch arm64 x86_64
           for arch in arm64 x86_64; do
             xcrun nm -arch "$arch" -gU "$bin" > "$RUNNER_TEMP/bridge-symbols"
             grep -q ' _vault_request_at$' "$RUNNER_TEMP/bridge-symbols"
@@ -206,7 +206,7 @@ jobs:
           extracted="$work/verify/cryptofile.app"
           codesign --verify --deep --strict --all-architectures -R "$requirement" "$extracted"
           for binary in Contents/MacOS/cryptofile Contents/Frameworks/{App.framework/App,FlutterMacOS.framework/FlutterMacOS}; do
-            xcrun lipo -verify_arch arm64 x86_64 "$extracted/$binary"
+            xcrun lipo "$extracted/$binary" -verify_arch arm64 x86_64
           done
           codesign -d --entitlements :- "$extracted" > "$work/signed-entitlements.plist"
           python3 - "$entitlements" "$work/signed-entitlements.plist" <<'PY'
