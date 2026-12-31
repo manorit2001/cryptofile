@@ -1,6 +1,7 @@
 # Signed releases from master
 
-A push to `master` runs the core checks, builds and verifies the Windows x64,
+The `android-release.yml` workflow handles both the standalone Android branch
+and the full release. A push to `master` runs the core checks, builds and verifies the Windows x64,
 macOS, Linux x64, Android ARM64, and iOS packages, then publishes one GitHub
 prerelease tagged `master-<full commit SHA>`. The release includes the packages
 and `SHA256SUMS`. It stays unpublished if a required build, signature check,
@@ -10,7 +11,9 @@ commit without replacing an already published release.
 The desktop signing environments allow only `master`. The existing
 `android-release` and `ios-release` environments also allow their respective
 release branches. A push starts CI immediately; environments that require
-reviewers wait for approval before using signing credentials. The master
+reviewers wait for approval before using signing credentials. On `master`,
+Android signing waits for Windows, macOS, Linux and iOS to succeed so a
+failed platform cannot prompt an unnecessary Android approval. The master
 branch rules require linear history and block force-pushes and deletion.
 
 - **Windows:** Set `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
