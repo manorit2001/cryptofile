@@ -10,7 +10,7 @@ permissions:
 jobs:
   build:
     if: >-
-      github.repository == 'manorit2001/cryptofile' && github.event_name == 'push' &&
+      github.repository == 'manorit2001/cryptofile' && github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/master' && github.ref_protected
     runs-on: macos-15
     timeout-minutes: 45

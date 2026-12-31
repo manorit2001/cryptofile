@@ -1,14 +1,14 @@
 name: Signed master release or standalone Android APK
 on:
   push:
-    branches: [master, release/android]
+    branches: [release/android]
   workflow_dispatch:
 permissions:
   contents: read
 
 jobs:
   checks:
-    if: github.repository == 'manorit2001/cryptofile' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+    if: github.repository == 'manorit2001/cryptofile' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
     uses: ./.github/workflows/check.yml
 
   windows:
@@ -35,12 +35,14 @@ jobs:
   ios:
     needs: checks
     uses: ./.github/workflows/ios-release.yml
+    with:
+      master-release: true
 
   android-build:
     needs: checks
     if: >-
       !cancelled() && github.repository == 'manorit2001/cryptofile' && github.ref_protected &&
-      ((github.ref == 'refs/heads/master' && github.event_name == 'push' && needs.checks.result == 'success') ||
+      ((github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch' && needs.checks.result == 'success') ||
        (github.ref == 'refs/heads/release/android' && needs.checks.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -163,7 +165,7 @@ jobs:
           retention-days: 7
 
   publish:
-    if: github.ref == 'refs/heads/master' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch'
     needs: [windows, macos, linux, android, ios]
     runs-on: ubuntu-latest
     permissions:

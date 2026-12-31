@@ -15,7 +15,7 @@ jobs:
   build:
     if: >-
       github.repository == 'manorit2001/cryptofile' &&
-      github.event_name == 'push' && github.ref == 'refs/heads/master'
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -93,7 +93,7 @@ jobs:
     needs: build
     if: >-
       github.repository == 'manorit2001/cryptofile' &&
-      github.event_name == 'push' && github.ref == 'refs/heads/master'
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
     runs-on: ubuntu-22.04
     environment: linux-release
     timeout-minutes: 10

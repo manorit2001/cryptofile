@@ -1,7 +1,11 @@
 # Signed releases from master
 
 The `android-release.yml` workflow handles both the standalone Android branch
-and the full release. A push to `master` runs the core checks, builds and verifies the Windows x64,
+and the full release. Pushes to `master` run checks and build previews. To
+request a signed prerelease, select **Run workflow** on the
+[signed release workflow](https://github.com/manorit2001/cryptofile/actions/workflows/android-release.yml)
+and choose the protected `master` branch. This reruns the core checks,
+builds and verifies the Windows x64,
 macOS, Linux x64, Android ARM64, and iOS packages, then publishes one GitHub
 prerelease tagged `master-<full commit SHA>`. The release includes the packages
 and `SHA256SUMS`. It stays unpublished if a required build, signature check,

@@ -1,7 +1,7 @@
 name: Core checks
 on:
   push:
-    branches-ignore: [master]
+    branches: ["**"]
     tags: ["**"]
   pull_request:
   workflow_dispatch:

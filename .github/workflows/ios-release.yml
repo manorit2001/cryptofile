@@ -4,6 +4,10 @@ on:
     branches: [release/ios, preview/windows-desktop]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      master-release:
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -12,7 +16,8 @@ jobs:
   validate:
     if: >-
       github.repository == 'manorit2001/cryptofile' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+      ((inputs.master-release && github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/master' && github.ref_protected) ||
        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
         ((github.ref == 'refs/heads/release/ios' && github.ref_protected) ||
          github.ref == 'refs/heads/preview/windows-desktop')))
