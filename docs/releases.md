@@ -81,18 +81,26 @@ The iOS release requires its Google iOS client ID before the unsigned build.
 
 ## Platform previews
 
-Each merge to `master` except documentation-only changes builds six test downloads in the
-[platform preview workflow](https://github.com/manorit2001/cryptofile/actions/workflows/platform-previews.yml).
-Open a successful run for download links and SHA-256 digests. Artifacts expire
-in 30 days. Use disposable data: Android is a debug APK, iOS needs signing,
-and the desktop builds lack publisher signing or notarization. For the local
-browser preview, extract the ZIP and run `python3 scripts/serve_pwa.py`, then
-open `http://localhost:8787/preview/`. The preview deployment is separate from
-the signed prerelease and does not grant signing access.
+Download the [rolling nightly prerelease](https://github.com/manorit2001/cryptofile/releases/tag/nightly)
+from **Releases → Assets**. No GitHub sign-in is required. The
+[preview workflow](https://github.com/manorit2001/cryptofile/actions/workflows/platform-previews.yml)
+builds every push to `master`. Only a complete set of six downloads from the
+current head can replace `nightly`. Save the commit SHA and `SHA256SUMS` with
+your download: the tag moves, and the Actions copies expire after 30 days.
+
+Use disposable data. Android is a debug APK, iOS needs signing, and the desktop
+builds lack publisher signing or notarization. For the local browser preview,
+extract the ZIP and run `python3 scripts/serve_pwa.py`, then open
+`http://localhost:8787/preview/`.
+
+The **Deployments** page records past environment jobs. A red `*-release`
+entry means a signing or distribution job failed. Open the linked job log and
+check the platform settings above before requesting another signed build.
+Nightlies run without those signing environments.
 
 ### Verify a preview download
 
-With a current GitHub CLI, verify the original ZIP before extracting it:
+With a current GitHub CLI, verify the original download before opening it:
 
 ```sh
 gh attestation verify cryptofile-windows-x64.zip \
@@ -101,7 +109,7 @@ gh attestation verify cryptofile-windows-x64.zip \
   --source-ref refs/heads/master
 ```
 
-Substitute the ZIP for your platform. Add `--source-digest <full-commit-sha>`
+Substitute the filename for your platform. Add `--source-digest <full-commit-sha>`
 to pin a particular build. The attestation links the archive digest to this
 repository and workflow. It does not supply OS publisher trust or notarization.
 Archives built before this change have no preview attestation.

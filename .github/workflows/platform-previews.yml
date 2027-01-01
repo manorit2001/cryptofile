@@ -1,7 +1,6 @@
-name: CryptoFile platform previews
+name: CryptoFile nightly
 on:
   push:
-    paths-ignore: ["*.md", "docs/**"]
     branches: [master]
 permissions:
   contents: read
@@ -61,7 +60,7 @@ jobs:
           tar -czf "$RUNNER_TEMP/cryptofile-linux-x64.tar.gz" -C "$RUNNER_TEMP" cryptofile
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cryptofile-linux-x64-preview
+          archive: false
           path: ${{ runner.temp }}/cryptofile-linux-x64.tar.gz
           if-no-files-found: error
           retention-days: 30
@@ -104,7 +103,7 @@ jobs:
       - name: Test extracted Windows archive
         working-directory: client
         run: |
-          $archive = "$env:RUNNER_TEMP\cryptofile.zip"
+          $archive = "$env:RUNNER_TEMP\cryptofile-windows-x64.zip"
           $dir = "$env:RUNNER_TEMP\extracted preview"
           Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath $archive
           Expand-Archive -Path $archive -DestinationPath $dir
@@ -119,10 +118,8 @@ jobs:
           flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true "--dart-define=VAULT_CLI=$dir\vault.exe" "--dart-define=VAULT_LIBRARY=$dir\vault_bridge.dll"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cryptofile-windows-x64
-          # upload-artifact creates the download ZIP itself.
-          path: ${{ runner.temp }}/extracted preview/
-          include-hidden-files: true
+          archive: false
+          path: ${{ runner.temp }}/cryptofile-windows-x64.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -149,10 +146,11 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk" sh scripts/android.sh arm64-v8a
           cd client
           flutter build apk --debug --no-pub --target-platform=android-arm64 --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+          mv build/app/outputs/flutter-apk/app-debug.apk "$RUNNER_TEMP/cryptofile-android-arm64-debug.apk"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: cryptofile-android-arm64-debug
-          path: client/build/app/outputs/flutter-apk/app-debug.apk
+          archive: false
+          path: ${{ runner.temp }}/cryptofile-android-arm64-debug.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -189,11 +187,11 @@ jobs:
           nm -gU "$app" | grep '_vault_request_at$'
           nm -gU "$app" | grep '_vault_passkey_request$'
       - name: Archive unsigned iOS device build
-        run: ditto -c -k --keepParent "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app" "$RUNNER_TEMP/ios-unsigned.zip"
+        run: ditto -c -k --keepParent "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app" "$RUNNER_TEMP/cryptofile-ios-unsigned.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: cryptofile-ios-unsigned
-          path: ${{ runner.temp }}/ios-unsigned.zip
+          archive: false
+          path: ${{ runner.temp }}/cryptofile-ios-unsigned.zip
           if-no-files-found: error
           retention-days: 30
       - name: Build macOS with AuthenticationServices
@@ -217,7 +215,7 @@ jobs:
           ditto -c -k --keepParent --sequesterRsrc "$app" "$RUNNER_TEMP/cryptofile-macos.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cryptofile-macos-preview
+          archive: false
           path: ${{ runner.temp }}/cryptofile-macos.zip
           if-no-files-found: error
           retention-days: 30
@@ -264,43 +262,42 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  preview:
+  nightly:
     needs: [linux, windows, android, apple, web]
+    if: github.repository == 'manorit2001/cryptofile' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
+    concurrency:
+      group: publish-nightly
+      cancel-in-progress: false
     permissions:
       actions: read
-      contents: read
+      contents: write
       id-token: write
       attestations: write
-    environment:
-      name: platform-previews
-      url: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts
     steps:
-      - name: List preview downloads and SHA-256 digests
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: downloads
+          merge-multiple: true
+          skip-decompress: true
+      - name: Check the six packages and calculate SHA-256 digests
+        working-directory: downloads
         run: |
-          set -euo pipefail
-          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
-          Test builds only. Android is debug, iOS requires signing, and macOS is not notarized.
-          For web, extract and run `python3 scripts/serve_pwa.py`, then visit http://localhost:8787/preview/.
-
-          EOF
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" > artifacts.json
-          jq -er '
-            .artifacts | map(select(.expired == false)) | sort_by(.name) |
-            if map(.name) != ["cryptofile-android-arm64-debug", "cryptofile-ios-unsigned",
-                "cryptofile-linux-x64-preview", "cryptofile-macos-preview",
-                "cryptofile-web-localhost.zip", "cryptofile-windows-x64"] or
-                any(.[]; .digest | test("^sha256:[0-9a-f]{64}$") | not)
-            then error("Expected six preview archives with SHA-256 digests") else
-              .[] | "\(.digest[7:])  \(.name | rtrimstr(".zip")).zip"
-            end' artifacts.json > SHA256SUMS
-          jq -r --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" '
-            .artifacts[] | select(.expired == false) |
-            "- [\(.name)](\($url)/artifacts/\(.id)) — \(.size_in_bytes) bytes `\(.digest)`"' artifacts.json >> "$GITHUB_STEP_SUMMARY"
-      - name: Attest the six downloadable archives
+          files=(cryptofile-android-arm64-debug.apk cryptofile-ios-unsigned.zip
+                 cryptofile-linux-x64.tar.gz cryptofile-macos.zip
+                 cryptofile-web-localhost.zip cryptofile-windows-x64.zip)
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS
+      - name: Attest the six downloads
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
-          subject-checksums: SHA256SUMS
+          subject-checksums: downloads/SHA256SUMS
           create-storage-record: false
+      - name: Publish the rolling nightly prerelease
+        working-directory: downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ../.github/scripts/nightly.py

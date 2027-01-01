@@ -12,8 +12,8 @@ open release gates.
 
 ## Try a preview
 
-1. Choose a successful [platform preview run](https://github.com/manorit2001/cryptofile/actions/workflows/platform-previews.yml)
-   and download the archive for your platform. [Verify its provenance](docs/releases.md#verify-a-preview-download)
+1. Download your platform’s package from the [nightly release](https://github.com/manorit2001/cryptofile/releases/tag/nightly).
+   [Verify its provenance](docs/releases.md#verify-a-preview-download)
    before extracting it.
 2. Follow the [client guide](docs/client.md) to create a test vault and add
    a disposable file. Lock the vault, unlock it again, and check the file.
