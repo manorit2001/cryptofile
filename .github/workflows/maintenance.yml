@@ -83,11 +83,32 @@ jobs:
           curl -fsSL --retry 3 https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/cov.tgz"
           echo "d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482  $RUNNER_TEMP/cov.tgz" | sha256sum -c
           tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/cov.tgz" cargo-llvm-cov
-          PATH="$RUNNER_TEMP:$PATH" cargo +stable llvm-cov --locked -p vault-core --test '*' --lcov --output-path rust-integration.info
-          awk -F: '/^LH:/{hit+=$2} /^LF:/{total+=$2} END{if (!total) exit 1; print "Rust integration lines:",hit,"/",total}' rust-integration.info >> "$GITHUB_STEP_SUMMARY"
+          PATH="$RUNNER_TEMP:$PATH" scripts/linux-integration.sh cargo +stable llvm-cov --locked -p vault-core --features integration-fixtures --test '*' --lcov --output-path rust-integration.info
+          awk -F: '/^LH:/{hit+=$2} /^LF:/{total+=$2} END{if (!total) exit 1; printf "Rust integration lines: %d/%d (%.2f%%)\n",hit,total,100*hit/total}' rust-integration.info >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: rust-integration-coverage
           path: rust-integration.info
           if-no-files-found: error
           retention-days: 14
+
+  long-lived-vault:
+    if: ${{ !inputs.inventory-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Measure a growing vault with simulated hardware and Drive
+        env:
+          VAULT_PERFORMANCE_JSON: ${{ runner.temp }}/long-lived-vault.json
+        run: |
+          scripts/linux-integration.sh cargo test --release --locked -p vault-core --features integration-fixtures --test performance_compatibility -- --ignored --exact sustained::long_lived_vault --nocapture
+          jq . "$VAULT_PERFORMANCE_JSON" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: long-lived-vault
+          path: ${{ runner.temp }}/long-lived-vault.json
+          if-no-files-found: error
+          retention-days: 30

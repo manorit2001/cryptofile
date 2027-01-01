@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(drive_journey)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
     if matches!(os.as_str(), "android" | "ios") && std::env::var_os("CARGO_FEATURE_CTAP2").is_some()
     {
