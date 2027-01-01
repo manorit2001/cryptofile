@@ -1,0 +1,126 @@
+name: Attested desktop release
+on:
+  workflow_dispatch:
+    inputs:
+      stable_version:
+        description: 'Publish stable vX.Y.Z matching client/pubspec.yaml (leave blank for an attested prerelease)'
+        type: string
+        required: false
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: github.repository == 'manorit2001/cryptofile' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check stable tag against the app version before building
+        if: inputs.stable_version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.stable_version }}
+        run: |
+          set -euo pipefail
+          version=$(gh api "repos/$GITHUB_REPOSITORY/contents/client/pubspec.yaml?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw+json' | awk '/^version:/ { split($2, a, "+"); print "v" a[1] }')
+          if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || $TAG != "$version" ]]; then
+            echo "Expected stable tag $version" >&2
+            exit 1
+          fi
+
+  checks:
+    needs: version
+    uses: ./.github/workflows/check.yml  # zizmor: ignore[self-repository]
+
+  inventory:
+    needs: checks
+    uses: ./.github/workflows/maintenance.yml  # zizmor: ignore[self-repository]
+    with:
+      inventory-only: true
+
+  windows:
+    needs: checks
+    uses: ./.github/workflows/windows-release.yml  # zizmor: ignore[self-repository]
+    secrets:
+      CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET }}
+
+  macos:
+    needs: checks
+    uses: ./.github/workflows/macos-release.yml  # zizmor: ignore[self-repository]
+    secrets:
+      CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET }}
+
+  linux:
+    needs: checks
+    uses: ./.github/workflows/linux-release.yml  # zizmor: ignore[self-repository]
+    secrets:
+      CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET }}
+
+  publish:
+    concurrency: desktop-release-${{ inputs.stable_version || github.sha }}
+    if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch'
+    needs: [windows, macos, linux, inventory]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release
+          pattern: "@(source-sbom|desktop-windows|desktop-macos|desktop-linux)"
+      - name: Stage desktop packages and their checksums
+        run: |
+          set -euo pipefail
+          assets=(
+            release/source-sbom/cryptofile-source.spdx.json
+            release/desktop-windows/cryptofile-windows-x64.zip
+            release/desktop-macos/cryptofile-macos-universal.zip
+            release/desktop-linux/cryptofile-linux-x64.tar.gz
+          )
+          mkdir dist
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+            mv "$asset" dist/
+          done
+          cd dist
+          sha256sum -- * > SHA256SUMS
+      - name: Attest desktop packages and checksum manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/*
+          create-storage-record: false
+      - name: Publish attested release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STABLE_VERSION: ${{ inputs.stable_version }}
+        run: |
+          set -euo pipefail
+          tag="${STABLE_VERSION:-master-$GITHUB_SHA}"
+          if [[ -n $STABLE_VERSION ]]; then
+            title="CryptoFile $tag"
+            flags=(--prerelease=false --latest)
+          else
+            title="CryptoFile master ${GITHUB_SHA:0:12}"
+            flags=(--prerelease --latest=false)
+          fi
+          target=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" | \
+            jq -r --arg ref "refs/tags/$tag" '.[] | select(.ref == $ref) | .object.sha')
+          [[ -z $target || $target == "$GITHUB_SHA" ]]
+          # Upload to a draft first so readers never see a partial release.
+          notes="GitHub-attested desktop builds from master commit $GITHUB_SHA. No Windows publisher signature or Apple notarization. [Verify downloads](https://github.com/$GH_REPO/blob/$GITHUB_SHA/docs/releases.md)."
+          if state=$(gh release view "$tag" --json isDraft,targetCommitish --jq '[.isDraft, .targetCommitish] | @tsv'); then
+            read -r draft target <<< "$state"
+            [[ $target == "$GITHUB_SHA" ]]
+            [[ $draft == true ]] || exit 0
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+          fi
+          gh release upload "$tag" dist/* --clobber
+          # Check the exact public file set, including any files left in a retried draft.
+          (cd dist && sha256sum -- *) | sort > expected
+          gh release view "$tag" --json assets --jq '.assets[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"' | sort > uploaded
+          diff -u expected uploaded
+          gh release edit "$tag" --draft=false "${flags[@]}"

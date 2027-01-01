@@ -204,6 +204,16 @@ security review before sensitive use. Verify resource limits on real phones.
 Keep a backward reader or documented safe migration with rollback. Never
 experiment on the only copy of data.
 
+[Desktop releases](docs/releases.md) use GitHub Actions attestations over the
+exact Windows, macOS and Linux archives, `SHA256SUMS` and source SBOM. This is
+the production policy; external desktop signing and notarization are out of
+scope. Verify provenance against the reviewed workflow and commit. Test launch,
+credential access and upgrades under OS policy, including macOS restrictions on
+Associated Domains. Manually dispatch on protected `master` for `vX.Y.Z` or
+leave the version blank for `master-<full commit SHA>`. Keep the six nightly
+previews separate. Android and iOS require independent platform signing on
+`release/android` and `release/ios`.
+
 Each handoff should update this file with implemented scope, decisions,
 test commands and outcomes, remaining risks and one concrete next PR.
 Link format or trust-boundary changes to a design note and regression tests.

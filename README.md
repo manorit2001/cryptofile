@@ -29,6 +29,13 @@ open release gates.
 | iPhone and iPad | Unsigned build; installation requires Apple provisioning. |
 | Browser | [Local development server](docs/releases.md#platform-previews) only. Use disposable data. |
 
+[Desktop releases](docs/releases.md#verify-a-desktop-release) use GitHub Actions
+attestations for the archives, checksums and source SBOM. Verify downloads before
+opening them. Even stable builds lack OS publisher signatures and notarization;
+[platform restrictions](docs/releases.md#desktop-signing-and-os-restrictions)
+apply. [Android](docs/android-release.md) and [iOS](docs/ios-release.md) releases
+are signed separately.
+
 ## What protects your files
 
 - File contents, names and history are encrypted. Storage structure, sizes
