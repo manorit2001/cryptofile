@@ -15,19 +15,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
-void desktopJourneys() {
-  final env = Platform.environment;
-  final root = env['CRYPTOFILE_TEST_ROOT'];
-  if (root == null ||
-      !root.startsWith('/tmp/cryptofile-test.') ||
-      env['HOME'] != '$root/home' ||
-      env['XDG_STATE_HOME'] != '$root/state' ||
-      env['XDG_DATA_HOME'] != '$root/data') {
-    throw StateError(
-      'Run Linux integration tests via scripts/linux-integration.sh',
-    );
-  }
-
+void documentJourneys() {
   testWidgets(
     'document provider cancellation leaves the encrypted original available for retry',
     (tester) async {
@@ -86,6 +74,20 @@ void desktopJourneys() {
       expect(await destination.readAsBytes(), bytes);
     },
   );
+}
+
+void desktopJourneys() {
+  final env = Platform.environment;
+  final root = env['CRYPTOFILE_TEST_ROOT'];
+  if (root == null ||
+      !root.startsWith('/tmp/cryptofile-test.') ||
+      env['HOME'] != '$root/home' ||
+      env['XDG_STATE_HOME'] != '$root/state' ||
+      env['XDG_DATA_HOME'] != '$root/data') {
+    throw StateError(
+      'Run Linux integration tests via scripts/linux-integration.sh',
+    );
+  }
 
   testWidgets('browser ceremony serves bundled assets and expires on lock', (
     tester,

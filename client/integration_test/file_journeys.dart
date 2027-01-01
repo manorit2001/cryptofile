@@ -6,10 +6,9 @@ import 'package:cryptofile/vault.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 void fileJourneys() {
-  if (!Platform.isLinux) return;
-
   testWidgets('edit, move, delete and recover an earlier note after locking', (
     tester,
   ) async {
@@ -73,6 +72,10 @@ void fileJourneys() {
     await ui.tap('Edit as text');
     expect(ui.value('Edit note'), 'revised ✓');
     await ui.tap('Cancel');
+    if (Platform.isAndroid || Platform.isIOS) {
+      await ui.close();
+      return;
+    }
     await ui.tap('Version 5 (latest)');
     await ui.tap('Version 1');
     await ui.tap('plans.txt');
@@ -81,6 +84,8 @@ void fileJourneys() {
     expect(await original.readAsString(), 'first draft');
     await ui.close();
   });
+
+  if (Platform.isAndroid || Platform.isIOS) return;
 
   testWidgets('import and replace binary data without overwriting plaintext', (
     tester,
@@ -157,7 +162,8 @@ class _Files {
   File file(String name) => File(p.join(dir.path, name));
 
   static Future<_Files> open(WidgetTester tester) async {
-    final dir = await Directory.systemTemp.createTemp('file-journey-');
+    final parent = await getApplicationSupportDirectory();
+    final dir = await parent.createTemp('file-journey-');
     addTearDown(() => dir.delete(recursive: true));
     final root = p.join(dir.path, 'vault');
     final ui = _Files(tester, dir, await Vault(root, nativeRequest).init());

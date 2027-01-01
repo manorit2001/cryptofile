@@ -148,6 +148,7 @@ void _driveTests() {
       findsOneWidget,
     );
     expect(first('capture')['name'], 'saved.txt');
+    expect(first('capture')['data'], 'ZGF0YQ==');
     if (Platform.isWindows) {
       expect(first('list')['auto_scrub'], isTrue);
       expect(first('list')['header'], _header);
@@ -218,7 +219,6 @@ void _driveTests() {
         expect(find.text('Grant to send to the device'), findsNothing);
       },
     );
-    return;
   }
 
   testWidgets('backgrounding hides an unsaved draft without uploading it', (
@@ -227,8 +227,10 @@ void _driveTests() {
     await open(tester, (_, request) async => _session());
     await _tap(tester, 'New note');
     await _enter(tester, 'Note', 'keep this local');
-    await _tap(tester, 'Add file');
-    expect(find.text('Save or discard this draft first.'), findsOneWidget);
+    if (!Platform.isAndroid && !Platform.isIOS) {
+      await _tap(tester, 'Add file');
+      expect(find.text('Save or discard this draft first.'), findsOneWidget);
+    }
     expect(find.text('keep this local'), findsOneWidget);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
@@ -241,23 +243,28 @@ void _driveTests() {
   });
 
   testWidgets('a backup drill blocks editing and Drive access', (tester) async {
+    var needsDrill = true;
     await open(
       tester,
       (_, request) async => {
         ..._session(),
-        'needsDrill': true,
+        'needsDrill': needsDrill,
         'can_add_recovery': true,
       },
     );
     expect(find.text('Make a backup'), findsOneWidget);
     expect(find.text('Add offline recovery key'), findsOneWidget);
     expect(find.text('New note'), findsNothing);
-    expect(find.text('Upload or resume'), findsNothing);
+    expect(find.text('Google Drive'), findsNothing);
     expect(
       find.textContaining('Verify your offline backup first'),
       findsOneWidget,
     );
     await _tap(tester, 'Lock');
+    needsDrill = false;
+    await _tap(tester, 'Unlock with primary key');
+    await _tap(tester, 'Google Drive');
+    expect(find.text('Upload or resume'), findsOneWidget);
   });
 
   testWidgets(
@@ -647,6 +654,8 @@ void _driveTests() {
     expect(find.text('Add file'), findsOneWidget);
     await _tap(tester, 'Lock');
   });
+
+  if (Platform.isAndroid || Platform.isIOS) return;
 
   testWidgets('integrity review stages encrypted repairs outside the vault', (
     tester,
