@@ -594,7 +594,10 @@ fn untrusted_session_location_and_account_switch_leave_upload_recoverable() -> i
 }
 
 // One-shot restore must never touch the normal account's stored refresh token.
-struct Consent(u16);
+struct Consent {
+    port: u16,
+    callback: std::cell::Cell<Option<TcpStream>>,
+}
 impl Custody for Consent {
     fn load(&self, _: &str) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
         panic!("unexpected load")
@@ -617,12 +620,13 @@ impl fixtures::Provider for Consent {
         assert_eq!(callback.host_str(), Some("127.0.0.1"));
         let port = callback.port().unwrap();
         let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
-        write!(
-            socket,
+        let request = format!(
             "GET /?state={}&code=consent HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
             fields["state"]
-        )
-        .unwrap();
+        );
+        socket.write_all(request.as_bytes()).unwrap();
+        // The OAuth listener accepts only after open returns. Keep the browser connected.
+        self.callback.set(Some(socket));
         Ok(())
     }
     fn post(
@@ -631,7 +635,14 @@ impl fixtures::Provider for Consent {
         _: &[u8],
     ) -> Result<ureq::http::Response<ureq::Body>, oauth::Error> {
         assert_eq!(endpoint, "https://oauth2.googleapis.com/token");
-        let tokens = json!({"access_token":Drive::fixture_token(self.0),"refresh_token":"unused","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/drive.file"});
+        let mut socket = self.callback.take().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+        let tokens = json!({"access_token":Drive::fixture_token(self.port),"refresh_token":"unused","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/drive.file"});
         Ok(ureq::http::Response::builder()
             .body(ureq::Body::builder().data(tokens.to_string()))
             .unwrap())
@@ -682,7 +693,10 @@ fn pinned_inventory_recovers_missing_legacy_objects_without_the_source() -> io::
                 .enumerate()
                 .map(|(n, reply)| (format!("id{n}"), reply)),
         );
-        let consent = std::rc::Rc::new(Consent(server.port));
+        let consent = std::rc::Rc::new(Consent {
+            port: server.port,
+            callback: Default::default(),
+        });
         fixtures::with_provider(consent.clone(), || {
             let request = json!({"op":"restore-drive","path":kit,"header":pin});
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
