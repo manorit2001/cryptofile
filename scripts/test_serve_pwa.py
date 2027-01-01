@@ -1,15 +1,15 @@
 """Offline tests for the optional localhost Drive flow."""
-from concurrent.futures import ThreadPoolExecutor
 import http.client
+import io
+import json
 import os
 import sqlite3
-from pathlib import Path
 import tempfile
-import json
-import io
-import time
 import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 

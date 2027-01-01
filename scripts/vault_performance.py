@@ -1,11 +1,11 @@
 """Run the prebuilt synthetic test, excluding compilation from wall time/RSS."""
 import json
 import os
-from pathlib import Path
 import resource
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
 def benchmark_binary(lines):

@@ -1,6 +1,4 @@
 """Serve the local Cryptofile PWA on a stable, loopback-only origin."""
-from collections import deque
-from contextlib import closing
 import base64
 import hashlib
 import json
@@ -11,14 +9,15 @@ import sqlite3
 import stat
 import threading
 import time
+from collections import deque
+from contextlib import closing
 from datetime import datetime
 from http.cookies import CookieError, SimpleCookie
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener, HTTPRedirectHandler
-from urllib.parse import parse_qs, urlencode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 WEB = Path(__file__).resolve().parents[1] / "client/web"
 PORT = 8787
@@ -204,7 +203,7 @@ def vault_request(session, target, method, body, content_type):
                 result["nextPageToken"] = token_value
             for item in files:
                 if not isinstance(item, dict) or not isinstance(item.get("appProperties", {}), dict):
-                    raise ValueError()
+                    raise ValueError()  # noqa: TRY004 - Invalid JSON structure is a value error.
                 vault = item.get("appProperties", {}).get("cryptofileVault")
                 if isinstance(vault, str) and re.fullmatch(r"[a-f0-9]{32}", vault):
                     visible.append({"appProperties": {"cryptofileVault": vault}})
@@ -236,7 +235,7 @@ def vault_request(session, target, method, body, content_type):
         match = re.fullmatch(
             rb'--(cf-[a-f0-9]{32})\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'
             rb'\{"id":"([A-Za-z0-9_-]{1,2048})","name":"cf-pair-v1-[a-f0-9]{64}"\}\r\n'
-            rb'--\1\r\nContent-Type: application/octet-stream\r\n\r\n.{32}\r\n--\1--\r\n', body, re.S)
+            rb'--\1\r\nContent-Type: application/octet-stream\r\n\r\n.{32}\r\n--\1--\r\n', body, re.DOTALL)
         if not match or content_type != "multipart/related; boundary=" + match[1].decode():
             return None
         file_id = match[2].decode()
@@ -544,7 +543,7 @@ class App(BaseHTTPRequestHandler):
                         raise ValueError()
                     backup = drive_get(url + "?alt=media", token, MAX_BACKUP)
                     if not isinstance(backup, dict) or not isinstance(backup.get("payload"), dict):
-                        raise ValueError()
+                        raise ValueError()  # noqa: TRY004 - Invalid JSON structure is a value error.
                     return self.json_response(200, backup)
                 except (UnicodeDecodeError, ValueError, TypeError, OverflowError, KeyError, HTTPError, URLError, OSError):
                     return self.json_response(502, {"error": "Drive request failed"})
@@ -556,7 +555,7 @@ class App(BaseHTTPRequestHandler):
                 try:
                     data = json.loads(body)
                     if not isinstance(data, dict) or not isinstance(data.get("payload"), dict):
-                        raise ValueError()
+                        raise ValueError()  # noqa: TRY004 - Invalid JSON structure is a value error.
                     boundary = secrets.token_hex(24)
                     metadata = json.dumps({"name": "files.locker", "mimeType": "application/octet-stream"}).encode()
                     payload = (b"--" + boundary.encode() + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + metadata +
