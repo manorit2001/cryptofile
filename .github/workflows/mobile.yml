@@ -36,6 +36,7 @@ jobs:
           sudo chgrp "$(id -gn)" /dev/kvm
           sudo chmod g+rw /dev/kvm
           rustup target add x86_64-linux-android
+          rustup component add llvm-tools-preview
           # Share Flutter's NDK and leave room for emulator userdata and Gradle.
           ndk=28.2.13676358
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -59,7 +60,17 @@ jobs:
           disable-animations: true
           working-directory: client
           # Clear the previous attempt's report on every DDS retry.
-          script: bash ../scripts/android-test.sh bash -c 'rm -f coverage/native.info && exec "$@"' _ flutter test --no-pub --coverage --coverage-path=coverage/native.info -d emulator-5554 integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example --dart-define=CRYPTOFILE_ANDROID_ORIGIN=android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          script: |
+            bash ../scripts/android-test.sh bash -c 'rm -f coverage/native.info coverage/native.passed && exec "$@"' _ flutter test --no-pub --coverage --coverage-path=coverage/native.info -d emulator-5554 integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example --dart-define=CRYPTOFILE_ANDROID_ORIGIN=android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+            touch coverage/native.passed
+            ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" ../scripts/android-rust-coverage.sh --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example --dart-define=CRYPTOFILE_ANDROID_ORIGIN=android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: rust-android-integration-coverage
+          path: target/android-coverage/vault-core.info
+          if-no-files-found: error
+          retention-days: 7
       - name: Run AuthenticationServices and vault tests on an iPhone simulator
         if: runner.os == 'macOS'
         working-directory: client
@@ -72,8 +83,10 @@ jobs:
           xcrun simctl bootstatus "$device" -b
           flutter test --no-pub --coverage --coverage-path=coverage/native.info -d "$device" integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example
       - name: Report mobile app integration coverage
+        if: ${{ !cancelled() && (success() || (runner.os == 'Linux' && hashFiles('client/coverage/native.passed') != '')) }}
         run: scripts/flutter-integration-coverage.sh "$COVERAGE_PLATFORM"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && (success() || (runner.os == 'Linux' && hashFiles('client/coverage/native.passed') != '')) }}
         with:
           name: flutter-${{ env.COVERAGE_PLATFORM }}-integration-coverage
           path: client/coverage/native.info

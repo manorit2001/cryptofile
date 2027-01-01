@@ -306,3 +306,25 @@ pub unsafe extern "C" fn vault_free(response: *mut c_char) {
             .zeroize();
     }
 }
+
+// Android can kill the test process without running LLVM's exit handler.
+#[cfg(all(
+    android_coverage,
+    debug_assertions,
+    target_os = "android",
+    target_arch = "x86_64"
+))]
+#[no_mangle]
+pub extern "C" fn vault_flush_coverage() -> i32 {
+    unsafe extern "C" {
+        fn __llvm_profile_set_filename(path: *const c_char);
+        fn __llvm_profile_dump() -> i32;
+    }
+    // The runtime retains this static string. Never accept a caller-provided path.
+    unsafe {
+        __llvm_profile_set_filename(
+            c"/data/data/org.cryptofile.cryptofile/cache/native.profraw".as_ptr(),
+        );
+        __llvm_profile_dump()
+    }
+}
