@@ -3,13 +3,36 @@ on:
   push:
     branches: [release/android]
   workflow_dispatch:
+    inputs:
+      stable_version:
+        description: 'Publish stable vX.Y.Z matching client/pubspec.yaml (leave blank for a signed prerelease)'
+        type: string
+        required: false
 permissions:
   contents: read
 
 jobs:
+  version:
+    if: github.repository == 'manorit2001/cryptofile' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check stable tag against the app version before signing
+        if: inputs.stable_version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.stable_version }}
+        run: |
+          set -euo pipefail
+          version=$(gh api "repos/$GITHUB_REPOSITORY/contents/client/pubspec.yaml?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw+json' | awk '/^version:/ { split($2, a, "+"); print "v" a[1] }')
+          if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || $TAG != "$version" ]]; then
+            echo "Expected stable tag $version" >&2
+            exit 1
+          fi
+
   # actionlint 1.7.12 rejects the newer $/ syntax for same-repository calls.
   checks:
-    if: github.repository == 'manorit2001/cryptofile' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
+    needs: version
     uses: ./.github/workflows/check.yml  # zizmor: ignore[self-repository]
 
   inventory:
@@ -172,6 +195,7 @@ jobs:
           retention-days: 7
 
   publish:
+    concurrency: signed-release-${{ inputs.stable_version || github.sha }}
     if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch'
     needs: [windows, macos, linux, android, ios, inventory]
     runs-on: ubuntu-latest
@@ -208,25 +232,33 @@ jobs:
         with:
           subject-path: dist/*
           create-storage-record: false
-      - name: Publish signed prerelease
+      - name: Publish signed release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          STABLE_VERSION: ${{ inputs.stable_version }}
         run: |
           set -euo pipefail
-          tag="master-$GITHUB_SHA"
-          if target=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha 2>/dev/null); then
-            [[ $target == "$GITHUB_SHA" ]]
+          tag="${STABLE_VERSION:-master-$GITHUB_SHA}"
+          if [[ -n $STABLE_VERSION ]]; then
+            title="CryptoFile $tag"
+            flags=(--prerelease=false --latest)
+          else
+            title="CryptoFile master ${GITHUB_SHA:0:12}"
+            flags=(--prerelease --latest=false)
           fi
+          target=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" | \
+            jq -r --arg ref "refs/tags/$tag" '.[] | select(.ref == $ref) | .object.sha')
+          [[ -z $target || $target == "$GITHUB_SHA" ]]
           # Upload to a draft first so readers never see a partial release.
           if state=$(gh release view "$tag" --json isDraft,targetCommitish --jq '[.isDraft, .targetCommitish] | @tsv'); then
             read -r draft target <<< "$state"
             [[ $target == "$GITHUB_SHA" ]]
             [[ $draft == true ]] || exit 0
           else
-            gh release create "$tag" --draft --prerelease --target "$GITHUB_SHA" \
-              --title "CryptoFile master ${GITHUB_SHA:0:12}" \
+            gh release create "$tag" --draft --target "$GITHUB_SHA" \
+              --title "$title" \
               --notes "Signed build from master commit $GITHUB_SHA."
           fi
           gh release upload "$tag" dist/* --clobber
-          gh release edit "$tag" --draft=false --prerelease
+          gh release edit "$tag" --draft=false "${flags[@]}"
