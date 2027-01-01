@@ -21,7 +21,9 @@ Get approval before changing trust assumptions, architecture or platform behavio
 - Count only integration and end-to-end executions in coverage reports. Keep
   existing unit checks separate; never merge their profiles or count them as
   acceptance evidence. Report skipped scenarios and unmeasured platforms.
-  A line percentage alone does not demonstrate a working user journey.
+  Target at least 80% line coverage separately for Rust core integration tests
+  and Flutter Linux app journeys. A percentage alone does not establish that
+  a user journey works.
 - Use synthetic fixtures and isolated temporary storage. Never commit or log
   credentials, tokens, real vaults or personal data. Keep hardware prompts
   user-initiated. A mocked Drive session or virtual key cannot establish live
@@ -36,7 +38,24 @@ Use rebase merge for atomic series or squash for a single change. GitHub
 deletes merged head branches automatically. Never bypass the rules to publish.
 
 Run the affected integration suites and inspect CI for the exact commit.
-For Rust integration tests use `cargo test --locked -p vault-core --test '*'`.
+On Linux prefix every local Rust and Flutter test command with
+`scripts/linux-integration.sh` (`../scripts/linux-integration.sh` from `client/`).
+It isolates HOME and XDG storage and checks a simulated user's diagnostics log
+on exit. Desktop tests clear logs and require this wrapper. For example, from
+`client/` with the CLI and bridge built as in CI, run:
+
+```sh
+../scripts/linux-integration.sh xvfb-run -a flutter test --no-pub -d linux \
+  integration_test/native_test.dart --dart-define="VAULT_CLI=$PWD/../target/release/vault" \
+  --dart-define="VAULT_LIBRARY=$PWD/../target/debug/libvault_bridge.so"
+```
+
+For the Linux Drive journey run `scripts/linux-drive-journey.sh` from the repository
+root after resolving Flutter dependencies. It uses a disposable Secret Service,
+synthetic primary key, and loopback Google providers. Keep this debug bridge in
+its own build directory and out of all packages.
+
+For Linux Rust integration tests use `scripts/linux-integration.sh cargo test --locked -p vault-core --features integration-fixtures --test '*'`.
 For the native app use `client/integration_test/` with its platform bridge;
 for browser flows use the Chromium jobs in `.github/workflows/check.yml` and
 `pwa.yml`. Add cross-version fixtures and document recovery implications for

@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:cryptofile/main.dart' show VaultApp;
+import 'package:cryptofile/main.dart' show Home, VaultApp;
 import 'package:cryptofile/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -11,6 +11,11 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../test/support/windows_webauthn.dart';
+
+import 'desktop_journeys.dart';
+import 'drive_journeys.dart';
+import 'file_journeys.dart';
+import 'onboarding_journeys.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -77,8 +82,6 @@ void main() {
       final vault = Vault(root, nativeRequest);
       final key = await vault.init();
       await vault.capture(key, 'saved.txt', 'offline fixture');
-      await vault.list(key, unlock: true);
-      final stale = vault.handle!;
       await tester.pumpWidget(VaultApp(transport: nativeRequest, root: root));
       await tester.pumpAndSettle();
       final field = find.byWidgetPredicate(
@@ -94,12 +97,23 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('My files'), findsOneWidget);
       expect(find.textContaining('saved.txt'), findsWidgets);
+      // Wrapping nativeRequest would disable the UI's native lock path.
+      final dynamic home = tester.state(find.byType(Home));
+      final active = home.secret as String;
+      expect(active, startsWith('session:'));
+      expect(await vault.list(active), isNotEmpty);
       await tester.tap(find.text('Lock'));
       await tester.pumpAndSettle();
       expect(find.textContaining('saved.txt'), findsNothing);
       expect(tester.widget<EditableText>(field).controller.text, isEmpty);
-      await expectLater(vault.list(stale), throwsA(isA<VaultError>()));
+      await expectLater(vault.list(active), throwsA(isA<VaultError>()));
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+  if (Platform.isLinux || Platform.isWindows) driveJourneys();
+  if (Platform.isLinux) {
+    fileJourneys();
+    onboardingJourneys();
+    desktopJourneys();
+  }
 }

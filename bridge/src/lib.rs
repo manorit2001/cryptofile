@@ -42,6 +42,7 @@ pub extern "C" fn vault_lock() {
     nfc::cancel();
     vault_core::client::lock_session();
 }
+#[cfg_attr(drive_journey, allow(unreachable_code, unused_variables))]
 fn client(
     root: &Path,
     input: &[u8],
@@ -56,6 +57,17 @@ fn client(
         }
     };
     check()?;
+    #[cfg(drive_journey)]
+    {
+        #[cfg(not(all(debug_assertions, target_os = "linux")))]
+        compile_error!("Drive journey requires a Linux debug build");
+        return vault_core::client::drive_journey::dispatch(
+            root,
+            input,
+            &linux_drive::LinuxDrive,
+            check,
+        );
+    }
     #[cfg(not(any(
         windows,
         target_os = "linux",

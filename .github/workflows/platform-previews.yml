@@ -44,8 +44,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libfido2-1 xvfb ninja-build
           cargo build --locked -p vault-bridge --features ctap2
+          test -x target/release/vault
           cd client
-          xvfb-run -a flutter test --no-pub -d linux integration_test/native_test.dart --dart-define="VAULT_LIBRARY=$GITHUB_WORKSPACE/target/debug/libvault_bridge.so"
+          ../scripts/linux-integration.sh xvfb-run -a flutter test --no-pub -d linux integration_test/native_test.dart --dart-define="VAULT_CLI=$GITHUB_WORKSPACE/target/release/vault" --dart-define="VAULT_LIBRARY=$GITHUB_WORKSPACE/target/debug/libvault_bridge.so"
       - name: Package Linux preview with direct YubiKey support
         working-directory: client
         run: |
