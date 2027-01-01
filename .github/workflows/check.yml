@@ -17,7 +17,7 @@ jobs:
       matrix:
         # Playwright 1.58.2 cannot install Chromium on Ubuntu 26.04.
         os: [ubuntu-24.04, windows-latest, macos-latest]
-    # Keep the Windows preview gate running during hosted macOS ARM capacity shortages.
+    # Use Intel capacity for macOS checks on Windows preview pushes.
     runs-on: ${{ matrix.os == 'macos-latest' && github.ref == 'refs/heads/preview/windows-desktop' && 'macos-15-intel' || matrix.os }}
     env:
       CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID }}
@@ -34,14 +34,12 @@ jobs:
         if: runner.os == 'Linux'
       - run: cargo +stable test --workspace --locked
         if: runner.os != 'Linux'
-      - name: Require provider integration journeys
-        if: runner.os == 'Linux'
-        run: |
-          scripts/rust-integration-coverage.sh
+      - name: Measure Rust integration coverage
+        shell: bash
+        run: scripts/rust-integration-coverage.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.os == 'Linux'
         with:
-          name: rust-integration-coverage
+          name: ${{ runner.os == 'Linux' && 'rust-integration-coverage' || format('rust-{0}-integration-coverage', runner.os) }}
           path: rust-integration.info
           if-no-files-found: error
           retention-days: 14
@@ -96,18 +94,30 @@ jobs:
           security default-keychain -d user -s "$keychain"
           cargo test --locked -p vault-bridge macos_drive::tests::disposable_keychain_entry -- --ignored --exact
       - name: Install Flutter
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        id: macos-sdk
         run: &install-flutter |
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - name: Exercise Flutter and the embedded Rust bridge on macOS
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && steps.macos-sdk.outcome == 'success' }}
+        id: macos-app
         working-directory: client
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo fetch --locked
           flutter pub get --enforce-lockfile
-          flutter test --no-pub -d macos integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+          flutter test --no-pub --coverage --coverage-path=coverage/native.info -d macos integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
+      - name: Report macOS app integration coverage
+        if: ${{ !cancelled() && steps.macos-app.outcome == 'success' }}
+        run: scripts/flutter-integration-coverage.sh macOS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.macos-app.outcome == 'success' }}
+        with:
+          name: flutter-macos-integration-coverage
+          path: client/coverage/native.info
+          if-no-files-found: error
+          retention-days: 7
       - name: Exercise Drive on an isolated Linux keyring
         if: runner.os == 'Linux'
         run: |
@@ -168,9 +178,7 @@ jobs:
         timeout-minutes: 10
         run: scripts/linux-drive-journey.sh
       - name: Report Linux app integration coverage
-        run: |
-          set -o pipefail
-          awk -F'[:,]' '/^DA:/{total++; hit+=($3>0)} END{if (!total) exit 1; printf "Flutter integration lines: %d/%d (%.2f%%)\n",hit,total,100*hit/total; exit (100*hit < 80*total)}' client/coverage/native.info | tee -a "$GITHUB_STEP_SUMMARY"
+        run: scripts/flutter-integration-coverage.sh Linux 80
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flutter-linux-integration-coverage
@@ -179,7 +187,6 @@ jobs:
           retention-days: 7
   windows-preview:
     if: github.ref != 'refs/heads/master'
-    needs: [verify, flutter]
     runs-on: windows-2022
     env:
       CRYPTOFILE_PASSKEY_RP: ${{ vars.CRYPTOFILE_PASSKEY_RP }}
@@ -216,6 +223,9 @@ jobs:
         working-directory: client
         timeout-minutes: 12
         run: flutter test --no-pub --coverage --coverage-path=coverage/native.info -d windows integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example "--dart-define=VAULT_LIBRARY=$env:GITHUB_WORKSPACE\target\release\vault_bridge.dll"
+      - name: Report Windows app integration coverage
+        shell: bash
+        run: scripts/flutter-integration-coverage.sh Windows
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flutter-windows-integration-coverage
@@ -263,7 +273,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: flutter-*-integration-coverage
+          pattern: flutter-{linux,windows}-integration-coverage
       - name: Report combined Linux and Windows app integration coverage
         run: |
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
