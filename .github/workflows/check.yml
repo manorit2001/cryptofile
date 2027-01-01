@@ -37,17 +37,14 @@ jobs:
       - name: Require provider integration journeys
         if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/provider-tests.log"
-          scripts/linux-integration.sh cargo +stable test --locked -p vault-core --features integration-fixtures --test '*' 2>&1 | tee "$log"
-          for suite in drive oauth pairing replica; do
-            awk -v suite="${suite}_journeys" '
-              /Running tests\// { active = ($2 == "tests/" suite ".rs") }
-              active && /^test result: ok\. [1-9][0-9]* passed;/ { found = 1 }
-              END { if (!found) { print "No passing tests in " suite; exit 1 } }
-            ' "$log"
-          done
-          grep -Fx 'test inventory::restore_validates_inventory_before_requesting_authorization ... ok' "$log"
+          scripts/rust-integration-coverage.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: runner.os == 'Linux'
+        with:
+          name: rust-integration-coverage
+          path: rust-integration.info
+          if-no-files-found: error
+          retention-days: 14
       - name: Test vault-core on WebAssembly
         if: runner.os == 'Linux'
         run: |
@@ -157,7 +154,8 @@ jobs:
         run: scripts/linux-drive-journey.sh
       - name: Report Linux app integration coverage
         run: |
-          awk -F'[:,]' '/^DA:/{total++; hit+=($3>0)} END{if (!total) exit 1; printf "Flutter integration lines: %d/%d (%.2f%%)\n",hit,total,100*hit/total}' client/coverage/native.info >> "$GITHUB_STEP_SUMMARY"
+          set -o pipefail
+          awk -F'[:,]' '/^DA:/{total++; hit+=($3>0)} END{if (!total) exit 1; printf "Flutter integration lines: %d/%d (%.2f%%)\n",hit,total,100*hit/total; exit (100*hit < 80*total)}' client/coverage/native.info | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: flutter-linux-integration-coverage
