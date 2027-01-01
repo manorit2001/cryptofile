@@ -34,7 +34,9 @@ mode. Configured builds default to passkeys. Direct security keys remain a separ
   the signing entitlements, and publish `/.well-known/apple-app-site-association`
   with `webcredentials.apps` listing the signed application identifiers. Pass
   `--dart-define=CRYPTOFILE_PASSKEY_RP=<domain>` to Flutter. The expected origin
-  is `https://<domain>`. The unsigned CI targets do not claim a domain.
+  is `https://<domain>`. The [macOS downloads](releases.md#desktop-signing-and-os-restrictions)
+  lack the provisioned Associated Domains capability. An RP build flag alone
+  cannot enable it.
   Apple registration is checked for an excluded ID after the system prompt.
 - OS availability alone does not guarantee PRF support. An unsupported provider,
   origin mismatch, cancellation or failed assertion stops the operation.

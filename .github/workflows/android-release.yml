@@ -1,79 +1,14 @@
-name: Signed master release or standalone Android APK
+name: Android signed release
 on:
   push:
     branches: [release/android]
   workflow_dispatch:
-    inputs:
-      stable_version:
-        description: 'Publish stable vX.Y.Z matching client/pubspec.yaml (leave blank for a signed prerelease)'
-        type: string
-        required: false
 permissions:
   contents: read
 
 jobs:
-  version:
-    if: github.repository == 'manorit2001/cryptofile' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check stable tag against the app version before signing
-        if: inputs.stable_version != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.stable_version }}
-        run: |
-          set -euo pipefail
-          version=$(gh api "repos/$GITHUB_REPOSITORY/contents/client/pubspec.yaml?ref=$GITHUB_SHA" \
-            -H 'Accept: application/vnd.github.raw+json' | awk '/^version:/ { split($2, a, "+"); print "v" a[1] }')
-          if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || $TAG != "$version" ]]; then
-            echo "Expected stable tag $version" >&2
-            exit 1
-          fi
-
-  # actionlint 1.7.12 rejects the newer $/ syntax for same-repository calls.
-  checks:
-    needs: version
-    uses: ./.github/workflows/check.yml  # zizmor: ignore[self-repository]
-
-  inventory:
-    needs: checks
-    uses: ./.github/workflows/maintenance.yml  # zizmor: ignore[self-repository]
-    with:
-      inventory-only: true
-
-  windows:
-    needs: checks
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/windows-release.yml  # zizmor: ignore[self-repository]
-    secrets:
-      CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET }}
-
-  macos:
-    needs: checks
-    uses: ./.github/workflows/macos-release.yml  # zizmor: ignore[self-repository]
-    secrets:
-      CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET }}
-
-  linux:
-    needs: checks
-    uses: ./.github/workflows/linux-release.yml  # zizmor: ignore[self-repository]
-    secrets:
-      CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET }}
-
-  ios:
-    needs: checks
-    uses: ./.github/workflows/ios-release.yml  # zizmor: ignore[self-repository]
-    with:
-      master-release: true
-
   android-build:
-    needs: checks
-    if: >-
-      !cancelled() && github.repository == 'manorit2001/cryptofile' && github.ref_protected &&
-      ((github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch' && needs.checks.result == 'success') ||
-       (github.ref == 'refs/heads/release/android' && needs.checks.result == 'skipped'))
+    if: github.repository == 'manorit2001/cryptofile' && github.ref_protected && github.ref == 'refs/heads/release/android'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -132,14 +67,7 @@ jobs:
           retention-days: 1
 
   android:
-    # A master approval is useful only when the other signed packages are ready.
-    needs: [android-build, windows, macos, linux, ios]
-    if: >-
-      !cancelled() && needs.android-build.result == 'success' &&
-      (github.ref == 'refs/heads/release/android' ||
-       (github.ref == 'refs/heads/master' && needs.windows.result == 'success' &&
-        needs.macos.result == 'success' && needs.linux.result == 'success' &&
-        needs.ios.result == 'success'))
+    needs: android-build
     runs-on: ubuntu-latest
     environment: android-release
     timeout-minutes: 10
@@ -193,72 +121,3 @@ jobs:
           path: ${{ runner.temp }}/cryptofile-android-arm64.apk
           if-no-files-found: error
           retention-days: 7
-
-  publish:
-    concurrency: signed-release-${{ inputs.stable_version || github.sha }}
-    if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch'
-    needs: [windows, macos, linux, android, ios, inventory]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          path: release
-          pattern: "@(source-sbom|signed-windows|signed-macos|signed-linux|cryptofile-android-arm64|cryptofile-ios)"
-      - name: Stage signed packages and their checksums
-        run: |
-          set -euo pipefail
-          assets=(
-            release/source-sbom/cryptofile-source.spdx.json
-            release/signed-windows/cryptofile-windows-x64.zip
-            release/signed-macos/cryptofile-macos-universal.zip
-            release/signed-linux/cryptofile-linux-x64.tar.gz
-            release/signed-linux/cryptofile-linux-x64.tar.gz.asc
-            release/cryptofile-android-arm64/cryptofile-android-arm64.apk
-            release/cryptofile-ios/cryptofile-ios.ipa
-          )
-          mkdir dist
-          for asset in "${assets[@]}"; do
-            test -s "$asset"
-            mv "$asset" dist/
-          done
-          cd dist
-          sha256sum -- * > SHA256SUMS
-      - name: Attest signed packages and checksum manifest
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-path: dist/*
-          create-storage-record: false
-      - name: Publish signed release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          STABLE_VERSION: ${{ inputs.stable_version }}
-        run: |
-          set -euo pipefail
-          tag="${STABLE_VERSION:-master-$GITHUB_SHA}"
-          if [[ -n $STABLE_VERSION ]]; then
-            title="CryptoFile $tag"
-            flags=(--prerelease=false --latest)
-          else
-            title="CryptoFile master ${GITHUB_SHA:0:12}"
-            flags=(--prerelease --latest=false)
-          fi
-          target=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" | \
-            jq -r --arg ref "refs/tags/$tag" '.[] | select(.ref == $ref) | .object.sha')
-          [[ -z $target || $target == "$GITHUB_SHA" ]]
-          # Upload to a draft first so readers never see a partial release.
-          if state=$(gh release view "$tag" --json isDraft,targetCommitish --jq '[.isDraft, .targetCommitish] | @tsv'); then
-            read -r draft target <<< "$state"
-            [[ $target == "$GITHUB_SHA" ]]
-            [[ $draft == true ]] || exit 0
-          else
-            gh release create "$tag" --draft --target "$GITHUB_SHA" \
-              --title "$title" \
-              --notes "Signed build from master commit $GITHUB_SHA."
-          fi
-          gh release upload "$tag" dist/* --clobber
-          gh release edit "$tag" --draft=false "${flags[@]}"
