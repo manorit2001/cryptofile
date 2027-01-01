@@ -16,6 +16,8 @@ jobs:
     name: ${{ matrix.os == 'ubuntu-latest' && 'Android emulator' || 'iOS simulator' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
+    env:
+      COVERAGE_PLATFORM: ${{ matrix.os == 'ubuntu-latest' && 'android' || 'ios' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,7 +58,8 @@ jobs:
           target: google_apis
           disable-animations: true
           working-directory: client
-          script: bash ../scripts/android-test.sh flutter test --no-pub -d emulator-5554 integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example --dart-define=CRYPTOFILE_ANDROID_ORIGIN=android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          # Clear the previous attempt's report on every DDS retry.
+          script: bash ../scripts/android-test.sh bash -c 'rm -f coverage/native.info && exec "$@"' _ flutter test --no-pub --coverage --coverage-path=coverage/native.info -d emulator-5554 integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example --dart-define=CRYPTOFILE_ANDROID_ORIGIN=android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
       - name: Run AuthenticationServices and vault tests on an iPhone simulator
         if: runner.os == 'macOS'
         working-directory: client
@@ -67,4 +70,12 @@ jobs:
           devices=json.load(sys.stdin)["devices"]
           print(next(d["udid"] for runtime in reversed(devices) if ".iOS-" in runtime and int(runtime.split(".iOS-")[1].split("-")[0]) >= 18 for d in devices[runtime] if d["name"].startswith("iPhone")))')
           xcrun simctl bootstatus "$device" -b
-          flutter test --no-pub -d "$device" integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example
+          flutter test --no-pub --coverage --coverage-path=coverage/native.info -d "$device" integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=vault.example
+      - name: Report mobile app integration coverage
+        run: scripts/flutter-integration-coverage.sh "$COVERAGE_PLATFORM"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flutter-${{ env.COVERAGE_PLATFORM }}-integration-coverage
+          path: client/coverage/native.info
+          if-no-files-found: error
+          retention-days: 7
