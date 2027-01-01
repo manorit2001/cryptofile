@@ -7,6 +7,10 @@ use std::sync::Mutex;
 const ANDROID: &str = "android:org.cryptofile.cryptofile";
 const PLAY_REQUEST: &str = "google-drive-file";
 pub(crate) fn client() -> Option<&'static str> {
+    #[cfg(feature = "integration-fixtures")]
+    if let Some(provider) = fixtures::provider() {
+        return provider.mobile_client();
+    }
     let client_id = match std::env::consts::OS {
         "ios" => option_env!("CRYPTOFILE_GOOGLE_IOS_CLIENT_ID"),
         "android" => return Some(ANDROID),
