@@ -63,9 +63,9 @@ jobs:
           export CF_BROWSER_FIXTURE="$RUNNER_TEMP/paired-test.json"
           export VAULT_WASM_NODE="$RUNNER_TEMP/vault-node/vault_core.js"
           trap 'rm -f "$CF_BROWSER_FIXTURE"' EXIT
-          cargo +stable test --locked -p vault-core --lib browser_fixture -- --ignored
           "$RUNNER_TEMP/vault-wbg/bin/wasm-bindgen" --target web --out-dir client/web/vault/pkg \
             target/wasm32-unknown-unknown/debug/vault_core.wasm
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/paired-browsers"
           cp -R .github/playwright "$RUNNER_TEMP/paired"
           npm ci --prefix "$RUNNER_TEMP/paired" --ignore-scripts --no-audit --no-fund
           "$RUNNER_TEMP/paired/node_modules/.bin/playwright" install --with-deps chromium
@@ -75,10 +75,14 @@ jobs:
           server=$!
           trap 'kill "$server"; rm -f "$CF_BROWSER_FIXTURE"' EXIT
           curl --fail --silent --retry-connrefused --retry 5 http://localhost:8787/preview/ -o /dev/null
-          NODE_PATH="$RUNNER_TEMP/paired/node_modules" node --test client/web/vault/storage.test.cjs client/test/paired_browser.cjs
-          rm -f "$CF_BROWSER_FIXTURE"
-          CF_BROWSER_BACKUP=1 cargo +stable test --locked -p vault-core --lib browser_fixture::generate -- --ignored
-          NODE_PATH="$RUNNER_TEMP/paired/node_modules" node --test client/test/paired_browser.cjs
+          export NODE_PATH="$RUNNER_TEMP/paired/node_modules"
+          node --test client/web/vault/storage.test.cjs
+          export CF_BROWSER_ROUNDTRIP=1
+          for backup in 0 1; do
+            rm -f "$CF_BROWSER_FIXTURE"
+            CF_BROWSER_BACKUP=$backup scripts/linux-integration.sh \
+              cargo +stable test --locked -p vault-core --lib browser_fixture::generate -- --ignored --nocapture
+          done
       - name: Exercise Drive on a disposable macOS Keychain
         if: runner.os == 'macOS'
         run: |

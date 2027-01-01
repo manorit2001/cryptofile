@@ -151,17 +151,26 @@ fn generate() -> io::Result<()> {
     let parsed = Package::parse(&invitation)?;
     assert_eq!(parsed.header, repo.header);
     assert_eq!((parsed.head, parsed.announcement), (head, announcement));
+    // Keep the originating native vault at the invitation head for sync back.
+    let fork = tmp.path().join("fork");
+    repo.backup(&fork)?;
+    Repository::initialize_pin(&fork, &pins, &repo.header, Some(head))?;
+    if backup {
+        std::fs::copy(root.join(RECEIPT), fork.join(RECEIPT))?;
+    }
+    let writer =
+        Repository::open_hardware(&fork, "localhost", &mut provider, false)?.checked(&pins)?;
     // Expose the second update only after the browser publishes its own edit.
     let mut updates = Vec::new();
     let mut inventory = repo.verify(head)?.into_iter().collect::<BTreeSet<_>>();
     for text in ["Native fast-forward", "Concurrent native edit"] {
-        let next = repo.import(name, text.as_bytes())?;
-        inventory.extend(repo.verify(next)?);
-        let digest = repo.seal_announcement(next, &inventory)?;
-        assert_eq!(repo.open_announcement(digest)?, (next, inventory.clone()));
+        let next = writer.import(name, text.as_bytes())?;
+        inventory.extend(writer.verify(next)?);
+        let digest = writer.seal_announcement(next, &inventory)?;
+        assert_eq!(writer.open_announcement(digest)?, (next, inventory.clone()));
         let mut data = BTreeMap::new();
         for &id in inventory.iter().chain([&digest]) {
-            data.insert(hex(id), B64.encode(root.read_object(id)?));
+            data.insert(hex(id), B64.encode(fork.read_object(id)?));
         }
         updates.push(json!({"objects": data, "announcement": hex(digest), "content": text}));
     }
@@ -181,5 +190,73 @@ fn generate() -> io::Result<()> {
         fixture["receipt"] = json!(B64.encode(std::fs::read(root.join(RECEIPT))?));
     }
     serde_json::to_writer(File::create_new(path)?, &fixture)?;
+    if std::env::var("CF_BROWSER_ROUNDTRIP").as_deref() == Ok("1") {
+        let drive = browser_drive(tmp.path(), &repo)?;
+        Queue::open(&repo.store, &repo.key)?
+            .bind_account("fixture")
+            .map_err(sync_error)?;
+        assert_eq!(repo.replication_pass(&drive, None, || Ok(()))?.0, "changed");
+        assert_eq!(
+            repo.replication_pass(&drive, None, || Ok(()))?,
+            ("current", 0)
+        );
+        let synced = verify_browser_history(&repo, head)?;
+        drop(drive);
+        drop(repo);
+        let reopened =
+            Repository::open_hardware(&root, "localhost", &mut provider, false)?.checked(&pins)?;
+        assert_eq!(verify_browser_history(&reopened, head)?, synced);
+    }
     Ok(())
+}
+
+fn browser_drive(tmp: &Path, repo: &Repository) -> io::Result<Drive> {
+    let returned = tmp.join("drive.json");
+    let status = std::process::Command::new("node")
+        .args(["--test", "client/test/paired_browser.cjs"])
+        .env("CF_BROWSER_RETURN", &returned)
+        .status()?;
+    assert!(status.success());
+    let files: Vec<(String, String, String)> = serde_json::from_reader(File::open(returned)?)?;
+    let drive = Drive::offline().for_vault(&repo.vault);
+    let mut fixture = drive.fixture.as_ref().unwrap().lock().unwrap();
+    for (id, name, data) in files {
+        let bytes = B64.decode(data).unwrap();
+        assert_eq!(id, blake3::hash(&bytes).to_hex().as_str());
+        assert!(fixture.files.insert(id, (name, bytes)).is_none());
+    }
+    drop(fixture);
+    Ok(drive)
+}
+
+fn verify_browser_history(repo: &Repository, base: ObjectId) -> io::Result<String> {
+    let history = repo.history(&[])?;
+    let edits = [
+        None, // Deleted after rename.
+        Some(("renamed.txt", "second version")),
+        Some(("added.txt", "second version")),
+        Some(("added.txt", "first version")),
+        None, // Native fast-forward.
+        None, // Invitation.
+    ];
+    assert_eq!(history.len(), edits.len());
+    assert_eq!(history.last().unwrap().snapshot, hex(base));
+    for pair in history.windows(2) {
+        assert_eq!(pair[0].parents, [pair[1].snapshot.clone()]);
+    }
+    for (revision, added) in history.iter().zip(edits) {
+        assert_eq!(revision.head, revision.snapshot == history[0].snapshot);
+        let snapshot = parse_id(&revision.snapshot)?;
+        let hello = if snapshot == base {
+            "Hello from the native vault!\n"
+        } else {
+            "Native fast-forward"
+        };
+        assert_eq!(repo.restore(snapshot, "hello.txt")?, hello.as_bytes());
+        assert_eq!(revision.files.len(), 1 + usize::from(added.is_some()));
+        if let Some((name, bytes)) = added {
+            assert_eq!(repo.restore(snapshot, name)?, bytes.as_bytes());
+        }
+    }
+    Ok(history[0].snapshot.clone())
 }

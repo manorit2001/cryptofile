@@ -402,6 +402,11 @@ test('native Drive discovery and invitation, primary passkey, verified download 
     listing.push(hidden);
     await reopenWriter();
     assert.equal(uploaded, count);
+    // Hand native the actual Drive contents before introducing a conflicting head.
+    if (process.env.CF_BROWSER_RETURN) {
+      const drive = listing.map(({ id, name }) => [id, name, files.get(id).toString('base64url')]);
+      await writeFile(process.env.CF_BROWSER_RETURN, JSON.stringify(drive), { flag: 'wx' });
+    }
     publishNative(fixture.updates[1]);
     await sync(/Conflicting revisions/);
     assert.equal(uploaded, count);
