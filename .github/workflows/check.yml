@@ -52,9 +52,11 @@ jobs:
           cargo +stable test --locked -p vault-core --lib browser_fixture -- --ignored
           "$RUNNER_TEMP/vault-wbg/bin/wasm-bindgen" --target web --out-dir client/web/vault/pkg \
             target/wasm32-unknown-unknown/debug/vault_core.wasm
-          npm install --prefix "$RUNNER_TEMP/paired" --no-audit --no-fund playwright@1.58.2
+          cp -R .github/playwright "$RUNNER_TEMP/paired"
+          npm ci --prefix "$RUNNER_TEMP/paired" --ignore-scripts --no-audit --no-fund
           "$RUNNER_TEMP/paired/node_modules/.bin/playwright" install --with-deps chromium
-          export CRYPTOFILE_BROWSER_CHECKPOINTS="$(mktemp -d)"
+          CRYPTOFILE_BROWSER_CHECKPOINTS=$(mktemp -d)
+          export CRYPTOFILE_BROWSER_CHECKPOINTS
           python3 -B scripts/serve_pwa.py &
           server=$!
           trap 'kill "$server"; rm -f "$CF_BROWSER_FIXTURE"' EXIT
@@ -81,7 +83,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gnome-keyring libsecret-1-0 dbus
           export CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup"
-          export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
+          HOME=$(mktemp -d)
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          export HOME XDG_RUNTIME_DIR
           export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config"
           dbus-run-session -- bash -ec '
             printf test-fixture | gnome-keyring-daemon --unlock --components=secrets

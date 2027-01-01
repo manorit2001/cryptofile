@@ -7,13 +7,14 @@ permissions:
   contents: read
 
 jobs:
+  # actionlint 1.7.12 rejects the newer $/ syntax for same-repository calls.
   checks:
     if: github.repository == 'manorit2001/cryptofile' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
-    uses: ./.github/workflows/check.yml
+    uses: ./.github/workflows/check.yml  # zizmor: ignore[self-repository]
 
   inventory:
     needs: checks
-    uses: ./.github/workflows/maintenance.yml
+    uses: ./.github/workflows/maintenance.yml  # zizmor: ignore[self-repository]
     with:
       inventory-only: true
 
@@ -22,25 +23,25 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: ./.github/workflows/windows-release.yml
+    uses: ./.github/workflows/windows-release.yml  # zizmor: ignore[self-repository]
     secrets:
       CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_SECRET }}
 
   macos:
     needs: checks
-    uses: ./.github/workflows/macos-release.yml
+    uses: ./.github/workflows/macos-release.yml  # zizmor: ignore[self-repository]
     secrets:
       CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_MACOS_CLIENT_SECRET }}
 
   linux:
     needs: checks
-    uses: ./.github/workflows/linux-release.yml
+    uses: ./.github/workflows/linux-release.yml  # zizmor: ignore[self-repository]
     secrets:
       CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET: ${{ secrets.CRYPTOFILE_GOOGLE_LINUX_CLIENT_SECRET }}
 
   ios:
     needs: checks
-    uses: ./.github/workflows/ios-release.yml
+    uses: ./.github/workflows/ios-release.yml  # zizmor: ignore[self-repository]
     with:
       master-release: true
 
@@ -201,7 +202,7 @@ jobs:
             mv "$asset" dist/
           done
           cd dist
-          sha256sum * > SHA256SUMS
+          sha256sum -- * > SHA256SUMS
       - name: Attest signed packages and checksum manifest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:

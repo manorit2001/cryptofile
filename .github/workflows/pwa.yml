@@ -7,6 +7,7 @@ on:
       - 'client/web/passkeys.mjs'
       - 'scripts/serve_pwa.py'
       - 'scripts/test_serve_pwa.py'
+      - '.github/playwright/**'
       - '.github/workflows/pwa.yml'
   workflow_dispatch:
 permissions:
@@ -25,7 +26,8 @@ jobs:
         run: python3 -B -m unittest discover -s scripts -p test_serve_pwa.py -v
       - name: Install Chromium for the browser test
         run: |
-          npm install --prefix "$RUNNER_TEMP/pwa" --no-audit --no-fund playwright@1.58.2
+          cp -R .github/playwright "$RUNNER_TEMP/pwa"
+          npm ci --prefix "$RUNNER_TEMP/pwa" --ignore-scripts --no-audit --no-fund
           "$RUNNER_TEMP/pwa/node_modules/.bin/playwright" install --with-deps chromium
       - name: Check encrypted vault storage in Chromium
         run: NODE_PATH="$RUNNER_TEMP/pwa/node_modules" node --test client/web/vault/storage.test.cjs
