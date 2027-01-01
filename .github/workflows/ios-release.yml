@@ -123,10 +123,10 @@ jobs:
           openssl x509 -in "$work/cert.pem" -checkend 0 -noout
           fingerprint=$(openssl x509 -in "$work/cert.pem" -outform der | shasum -a 256 | cut -d ' ' -f 1 | tr '[:lower:]' '[:upper:]')
           [[ $fingerprint == "$(printf '%s' "$APPLE_CERT_SHA256" | tr -d ':' | tr '[:lower:]' '[:upper:]')" ]]
-          openssl x509 -in "$work/cert.pem" -noout -subject -nameopt RFC2253 | grep -Eq "(^|,)OU=$APPLE_TEAM_ID(,|$)"
+          openssl x509 -in "$work/cert.pem" -noout -subject -nameopt RFC2253 | grep -E "(^|,)OU=$APPLE_TEAM_ID(,|$)" > /dev/null
           cp "$work/profile.mobileprovision" "$app/embedded.mobileprovision"
           while IFS= read -r -d '' file; do
-            if file "$file" | grep -q 'Mach-O'; then codesign --force --sign "$identity" --keychain "$keychain" --timestamp=none "$file"; fi
+            if file "$file" | grep 'Mach-O' > /dev/null; then codesign --force --sign "$identity" --keychain "$keychain" --timestamp=none "$file"; fi
           done < <(find "$app/Frameworks" -type f -print0)
           while IFS= read -r -d '' framework; do
             codesign --force --sign "$identity" --keychain "$keychain" --timestamp=none "$framework"
