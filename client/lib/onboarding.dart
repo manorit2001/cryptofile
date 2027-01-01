@@ -291,6 +291,12 @@ extension _Onboarding on _HomeState {
               value: usePasskeys,
               onChanged: (v) => setState(() => usePasskeys = v),
             ),
+          if (!passkeys)
+            const Text(
+              'Direct mode requires a native app and the enrolled security key. '
+              'It cannot unlock a vault in the browser. Using the same key across '
+              'Windows and Linux, Android or iOS has not been verified.',
+            ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Set up two keys now'),
