@@ -178,7 +178,9 @@ pub fn decrypt_chunk(key: &[u8; 32], id: ObjectId, bytes: &[u8]) -> io::Result<V
     }
     XChaCha20Poly1305::new(key.into())
         .decrypt(
-            (&bytes[PREFIX.len()..HEADER]).into(),
+            bytes[PREFIX.len()..HEADER]
+                .try_into()
+                .map_err(|_| invalid())?,
             Payload {
                 msg: &bytes[HEADER..],
                 aad: PREFIX,

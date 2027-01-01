@@ -113,7 +113,7 @@ impl Channel {
     pub fn open(&self, data: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
         let (nonce, body) = data.split_at_checked(24).ok_or_else(invalid)?;
         XChaCha20Poly1305::new((&*self.key).into())
-            .decrypt(nonce.into(), body)
+            .decrypt(nonce.try_into().map_err(|_| invalid())?, body)
             .map(Zeroizing::new)
             .map_err(|_| invalid())
     }
