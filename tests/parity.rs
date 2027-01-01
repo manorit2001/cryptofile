@@ -2,14 +2,19 @@ use std::{
     fs,
     io::{self, Write},
     process::{Command, Stdio},
+    sync::Mutex,
 };
 use vault_core::{
     repository::{hex, Repository},
     ObjectId, Store,
 };
 
+// Between fork and exec, the repair child can keep the reserve test's write lock alive.
+static CLI_SPAWN: Mutex<()> = Mutex::new(());
+
 #[test]
 fn reserve_is_checked_before_any_stripe_is_written() -> io::Result<()> {
+    let _guard = CLI_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("repo");
     let secret = Repository::create(&root)?;
@@ -58,6 +63,7 @@ fn cli_repairs_from_backup_layout_after_primary_layout_and_chunk_loss() -> io::R
     fs::remove_file(root.join(hex(layout)))?;
     fs::remove_file(root.join(hex(chunk)))?;
     assert!(repo.repair(&Store::open(&stage)?, layout).is_err());
+    let guard = CLI_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
     let mut child = Command::new(env!("CARGO_BIN_EXE_vault"))
         .arg("repair-from")
         .arg(&root)
@@ -67,6 +73,7 @@ fn cli_repairs_from_backup_layout_after_primary_layout_and_chunk_loss() -> io::R
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()?;
+    drop(guard);
     child
         .stdin
         .take()

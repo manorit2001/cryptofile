@@ -572,8 +572,27 @@ impl Drive {
         drive.fixture = Some(Default::default());
         drive
     }
+    /// Synthetic credential for repository journeys against a local HTTP fixture.
+    #[cfg(feature = "integration-fixtures")]
+    pub fn fixture_token(port: u16) -> String {
+        format!("fixture:loopback:{port}")
+    }
     pub fn new(access_token: &str) -> Self {
-        let agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder();
+        let base = BASE.to_owned();
+        #[cfg(feature = "integration-fixtures")]
+        let (config, base, access_token) = match access_token
+            .strip_prefix("fixture:loopback:")
+            .and_then(|port| port.parse::<u16>().ok())
+        {
+            Some(port) => (
+                config.proxy(None),
+                format!("http://127.0.0.1:{port}"),
+                "fixture",
+            ),
+            None => (config, base, access_token),
+        };
+        let agent = config
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
@@ -588,7 +607,7 @@ impl Drive {
             folder: OnceLock::new(),
             folder_lock: std::sync::Mutex::new(()),
             pairing_owned: std::sync::Mutex::new(BTreeSet::new()),
-            base: BASE.into(),
+            base,
             #[cfg(test)]
             fixture: None,
         }

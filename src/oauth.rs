@@ -14,6 +14,45 @@ use zeroize::Zeroizing;
 
 pub(crate) mod mobile;
 
+#[cfg(feature = "integration-fixtures")]
+#[doc(hidden)]
+pub mod fixtures {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    pub trait Provider {
+        fn desktop_client(&self) -> Option<&'static str> {
+            None
+        }
+        fn mobile_client(&self) -> Option<&'static str>;
+        fn open(&self, url: &str) -> Result<(), Error>;
+        fn post(
+            &self,
+            endpoint: &str,
+            form: &[u8],
+        ) -> Result<ureq::http::Response<ureq::Body>, Error>;
+    }
+
+    thread_local! {
+        static PROVIDER: RefCell<Option<Rc<dyn Provider>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn provider() -> Option<Rc<dyn Provider>> {
+        PROVIDER.with_borrow(Clone::clone)
+    }
+
+    pub fn with_provider(provider: Rc<dyn Provider>, run: impl FnOnce()) {
+        struct Restore(Option<Rc<dyn Provider>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PROVIDER.set(self.0.take());
+            }
+        }
+        let _restore = Restore(PROVIDER.replace(Some(provider)));
+        run();
+    }
+}
+
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const WAIT: Duration = Duration::from_secs(300);
@@ -40,6 +79,10 @@ pub struct Config<'a> {
 
 // Mobile requires the native redirect flow; never send it through desktop loopback.
 fn desktop_credentials() -> (Option<&'static str>, Option<&'static str>) {
+    #[cfg(feature = "integration-fixtures")]
+    if let Some(provider) = fixtures::provider() {
+        return (provider.desktop_client(), None);
+    }
     match std::env::consts::OS {
         "windows" => (
             option_env!("CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID"),
@@ -159,6 +202,10 @@ fn io_error(error: Error) -> io::Error {
 }
 
 fn open_browser(url: &str) -> Result<(), Error> {
+    #[cfg(feature = "integration-fixtures")]
+    if let Some(provider) = fixtures::provider() {
+        return provider.open(url);
+    }
     #[cfg(target_os = "windows")]
     let mut command = {
         let root = std::env::var_os("SystemRoot").ok_or(Error::Browser)?;
@@ -388,12 +435,11 @@ fn token_http_error(status: u16) -> Error {
     }
 }
 
-fn post(endpoint: &str, fields: &[(&str, &str)]) -> Result<ureq::Body, Error> {
-    let body = Zeroizing::new(
-        form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(fields)
-            .finish(),
-    );
+fn send(endpoint: &str, body: &[u8]) -> Result<ureq::http::Response<ureq::Body>, Error> {
+    #[cfg(feature = "integration-fixtures")]
+    if let Some(provider) = fixtures::provider() {
+        return provider.post(endpoint, body);
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .max_redirects(0)
@@ -402,11 +448,20 @@ fn post(endpoint: &str, fields: &[(&str, &str)]) -> Result<ureq::Body, Error> {
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
-    let response = agent
+    agent
         .post(endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .send(body.as_bytes())
-        .map_err(|_| Error::Transport)?;
+        .send(body)
+        .map_err(|_| Error::Transport)
+}
+
+fn post(endpoint: &str, fields: &[(&str, &str)]) -> Result<ureq::Body, Error> {
+    let body = Zeroizing::new(
+        form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(fields)
+            .finish(),
+    );
+    let response = send(endpoint, body.as_bytes())?;
     if response.status() != 200 {
         let status = i64::from(response.status().as_u16());
         let body = response

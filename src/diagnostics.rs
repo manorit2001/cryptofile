@@ -415,12 +415,16 @@ mod tests {
         )
         .unwrap();
         assert!(!read().contains("private path"));
+        // Parallel tests can log between clear() and read(). Track our own records.
+        let marker = format!(r#""code":{}"#, i64::MAX);
         for _ in 0..6000 {
-            event("start", "success", None);
+            event("start", "success", Some(i64::MAX));
         }
-        assert!(read().len() <= 2 * LIMIT as usize);
+        let report = read();
+        assert!(report.len() <= 2 * LIMIT as usize);
+        assert!(report.contains(&marker));
         assert!(temp.path().join("events.1.jsonl").exists());
         clear();
-        assert!(read().is_empty());
+        assert!(!read().contains(&marker));
     }
 }
