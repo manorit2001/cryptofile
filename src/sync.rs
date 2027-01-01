@@ -157,7 +157,10 @@ impl<'a> Queue<'a> {
                 let (nonce, ciphertext) = bytes.split_at(24);
                 let plain = Zeroizing::new(
                     XChaCha20Poly1305::new((&*key).into())
-                        .decrypt(nonce.into(), ciphertext)
+                        .decrypt(
+                            nonce.try_into().map_err(|_| io::ErrorKind::InvalidData)?,
+                            ciphertext,
+                        )
                         .map_err(|_| io::ErrorKind::InvalidData)?,
                 );
                 serde_json::from_slice(&plain)?
