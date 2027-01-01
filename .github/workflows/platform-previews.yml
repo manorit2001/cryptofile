@@ -11,7 +11,7 @@ jobs:
     env:
       CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: cargo build --release --workspace --locked
@@ -59,7 +59,7 @@ jobs:
           install -m 0644 ../target/release/libvault_bridge.so "$bundle/lib/libvault_bridge.so"
           test -x "$bundle/cryptofile"
           tar -czf "$RUNNER_TEMP/cryptofile-linux-x64.tar.gz" -C "$RUNNER_TEMP" cryptofile
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cryptofile-linux-x64-preview
           path: ${{ runner.temp }}/cryptofile-linux-x64.tar.gz
@@ -71,7 +71,7 @@ jobs:
       CRYPTOFILE_PASSKEY_RP: ${{ vars.CRYPTOFILE_PASSKEY_RP }}
       CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID: ${{ vars.CRYPTOFILE_GOOGLE_WINDOWS_CLIENT_ID }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build with Windows WebAuthn
@@ -117,7 +117,7 @@ jobs:
           }
           & ..\.github\scripts\check-windows.ps1 -Directory $dir
           flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true "--dart-define=VAULT_CLI=$dir\vault.exe" "--dart-define=VAULT_LIBRARY=$dir\vault_bridge.dll"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cryptofile-windows-x64
           # upload-artifact creates the download ZIP itself.
@@ -130,7 +130,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Flutter and fetch locked Rust dependencies
@@ -149,7 +149,7 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk" sh scripts/android.sh arm64-v8a
           cd client
           flutter build apk --debug --no-pub --target-platform=android-arm64 --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cryptofile-android-arm64-debug
           path: client/build/app/outputs/flutter-apk/app-debug.apk
@@ -159,7 +159,7 @@ jobs:
   apple:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Prepare unsigned device build
@@ -190,7 +190,7 @@ jobs:
           nm -gU "$app" | grep '_vault_passkey_request$'
       - name: Archive unsigned iOS device build
         run: ditto -c -k --keepParent "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app" "$RUNNER_TEMP/ios-unsigned.zip"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cryptofile-ios-unsigned
           path: ${{ runner.temp }}/ios-unsigned.zip
@@ -215,7 +215,7 @@ jobs:
           app=client/build/macos/Build/Products/Release/cryptofile.app
           test -x "$app/Contents/MacOS/cryptofile"
           ditto -c -k --keepParent --sequesterRsrc "$app" "$RUNNER_TEMP/cryptofile-macos.zip"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cryptofile-macos-preview
           path: ${{ runner.temp }}/cryptofile-macos.zip
@@ -226,7 +226,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Package the local browser preview with the release WASM library
