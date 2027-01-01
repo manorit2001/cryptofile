@@ -111,6 +111,10 @@ impl Provider for Google {
         self.callback.replace(Some(thread::spawn(move || {
             let send = |query: &str, headers: &str, status: &str| {
                 let mut socket = TcpStream::connect(&host).unwrap();
+                if invalid && status == "HTTP/1.1 200" {
+                    // Let the listener accept the valid callback before any bytes arrive.
+                    thread::sleep(Duration::from_millis(150));
+                }
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();

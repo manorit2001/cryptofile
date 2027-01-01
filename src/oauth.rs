@@ -291,13 +291,17 @@ fn connect_inner(config: Config<'_>, check: &impl Fn() -> io::Result<()>) -> Res
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // macOS inherits the listener's nonblocking mode; receive uses a read deadline.
+                stream.set_nonblocking(false).map_err(|_| Error::Loopback)?;
                 let result = receive(&mut stream, &host, &state);
                 let status = if result.is_ok() {
                     "200 OK"
                 } else {
                     "400 Bad Request"
                 };
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                stream
+                    .set_write_timeout(Some(Duration::from_millis(500)))
+                    .map_err(|_| Error::Loopback)?;
                 let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nReturn to the app to check sign-in.");
                 match result {
                     Err(Error::InvalidCallback) => continue,
