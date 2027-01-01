@@ -2,12 +2,20 @@
 
 The `android-release.yml` workflow handles both the standalone Android branch
 and the full release. Pull requests run checks. Merging code builds previews. To
-request a signed prerelease, select **Run workflow** on the
+request a signed build, select **Run workflow** on the
 [signed release workflow](https://github.com/manorit2001/cryptofile/actions/workflows/android-release.yml)
-and choose the protected `master` branch. This reruns the core checks,
+and choose the protected `master` branch.
+
+- Leave `stable_version` blank for a signed prerelease tagged `master-<full commit SHA>`.
+- For an official release, first complete the [release gates](../PLAN.md#release-and-ongoing-maintenance).
+  Enter `vX.Y.Z` matching the version in `client/pubspec.yaml` without its `+build`
+  suffix. The workflow checks this before signing and marks the result as the
+  latest stable release. Use a new version for a different commit.
+
+Either choice reruns the core checks,
 builds and verifies the Windows x64,
 macOS, Linux x64, Android ARM64, and iOS packages, then publishes one GitHub
-prerelease tagged `master-<full commit SHA>`. The release includes the packages,
+release. The release includes the packages,
 `cryptofile-source.spdx.json` and `SHA256SUMS`. The source inventory lists
 detected dependencies, not the exact contents of each binary. The workflow attests the packages and manifest before
 publication. From the directory containing all release downloads, verify:
@@ -19,7 +27,7 @@ gh attestation verify SHA256SUMS --repo manorit2001/cryptofile \
 sha256sum -c SHA256SUMS
 ```
 
-Replace `<full-commit-sha>` with the commit from the release tag. The release
+Replace `<full-commit-sha>` with the commit pointed to by the release tag. The release
 stays unpublished if a required build, signature check,
 notarization, or approval is missing. A rerun can finish a draft for the same
 commit without replacing an already published release.
