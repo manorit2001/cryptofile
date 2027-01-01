@@ -20,6 +20,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install verified scanners
+        id: install
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
@@ -40,17 +41,39 @@ jobs:
           tar -xzf scanner.tar -C quality-bin --strip-components=1 cargo-machete-v0.10.1-x86_64-unknown-linux-musl/cargo-machete
           echo "$RUNNER_TEMP/quality-bin" >> "$GITHUB_PATH"
       - name: actionlint
-        continue-on-error: true
-        run: actionlint -color
+        id: actionlint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        # actionlint only sees workflow_call secrets, not protected signing environments.
+        run: |
+          actionlint -color \
+            -ignore '^property "linux_gpg_(private_key|passphrase)" is not defined in object type .*cryptofile_google_linux_client_secret: string;' \
+            -ignore '^property "apple_(developer_id_(p12_base64|p12_password|profile_base64)|notary_(apple_id|app_password))" is not defined in object type .*cryptofile_google_macos_client_secret: string;'
       - name: zizmor (offline)
-        continue-on-error: true
-        run: zizmor --offline --no-config --no-ignores .github/workflows
+        id: zizmor
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: zizmor --offline --strict-collection --no-config .github/workflows
       - name: ShellCheck
-        continue-on-error: true
+        id: shellcheck
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: git ls-files -z '*.sh' | xargs -0 -r shellcheck
       - name: Ruff
-        continue-on-error: true
-        run: ruff check --isolated .
+        id: ruff
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: ruff check --isolated --target-version py310 .
       - name: cargo-machete
-        continue-on-error: true
+        id: machete
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: cargo-machete --skip-target-dir
+      - name: Summarize quality checks
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '| Check | Result |'
+            echo '| --- | --- |'
+            echo '| Scanner installation | ${{ steps.install.outcome }} |'
+            echo '| actionlint | ${{ steps.actionlint.outcome }} |'
+            echo '| zizmor | ${{ steps.zizmor.outcome }} |'
+            echo '| ShellCheck | ${{ steps.shellcheck.outcome }} |'
+            echo '| Ruff | ${{ steps.ruff.outcome }} |'
+            echo '| cargo-machete | ${{ steps.machete.outcome }} |'
+          } >> "$GITHUB_STEP_SUMMARY"
