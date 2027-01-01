@@ -1,4 +1,4 @@
-//! Linux FFI journey only. The normal bridge has no route to these providers.
+//! Debug FFI journey only. The normal bridge has no route to these providers.
 use super::{Custody, HardwareHost};
 use crate::{
     keys::{PrfMode, Secret, VerifiedPrf},
@@ -8,17 +8,22 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    io::{self, Write},
+    cell::Cell,
+    io::{self, Read, Write},
     net::{Ipv4Addr, TcpStream},
     path::Path,
     rc::Rc,
 };
 use url::Url;
 
-struct Google(u16, &'static str);
+struct Google {
+    port: u16,
+    client: &'static str,
+    callback: Cell<Option<TcpStream>>,
+}
 impl fixtures::Provider for Google {
     fn desktop_client(&self) -> Option<&'static str> {
-        Some(self.1)
+        Some(self.client)
     }
     fn mobile_client(&self) -> Option<&'static str> {
         None
@@ -36,16 +41,31 @@ impl fixtures::Provider for Google {
         let state = param("state")?;
         let mut callback =
             TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map_err(|_| Error::Loopback)?;
-        write!(
-            callback,
-            "GET /?state={state}&code=fixture HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-        )
-        .map_err(|_| Error::Loopback)
+        let request =
+            format!("GET /?state={state}&code=fixture HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        callback
+            .write_all(request.as_bytes())
+            .map_err(|_| Error::Loopback)?;
+        // The listener accepts the browser connection only after open returns.
+        self.callback.set(Some(callback));
+        Ok(())
     }
     fn post(&self, endpoint: &str, _: &[u8]) -> Result<ureq::http::Response<ureq::Body>, Error> {
         assert_eq!(endpoint, "https://oauth2.googleapis.com/token");
+        if let Some(mut socket) = self.callback.take() {
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .map_err(|_| Error::Loopback)?;
+            let mut reply = String::new();
+            socket
+                .read_to_string(&mut reply)
+                .map_err(|_| Error::Loopback)?;
+            if !reply.starts_with("HTTP/1.1 200 OK\r\n") {
+                return Err(Error::InvalidCallback);
+            }
+        }
         let reply = json!({
-            "access_token": Drive::fixture_token(self.0), "refresh_token": "fixture",
+            "access_token": Drive::fixture_token(self.port), "refresh_token": "fixture",
             "token_type": "Bearer", "scope": "https://www.googleapis.com/auth/drive.file",
             "expires_in": 3600
         });
@@ -85,18 +105,27 @@ impl VerifiedPrf for Key {
 pub fn dispatch(
     root: &Path,
     input: &[u8],
+    #[cfg(not(target_os = "linux"))] base: impl FnOnce() -> io::Result<std::path::PathBuf>,
     store: &dyn Custody,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<Value> {
-    let profile = root.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let config = super::parse_request(root, input)?.0.op == "get-config";
-    let base = std::env::var_os("CRYPTOFILE_TEST_ROOT").ok_or(io::ErrorKind::PermissionDenied)?;
-    if !config
-        && !profile
-            .canonicalize()?
-            .starts_with(Path::new(&base).canonicalize()?)
+    let profile = root.parent().unwrap_or(root);
+    #[cfg(target_os = "linux")]
     {
-        return Err(io::ErrorKind::PermissionDenied.into());
+        let base =
+            std::env::var_os("CRYPTOFILE_TEST_ROOT").ok_or(io::ErrorKind::PermissionDenied)?;
+        if !config
+            && !profile
+                .canonicalize()?
+                .starts_with(Path::new(&base).canonicalize()?)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if !config {
+        validate_profile(&base()?, root, profile)?;
     }
     // Each installation has its own OAuth client and therefore a separate token slot.
     let client = match profile.file_name().and_then(|n| n.to_str()) {
@@ -114,7 +143,12 @@ pub fn dispatch(
             .map_err(|_| io::ErrorKind::InvalidInput)?
     };
     let mut result = Err(io::ErrorKind::Unsupported.into());
-    fixtures::with_provider(Rc::new(Google(port, client)), || {
+    let google = Rc::new(Google {
+        port,
+        client,
+        callback: Cell::default(),
+    });
+    fixtures::with_provider(google, || {
         let host = HardwareHost {
             direct: Some(&mut Key),
             webauthn: None,
@@ -130,5 +164,40 @@ pub fn dispatch(
             true,
         );
     });
-    result
+    let mut result = result?;
+    if config && cfg!(any(target_os = "android", target_os = "ios")) {
+        // The fixture completes OAuth over loopback without a native redirect.
+        result["mobile_oauth"] = json!(false);
+        result["play_services"] = json!(false);
+    }
+    Ok(result)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn validate_profile(base: &Path, root: &Path, profile: &Path) -> io::Result<()> {
+    let denied = io::ErrorKind::PermissionDenied;
+    let run = profile.parent().ok_or(denied)?;
+    let name = run.file_name().and_then(|n| n.to_str()).ok_or(denied)?;
+    let expected = base
+        .canonicalize()?
+        .join(name)
+        .join(profile.file_name().ok_or(denied)?);
+    if !name.starts_with("cf-drive-")
+        || name == "cf-drive-"
+        || root != profile.join("vault")
+        || profile.canonicalize()? != expected
+    {
+        return Err(denied.into());
+    }
+    for child in ["vault", "checkpoints", "drive.port"] {
+        let path = profile.join(child);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() || path.canonicalize()? != expected.join(child) => {
+                return Err(denied.into())
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
+    }
+    Ok(())
 }
