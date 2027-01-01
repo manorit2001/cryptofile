@@ -32,7 +32,8 @@ Android signing waits for Windows, macOS, Linux and iOS to succeed so a
 failed platform cannot prompt an unnecessary Android approval. The master
 branch requires an up-to-date pull request, resolved review threads and
 passing Linux, Windows, macOS, Flutter, Android, iOS, quality and dependency
-jobs. Quality and dependency findings can still be advisory. The rules enforce
+jobs. A failed quality scanner fails the PR check. The job summary lists each
+scanner result. Dependency policy findings remain advisory. The rules enforce
 linear history and block direct pushes, force-pushes and deletion. GitHub
 automatically deletes merged source branches.
 
