@@ -7,6 +7,7 @@ import 'package:cryptofile/vault.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 // Isolate the app's real history file even when running on a developer's desktop.
 // ignore: depend_on_referenced_packages
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
@@ -23,15 +24,17 @@ class _Journey {
   final WidgetTester tester;
   late final Directory temp;
   String path(String name) => p.join(temp.path, name);
+  bool privateRoot = false;
   String get root => path('Field notes');
   String get copy => path('Offline copy');
 
-  Future<void> start({SetupTransport? credentials}) async {
+  Future<void> start({SetupTransport? credentials, Directory? parent}) async {
     if (!tester.testTextInput.isRegistered) {
       tester.testTextInput.register();
       addTearDown(tester.testTextInput.unregister);
     }
-    temp = await Directory.systemTemp.createTemp('onboarding-');
+    privateRoot = parent != null;
+    temp = await (parent ?? Directory.systemTemp).createTemp('onboarding-');
     final original = PathProviderPlatform.instance;
     PathProviderPlatform.instance = _Support(temp.path);
     addTearDown(() async {
@@ -46,6 +49,7 @@ class _Journey {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpWidget(
       VaultApp(
+        root: privateRoot ? root : null,
         transport: credentials ?? nativeRequest,
         runtimeConfig: credentials != null,
       ),
@@ -228,6 +232,30 @@ class _Credentials {
 }
 
 void onboardingJourneys() {
+  testWidgets('confirm a new vault key and reopen it in app-private storage', (
+    tester,
+  ) async {
+    final ui = _Journey(tester);
+    await ui.start(parent: await getApplicationSupportDirectory());
+    await ui.tap('New vault');
+    await ui.tap('Create vault');
+    final key = ui.recovery();
+    await ui.enter('Recovery key', 'wrong');
+    await ui.tap('Confirm key and open');
+    ui.shows('Recovery key does not match.');
+    await ui.enter('Recovery key', key);
+    await ui.tap('Confirm key and open');
+    ui.shows('My files');
+    await ui.tap('Lock');
+    expect(ui.value('Recovery key'), isEmpty);
+    await ui.launch();
+    await ui.enter('Recovery key', key);
+    await ui.tap('Unlock');
+    ui.shows('My files');
+    await ui.tap('Lock');
+    await ui.finish();
+  });
+  if (!Platform.isLinux) return;
   testWidgets('create, lock and reopen a native vault from persisted history', (
     tester,
   ) async {

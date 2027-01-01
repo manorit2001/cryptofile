@@ -72,6 +72,45 @@ void main() {
     );
   });
 
+  testWidgets('binary edits preserve the original version across a lock', (
+    tester,
+  ) async {
+    final parent = await getApplicationSupportDirectory();
+    final dir = await parent.createTemp('binary-history-');
+    addTearDown(() async {
+      lockNative();
+      await dir.delete(recursive: true);
+    });
+    final root = p.join(dir.path, 'vault');
+    final vault = Vault(root, nativeRequest);
+    final secret = await vault.init();
+    final original = Uint8List.fromList([0, 255, 128, 1]);
+    final replacement = Uint8List.fromList([255, 0, 13, 10, 0]);
+    await vault.importDocument(secret, 'sample.bin', original);
+    final first = (await vault.list(secret)).single;
+    await vault.replaceEntry(
+      secret,
+      first,
+      first.files.single,
+      document: replacement,
+    );
+    lockNative();
+
+    final reopened = Vault(root, nativeRequest);
+    final versions = await reopened.list(secret);
+    final current = versions.singleWhere((v) => v.head);
+    final previous = versions.singleWhere((v) => v.snapshot == first.snapshot);
+    expect(previous.head, isFalse);
+    expect(
+      await reopened.exportDocument(secret, current, current.files.single),
+      orderedEquals(replacement),
+    );
+    expect(
+      await reopened.exportDocument(secret, previous, previous.files.single),
+      orderedEquals(original),
+    );
+  });
+
   testWidgets(
     'open a real vault, show the file, lock and invalidate the session',
     (tester) async {
@@ -110,10 +149,9 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
-  if (Platform.isLinux || Platform.isWindows) driveJourneys();
-  if (Platform.isLinux) {
-    fileJourneys();
-    onboardingJourneys();
-    desktopJourneys();
-  }
+  driveJourneys();
+  documentJourneys();
+  fileJourneys();
+  onboardingJourneys();
+  if (Platform.isLinux) desktopJourneys();
 }

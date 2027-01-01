@@ -91,6 +91,19 @@ jobs:
           security unlock-keychain -p "$password" "$keychain"
           security default-keychain -d user -s "$keychain"
           cargo test --locked -p vault-bridge macos_drive::tests::disposable_keychain_entry -- --ignored --exact
+      - name: Install Flutter
+        if: runner.os == 'macOS'
+        run: &install-flutter |
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Exercise Flutter and the embedded Rust bridge on macOS
+        if: runner.os == 'macOS'
+        working-directory: client
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo fetch --locked
+          flutter pub get --enforce-lockfile
+          flutter test --no-pub -d macos integration_test/native_test.dart --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
       - name: Exercise Drive on an isolated Linux keyring
         if: runner.os == 'Linux'
         run: |
@@ -124,9 +137,7 @@ jobs:
             LC_ALL=C grep -aFq -- "$CRYPTOFILE_GOOGLE_LINUX_CLIENT_ID" target/release/libvault_bridge.so
           fi
       - name: Install Flutter
-        run: |
-          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+        run: *install-flutter
       - name: Check browser WebAuthn adapter
         run: node --test client/test/passkeys.test.mjs
       - name: Exercise Dart and both Rust transports
