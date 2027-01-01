@@ -1,5 +1,20 @@
 # Direct security keys
 
+Direct security-key mode is suitable for local use in the native app. You can
+open the same vault on another native installation with compatible direct-key
+support using the same enrolled credential on your physical security key.
+Windows and the libfido2 adapters on Linux, Android and iOS use the same
+raw CTAP2 slot format. Reopening a vault with the same physical key across
+Windows and these platforms has not been verified. Test with a disposable
+vault before relying on that combination.
+
+Fresh installations do not automatically share a vault. Sharing, copying, or
+syncing the encrypted vault makes it available elsewhere but does not grant
+access to unlock it.
+
+To open the same vault in both the browser and the native app, use [passkey
+mode](passkeys.md) with WebAuthn PRF, even if you use the same physical key.
+
 On Linux, Android and iOS the `vault-bridge/ctap2` feature links libfido2. Direct credentials use
 `com.manorit.cryptofile` on every host. The signed vault header distinguishes
 raw CTAP2 `hmac-secret` from WebAuthn PRF. Previous WebAuthn slots retain their
