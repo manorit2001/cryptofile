@@ -10,9 +10,10 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
   await page.route('http://localhost/**', (route) => route.request().url().endsWith('storage.mjs')
     ? route.fulfill({ path: join(__dirname, 'storage.mjs'), contentType: 'text/javascript' })
     : route.fulfill({ body: '<!doctype html>', contentType: 'text/html' }));
+  const stopCoverage = await require('../../test/browser_coverage.cjs')(page);
   await page.goto('http://localhost/');
   await page.evaluate(async () => {
-    const { openVaultStorage } = await import('/storage.mjs');
+    const { openVaultStorage } = await import('/vault/storage.mjs');
     function check(ok, message) {
       if (!ok) throw new Error(message);
     }
@@ -276,4 +277,5 @@ test('IndexedDB publishes verified objects and a checkpoint atomically', async (
     check(disposed === 7, 'unlocked session leaked');
     fresh.close();
   });
+  await stopCoverage();
 });

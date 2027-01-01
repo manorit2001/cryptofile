@@ -74,6 +74,8 @@ jobs:
           trap 'kill "$server"; rm -f "$CF_BROWSER_FIXTURE"' EXIT
           curl --fail --silent --retry-connrefused --retry 5 http://localhost:8787/preview/ -o /dev/null
           export NODE_PATH="$RUNNER_TEMP/paired/node_modules"
+          export CF_BROWSER_COVERAGE="$RUNNER_TEMP/browser-coverage"
+          mkdir "$CF_BROWSER_COVERAGE"
           node --test client/web/vault/storage.test.cjs
           export CF_BROWSER_ROUNDTRIP=1
           for backup in 0 1; do
@@ -81,6 +83,7 @@ jobs:
             CF_BROWSER_BACKUP=$backup scripts/linux-integration.sh \
               cargo +stable test --locked -p vault-core --lib browser_fixture::generate -- --ignored --nocapture
           done
+          node client/test/browser_coverage.cjs | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Exercise Drive on a disposable macOS Keychain
         if: runner.os == 'macOS'
         run: |
