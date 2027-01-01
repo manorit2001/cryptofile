@@ -1,0 +1,121 @@
+name: Exchange step
+on:
+  workflow_call:
+    inputs:
+      route:
+        required: true
+        type: string
+      step:
+        required: true
+        type: number
+      platform:
+        required: true
+        type: string
+      previous:
+        type: string
+      last:
+        type: boolean
+    outputs:
+      artifact:
+        value: ${{ jobs.exchange.outputs.artifact }}
+permissions:
+  contents: read
+
+jobs:
+  exchange:
+    name: ${{ inputs.platform }}
+    runs-on: ${{ inputs.platform == 'windows' && 'windows-2022' || (inputs.platform == 'ios' || inputs.platform == 'macos') && 'macos-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    env:
+      CF_STEP: ${{ inputs.step }}
+      CF_ROUTE: ${{ inputs.route }}
+      CF_DRIVE_JOURNEY: '1'
+      ARTIFACT: exchange-${{ inputs.route }}-${{ inputs.step }}-${{ github.run_attempt }}
+    outputs:
+      artifact: ${{ env.ARTIFACT }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Flutter and fetch locked Rust dependencies
+        shell: bash
+        run: |
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          cargo fetch --locked
+      - name: Fetch locked Flutter dependencies
+        working-directory: client
+        run: flutter pub get --enforce-lockfile
+      - name: Prepare exchange directory
+        shell: bash
+        run: mkdir exchange
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.step > 0
+        with:
+          name: ${{ inputs.previous }}
+          path: exchange/
+      - name: Run Windows exchange
+        if: inputs.platform == 'windows'
+        run: python scripts/run-exchange.py windows windows
+      - name: Run Linux exchange
+        if: inputs.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libfido2-1 xvfb ninja-build gnome-keyring libsecret-1-0 dbus
+          python3 scripts/run-exchange.py linux linux
+      - name: Run macOS exchange
+        if: inputs.platform == 'macos'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          python3 scripts/run-exchange.py macos macos
+      - name: Build the Android x86-64 bridge and enable emulator acceleration
+        if: inputs.platform == 'android'
+        run: |
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          rustup target add x86_64-linux-android
+          # Share Flutter's NDK and leave room for emulator userdata and Gradle.
+          ndk=28.2.13676358
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          for dir in "$ANDROID_HOME"/ndk/*; do
+            if [[ -d $dir && ${dir##*/} != "$ndk" ]]; then
+              "$sdkmanager" --uninstall "ndk;${dir##*/}"
+            fi
+          done
+          "$sdkmanager" "ndk;$ndk"
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk" sh scripts/android.sh x86_64
+          df -h "$HOME"
+      - name: Run Android exchange
+        if: inputs.platform == 'android'
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          arch: x86_64
+          disk-size: 3072M
+          emulator-boot-timeout: 300
+          target: google_apis
+          disable-animations: true
+          script: bash scripts/android-test.sh python3 scripts/run-exchange.py android emulator-5554
+      - name: Run iOS exchange
+        if: inputs.platform == 'ios'
+        run: |
+          rustup target add aarch64-apple-ios-sim x86_64-apple-ios
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json,sys
+          devices=json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime in reversed(devices) if ".iOS-" in runtime and int(runtime.split(".iOS-")[1].split("-")[0]) >= 18 for d in devices[runtime] if d["name"].startswith("iPhone")))')
+          xcrun simctl bootstatus "$device" -b
+          python3 scripts/run-exchange.py ios "$device"
+      - name: Check the fixture handoff
+        shell: bash
+        run: |
+          shopt -s dotglob nullglob
+          files=(exchange/*)
+          [[ ${#files[@]} == 1 && -f exchange/state.json && -s exchange/state.json && ! -L exchange/state.json ]]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.last }}
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: exchange/state.json
+          if-no-files-found: error
+          retention-days: 1

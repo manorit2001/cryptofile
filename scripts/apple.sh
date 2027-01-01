@@ -4,6 +4,15 @@ set -eu
 cd "$(dirname "$0")/.."
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 export CARGO_TARGET_DIR="${TARGET_TEMP_DIR:?}/cargo"
+profile=release
+if [ "${CF_DRIVE_JOURNEY:-0}" = 1 ]; then
+    case "${CI:-}:${CONFIGURATION:-}:${ACTION:-}:${PLATFORM_NAME:-}" in
+        true:Debug:build:macosx|true:Debug:build:iphonesimulator) ;;
+        *) echo 'Drive journeys require a disposable CI Debug build on macOS or iOS Simulator' >&2; exit 2 ;;
+    esac
+    profile=debug
+    export CARGO_TARGET_DIR="$TARGET_TEMP_DIR/cargo-drive-journey"
+fi
 set --
 for arch in ${ARCHS:?}; do
     case "${PLATFORM_NAME:?}:$arch" in
@@ -21,7 +30,12 @@ for arch in ${ARCHS:?}; do
         export CRYPTOFILE_FIDO_LIB="$prefix/lib"
         features="--features=ctap2"
     fi
-    cargo rustc --lib --crate-type staticlib $features --frozen -p vault-bridge --release --target "$target"
-    set -- "$@" "$CARGO_TARGET_DIR/$target/release/libvault_bridge.a"
+    if [ "$profile" = debug ]; then
+        cargo rustc --locked -p vault-bridge --lib --crate-type staticlib --target "$target" \
+            --features vault-core/integration-fixtures -- --cfg drive_journey
+    else
+        cargo rustc --lib --crate-type staticlib $features --frozen -p vault-bridge --release --target "$target"
+    fi
+    set -- "$@" "$CARGO_TARGET_DIR/$target/$profile/libvault_bridge.a"
 done
 xcrun lipo -create "$@" -output "${SCRIPT_OUTPUT_FILE_0:?}"

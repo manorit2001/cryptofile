@@ -11,6 +11,8 @@ pub mod ctap2;
 #[cfg(windows)]
 mod custody;
 mod diagnostics;
+#[cfg(all(drive_journey, not(target_os = "linux")))]
+mod fixture_drive;
 #[cfg(target_os = "linux")]
 mod linux_drive;
 #[cfg(target_os = "macos")]
@@ -59,11 +61,16 @@ fn client(
     check()?;
     #[cfg(drive_journey)]
     {
-        #[cfg(not(all(debug_assertions, target_os = "linux")))]
-        compile_error!("Drive journey requires a Linux debug build");
+        #[cfg(not(debug_assertions))]
+        compile_error!("Drive journey requires a debug build");
         return vault_core::client::drive_journey::dispatch(
             root,
             input,
+            #[cfg(not(target_os = "linux"))]
+            fixture_drive::base,
+            #[cfg(not(target_os = "linux"))]
+            &fixture_drive::Tokens,
+            #[cfg(target_os = "linux")]
             &linux_drive::LinuxDrive,
             check,
         );

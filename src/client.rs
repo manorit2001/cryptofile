@@ -1,5 +1,15 @@
 //! Shared, bounded request handler for Flutter and the recovery executable.
-#[cfg(all(feature = "integration-fixtures", target_os = "linux"))]
+#[cfg(all(
+    feature = "integration-fixtures",
+    debug_assertions,
+    any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios"
+    )
+))]
 #[doc(hidden)]
 pub mod drive_journey;
 mod pairing;

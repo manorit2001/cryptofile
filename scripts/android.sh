@@ -2,6 +2,18 @@
 # Build the Flutter FFI library with a Linux Android NDK.
 set -eu
 cd "$(dirname "$0")/.."
+# Gradle excludes src/debug from profile and release, even when invoked directly.
+journey=client/android/app/src/debug/jniLibs/x86_64
+if [ "${CF_DRIVE_JOURNEY:-0}" = 1 ]; then
+  if [ "${CI:-}:${1:-}" != true:x86_64 ] || [ -e client/android/app/src/main/jniLibs/x86_64/libvault_bridge.so ]; then
+    echo 'Drive journeys require a fresh CI checkout and the x86_64 emulator' >&2
+    exit 2
+  fi
+  rm -f "$journey/libvault_bridge.so"
+elif [ -e "$journey/libvault_bridge.so" ]; then
+  echo 'Discard the Drive journey checkout before building normally' >&2
+  exit 2
+fi
 if [ "${1:-}" = release ]; then
   : "${CRYPTOFILE_ANDROID_KEYSTORE:?set the release keystore path}"
   : "${CRYPTOFILE_ANDROID_KEY_ALIAS:?set the release key alias}"
@@ -38,6 +50,14 @@ case ${1:-arm64-v8a} in
   *) echo 'Expected arm64-v8a or x86_64' >&2; exit 2 ;;
 esac
 export TARGET_CC="$bin/$target"24-clang TARGET_CXX="$bin/$target"24-clang++ TARGET_AR="$bin/llvm-ar"
+if [ "${CF_DRIVE_JOURNEY:-0}" = 1 ]; then
+  export CARGO_TARGET_DIR="$PWD/target/android-drive-journey"
+  cargo rustc --locked -p vault-bridge --lib --target "$target" --config "target.$target.linker='$TARGET_CC'" \
+    --features vault-core/integration-fixtures -- --cfg drive_journey
+  mkdir -p "$journey"
+  cp "$CARGO_TARGET_DIR/$target/debug/libvault_bridge.so" "$journey/"
+  exit 0
+fi
 prefix="${CRYPTOFILE_FIDO_ROOT:-$PWD/target/mobile-fido}/$target"
 bash scripts/mobile-fido.sh "$target" "$prefix"
 export CRYPTOFILE_FIDO_LIB="$prefix/lib"

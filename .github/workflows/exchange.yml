@@ -1,0 +1,104 @@
+name: Cross-platform exchange
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+permissions:
+  contents: read
+
+# actionlint 1.7.12 requires ./ for local reusable workflows and rejects $/.
+jobs:
+  desktop-0:
+    uses: ./.github/workflows/exchange-step.yml # zizmor: ignore[self-repository]
+    with:
+      route: &desktop windows,android,linux,windows
+      step: 0
+      platform: windows
+  desktop-1:
+    needs: desktop-0
+    uses: ./.github/workflows/exchange-step.yml # zizmor: ignore[self-repository]
+    with:
+      route: *desktop
+      step: 1
+      platform: android
+      previous: ${{ needs.desktop-0.outputs.artifact }}
+  desktop-2:
+    needs: desktop-1
+    uses: ./.github/workflows/exchange-step.yml # zizmor: ignore[self-repository]
+    with:
+      route: *desktop
+      step: 2
+      platform: linux
+      previous: ${{ needs.desktop-1.outputs.artifact }}
+  desktop-3:
+    needs: desktop-2
+    uses: ./.github/workflows/exchange-step.yml # zizmor: ignore[self-repository]
+    with:
+      route: *desktop
+      step: 3
+      platform: windows
+      previous: ${{ needs.desktop-2.outputs.artifact }}
+      last: true
+
+  # Advisory until physical iOS testing and runner capacity are available.
+  mobile-0:
+    uses: ./.github/workflows/exchange-step.yml # zizmor: ignore[self-repository]
+    with:
+      route: &mobile android,ios,android
+      step: 0
+      platform: android
+  mobile-1:
+    needs: mobile-0
+    uses: ./.github/workflows/exchange-step.yml # zizmor: ignore[self-repository]
+    with:
+      route: *mobile
+      step: 1
+      platform: ios
+      previous: ${{ needs.mobile-0.outputs.artifact }}
+  mobile-2:
+    needs: mobile-1
+    uses: ./.github/workflows/exchange-step.yml # zizmor: ignore[self-repository]
+    with:
+      route: *mobile
+      step: 2
+      platform: android
+      previous: ${{ needs.mobile-1.outputs.artifact }}
+      last: true
+
+  mac-0:
+    uses: ./.github/workflows/exchange-step.yml # zizmor: ignore[self-repository]
+    with:
+      route: &mac macos,windows,macos
+      step: 0
+      platform: macos
+  mac-1:
+    needs: mac-0
+    uses: ./.github/workflows/exchange-step.yml # zizmor: ignore[self-repository]
+    with:
+      route: *mac
+      step: 1
+      platform: windows
+      previous: ${{ needs.mac-0.outputs.artifact }}
+  mac-2:
+    needs: mac-1
+    uses: ./.github/workflows/exchange-step.yml # zizmor: ignore[self-repository]
+    with:
+      route: *mac
+      step: 2
+      platform: macos
+      previous: ${{ needs.mac-1.outputs.artifact }}
+      last: true
+
+  exchange-gate:
+    name: Cross-platform exchange gate
+    needs: [desktop-0, desktop-1, desktop-2, desktop-3, mac-0, mac-1, mac-2]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require both non-iOS exchange routes to pass
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'length == 7 and all(.[]; . == "success")' <<< "$RESULTS"

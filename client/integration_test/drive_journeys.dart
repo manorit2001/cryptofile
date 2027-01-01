@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:cryptofile/documents.dart' show mobileDocuments;
 import 'package:cryptofile/main.dart';
 import 'package:cryptofile/vault.dart';
 import 'package:flutter/services.dart';
@@ -645,13 +646,16 @@ void _driveTests() {
     );
     await _tap(tester, 'Unlock with primary key');
     expect(find.textContaining('Conflicting versions.'), findsOneWidget);
-    expect(find.text('Add file'), findsNothing);
+    final addFile = find.text(
+      mobileDocuments ? 'Lock and choose file' : 'Add file',
+    );
+    expect(addFile, findsNothing);
     await _tap(tester, 'Use selected branch');
     expect(resolution, isNull);
     await _tap(tester, 'Confirm this branch as current');
     expect(resolution?['heads'], [_head, _other]);
     expect(resolution?['snapshot'], _head);
-    expect(find.text('Add file'), findsOneWidget);
+    expect(addFile, findsOneWidget);
     await _tap(tester, 'Lock');
   });
 
