@@ -8,19 +8,25 @@ using System.Runtime.InteropServices;
 public static class Preview {
   [StructLayout(LayoutKind.Sequential)] public struct Rect { public int left,top,right,bottom; }
   [DllImport("user32")] static extern bool GetClientRect(IntPtr h, out Rect r);
-  [DllImport("user32")] static extern IntPtr GetWindow(IntPtr h, uint op);
+  [DllImport("user32")] static extern bool GetWindowRect(IntPtr h, out Rect r);
+  [DllImport("user32", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr h, IntPtr after, string cls, string title);
   [DllImport("user32")] static extern IntPtr GetDC(IntPtr h);
   [DllImport("user32")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
   [DllImport("gdi32")] static extern uint GetPixel(IntPtr dc,int x,int y);
   [DllImport("user32")] public static extern bool MoveWindow(IntPtr h,int x,int y,int w,int height,bool repaint);
   public static string Detail="no responsive main window";
-  public static bool Painted(IntPtr h) {
-    Detail="missing child or mismatched geometry";
-    Rect parent,child;
-    IntPtr view=GetWindow(h,5);
-    if(view==IntPtr.Zero || !GetClientRect(h,out parent) || !GetClientRect(view,out child) ||
-       parent.right!=child.right || parent.bottom!=child.bottom || child.right<400 || child.bottom<300) return false;
-    Detail="client "+child.right+"x"+child.bottom;
+  public static bool Painted(IntPtr h, int width, int height) {
+    Rect frame,parent,child;
+    Detail="cannot read main window bounds";
+    if(!GetWindowRect(h,out frame) || !GetClientRect(h,out parent)) return false;
+    int w=frame.right-frame.left, hgt=frame.bottom-frame.top;
+    Detail="frame "+w+"x"+hgt+" client "+parent.right+"x"+parent.bottom;
+    if(width!=0 && (w!=width || hgt!=height)) return false;
+    IntPtr view=FindWindowEx(h,IntPtr.Zero,"FLUTTERVIEW",null);
+    if(view==IntPtr.Zero) { Detail+=" missing FLUTTERVIEW"; return false; }
+    if(!GetClientRect(view,out child)) { Detail+=" cannot read child bounds"; return false; }
+    Detail+=" child "+child.right+"x"+child.bottom;
+    if(parent.right!=child.right || parent.bottom!=child.bottom || child.right<400 || child.bottom<300) return false;
     IntPtr dc=GetDC(view);
     if(dc==IntPtr.Zero) return false;
     try {
@@ -48,16 +54,21 @@ public static class Preview {
 '@
 $app=Start-Process -FilePath (Join-Path $Directory 'cryptofile.exe') -WorkingDirectory $env:RUNNER_TEMP -PassThru
 try {
-  foreach ($width in 0,700,980) {
-    if ($width -and ![Preview]::MoveWindow($app.MainWindowHandle,0,0,$width,600,$true)) { throw 'Resize failed' }
+  foreach ($size in (0,0),(700,600),(980,600),(700,500)) {
+    $width,$height=$size
+    if ($width -and ![Preview]::MoveWindow($app.MainWindowHandle,0,0,$width,$height,$true)) { throw 'Resize failed' }
     $deadline=[DateTime]::UtcNow.AddSeconds(20)
+    $consecutive=0
     do {
       Start-Sleep -Milliseconds 200
       $app.Refresh()
       if ($app.HasExited) { throw 'Preview exited during startup' }
-      $ok=$app.MainWindowHandle -ne 0 -and $app.Responding -and [Preview]::Painted($app.MainWindowHandle)
-    } until ($ok -or [DateTime]::UtcNow -ge $deadline)
-    if (!$ok) { throw "No usable rendered client area at width ${width}: $([Preview]::Detail)" }
+      [Preview]::Detail='no responsive main window'
+      $ok=$app.MainWindowHandle -ne 0 -and $app.Responding -and [Preview]::Painted($app.MainWindowHandle,$width,$height)
+      if ($ok) { $consecutive++ } else { $consecutive=0 }
+    } until ($consecutive -ge 2 -or [DateTime]::UtcNow -ge $deadline)
+    if ($consecutive -lt 2) { throw "No stable rendered client at ${width}x${height}: $([Preview]::Detail)" }
+    Write-Host "Rendered $([Preview]::Detail)"
   }
 } finally {
   if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }

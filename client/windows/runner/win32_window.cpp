@@ -222,21 +222,9 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
     }
     case kRefreshSurface:
-    case WM_SIZE: {
-      if (!child_content_) {
-        return 0;
-      }
-      const RECT rect = GetClientArea();
-      const int width = rect.right - rect.left;
-      const int height = rect.bottom - rect.top;
-      if (message == kRefreshSurface && width > 1 && height > 1) {
-        // A stale Flutter swap chain can be smaller than its HWND. A real
-        // size change recreates it; repainting the same bounds does not.
-        MoveWindow(child_content_, 0, 0, width - 1, height - 1, FALSE);
-      }
-      MoveWindow(child_content_, 0, 0, width, height, TRUE);
+    case WM_SIZE:
+      FitChildContent(message == kRefreshSurface);
       return 0;
-    }
 
     case WM_ACTIVATE:
       if (child_content_ != nullptr) {
@@ -272,12 +260,24 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
 void Win32Window::SetChildContent(HWND content) {
   child_content_ = content;
   SetParent(content, window_handle_);
-  RECT frame = GetClientArea();
-
-  MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
-             frame.bottom - frame.top, true);
-
+  FitChildContent();
   SetFocus(child_content_);
+}
+
+void Win32Window::FitChildContent(bool refresh_surface) {
+  if (!child_content_ || (refresh_surface && IsIconic(window_handle_))) {
+    return;
+  }
+  if (refresh_surface) {
+    // A real size change recreates a stale Flutter swap chain.
+    const RECT area = GetClientArea();
+    if (area.right > 1 && area.bottom > 1) {
+      MoveWindow(child_content_, 0, 0, area.right - 1, area.bottom - 1, FALSE);
+    }
+  }
+  // MoveWindow can dispatch a nested resize. Restore the current bounds.
+  const RECT area = GetClientArea();
+  MoveWindow(child_content_, 0, 0, area.right, area.bottom, TRUE);
 }
 
 RECT Win32Window::GetClientArea() {
