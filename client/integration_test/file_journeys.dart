@@ -85,6 +85,48 @@ void fileJourneys() {
     await ui.close();
   });
 
+  testWidgets('a failed rename preserves both notes and can be retried', (
+    tester,
+  ) async {
+    final ui = await _Files.open(tester);
+    const notes = {'draft.txt': 'new draft', 'final.txt': 'approved copy'};
+    for (final note in notes.entries) {
+      await ui.tap('New note');
+      await ui.enter('Note filename', note.key);
+      await ui.enter('Note', note.value);
+      await ui.tap('Encrypt note');
+    }
+
+    Future<void> renameDraft(String name) async {
+      await ui.tap('draft.txt');
+      await ui.tap('Move or rename in vault');
+      await ui.enter('Vault path, e.g. Work/notes.txt', name);
+      await ui.tap('Save new path');
+    }
+
+    Future<void> checkNote(String name, String contents) async {
+      await ui.tap(name);
+      await ui.tap('Edit as text');
+      expect(ui.value('Edit note'), contents);
+      await ui.tap('Cancel');
+    }
+
+    await renameDraft('final.txt');
+    ui.expectFailure();
+    await ui.reopen();
+    expect(find.text('Version 2 (latest)'), findsOneWidget);
+    for (final note in notes.entries) {
+      await checkNote(note.key, note.value);
+    }
+    await renameDraft('revised.txt');
+    await ui.reopen();
+    expect(find.text('Version 3 (latest)'), findsOneWidget);
+    expect(find.text('draft.txt'), findsNothing);
+    await checkNote('revised.txt', 'new draft');
+    await checkNote('final.txt', 'approved copy');
+    await ui.close();
+  });
+
   if (Platform.isAndroid || Platform.isIOS) return;
 
   testWidgets('import and replace binary data without overwriting plaintext', (

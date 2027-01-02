@@ -1,7 +1,12 @@
 name: CryptoFile nightly
 on:
+  pull_request:
+    branches: [master]
   push:
     branches: [master]
+concurrency:
+  group: previews-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -25,13 +30,12 @@ jobs:
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - name: Check browser WebAuthn adapter
         run: node --test client/test/passkeys.test.mjs
-      - name: Exercise Dart and both Rust transports
+      - name: Check Dart sources
         working-directory: client
         run: |
           flutter pub get --enforce-lockfile
           dart format --output=none --set-exit-if-changed lib test integration_test test_driver
           flutter analyze --no-pub
-          flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true --dart-define="VAULT_CLI=$GITHUB_WORKSPACE/target/release/vault" --dart-define="VAULT_LIBRARY=$GITHUB_WORKSPACE/target/release/libvault_bridge.so"
       - name: Exercise two browser authenticators through Flutter and Rust
         timeout-minutes: 6
         run: |
@@ -58,12 +62,21 @@ jobs:
           install -m 0644 ../target/release/libvault_bridge.so "$bundle/lib/libvault_bridge.so"
           test -x "$bundle/cryptofile"
           tar -czf "$RUNNER_TEMP/cryptofile-linux-x64.tar.gz" -C "$RUNNER_TEMP" cryptofile
+      - name: Exercise the CLI and bridge from the extracted Linux download
+        working-directory: client
+        run: |
+          mkdir "$RUNNER_TEMP/extracted preview"
+          tar -xzf "$RUNNER_TEMP/cryptofile-linux-x64.tar.gz" -C "$RUNNER_TEMP/extracted preview"
+          bundle="$RUNNER_TEMP/extracted preview/cryptofile"
+          test -x "$bundle/cryptofile"
+          ../scripts/linux-integration.sh flutter test --no-pub --dart-define=REQUIRE_TRANSPORTS=true \
+            "--dart-define=VAULT_CLI=$bundle/vault" "--dart-define=VAULT_LIBRARY=$bundle/lib/libvault_bridge.so"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           archive: false
           path: ${{ runner.temp }}/cryptofile-linux-x64.tar.gz
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 30 }}
   windows:
     runs-on: windows-2022
     env:
@@ -121,7 +134,7 @@ jobs:
           archive: false
           path: ${{ runner.temp }}/cryptofile-windows-x64.zip
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 30 }}
 
   android:
     runs-on: ubuntu-24.04
@@ -146,13 +159,17 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk" sh scripts/android.sh arm64-v8a
           cd client
           flutter build apk --debug --no-pub --target-platform=android-arm64 --dart-define=CRYPTOFILE_PASSKEY_RP=cryptofile-app.github.io
-          mv build/app/outputs/flutter-apk/app-debug.apk "$RUNNER_TEMP/cryptofile-android-arm64-debug.apk"
+          apk="$RUNNER_TEMP/cryptofile-android-arm64-debug.apk"
+          mv build/app/outputs/flutter-apk/app-debug.apk "$apk"
+          unzip -tq "$apk"
+          unzip -p "$apk" lib/arm64-v8a/libvault_bridge.so > "$RUNNER_TEMP/bridge.so"
+          readelf -h "$RUNNER_TEMP/bridge.so" | grep -E 'Machine:.*AArch64$'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           archive: false
           path: ${{ runner.temp }}/cryptofile-android-arm64-debug.apk
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 30 }}
 
   apple:
     runs-on: macos-latest
@@ -187,13 +204,17 @@ jobs:
           nm -gU "$app" | grep '_vault_request_at$'
           nm -gU "$app" | grep '_vault_passkey_request$'
       - name: Archive unsigned iOS device build
-        run: ditto -c -k --keepParent "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app" "$RUNNER_TEMP/cryptofile-ios-unsigned.zip"
+        run: |
+          zip="$RUNNER_TEMP/cryptofile-ios-unsigned.zip"
+          ditto -c -k --keepParent "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Runner.app" "$zip"
+          ditto -x -k "$zip" "$RUNNER_TEMP/ios-preview"
+          xcrun lipo "$RUNNER_TEMP/ios-preview/Runner.app/Runner" -verify_arch arm64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           archive: false
           path: ${{ runner.temp }}/cryptofile-ios-unsigned.zip
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 30 }}
       - name: Build macOS with AuthenticationServices
         working-directory: client
         env:
@@ -213,12 +234,16 @@ jobs:
           app=client/build/macos/Build/Products/Release/cryptofile.app
           test -x "$app/Contents/MacOS/cryptofile"
           ditto -c -k --keepParent --sequesterRsrc "$app" "$RUNNER_TEMP/cryptofile-macos.zip"
+          ditto -x -k "$RUNNER_TEMP/cryptofile-macos.zip" "$RUNNER_TEMP/mac-preview"
+          extracted="$RUNNER_TEMP/mac-preview/cryptofile.app"
+          test -x "$extracted/Contents/MacOS/cryptofile"
+          codesign --verify --deep --strict --all-architectures "$extracted"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           archive: false
           path: ${{ runner.temp }}/cryptofile-macos.zip
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 30 }}
 
   web:
     runs-on: ubuntu-24.04
@@ -227,6 +252,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install Chromium for the extracted preview
+        run: |
+          cp -R .github/playwright "$RUNNER_TEMP/pwa"
+          npm ci --prefix "$RUNNER_TEMP/pwa" --ignore-scripts --no-audit --no-fund
+          "$RUNNER_TEMP/pwa/node_modules/.bin/playwright" install --with-deps chromium
       - name: Package the local browser preview with the release WASM library
         run: |
           set -euo pipefail
@@ -255,16 +285,45 @@ jobs:
           curl --fail --retry 5 --retry-connrefused http://localhost:8787/preview/ -o /dev/null
           curl --fail http://localhost:8787/vault/pkg/vault_core_bg.wasm -o served.wasm
           node -e 'new WebAssembly.Module(require("fs").readFileSync("served.wasm"))'
+          NODE_PATH="$RUNNER_TEMP/pwa/node_modules" node "$GITHUB_WORKSPACE/client/web/preview/browser.test.cjs"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: downloads/cryptofile-web-localhost.zip
           archive: false
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 30 }}
+
+  packages:
+    name: Nightly package checks
+    needs: [linux, windows, android, apple, web]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    steps:
+      - name: Require all five build jobs, including both Apple packages
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'length == 5 and all(.[]; . == "success")' <<< "$RESULTS"
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: downloads
+          merge-multiple: true
+          skip-decompress: true
+      - &checksums
+        name: Check the six packages and calculate SHA-256 digests
+        working-directory: downloads
+        run: |
+          files=(cryptofile-android-arm64-debug.apk cryptofile-ios-unsigned.zip
+                 cryptofile-linux-x64.tar.gz cryptofile-macos.zip
+                 cryptofile-web-localhost.zip cryptofile-windows-x64.zip)
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS
 
   nightly:
     needs: [linux, windows, android, apple, web]
-    if: github.repository == 'manorit2001/cryptofile' && github.ref == 'refs/heads/master'
+    if: github.event_name == 'push' && github.repository == 'manorit2001/cryptofile' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     concurrency:
       group: publish-nightly
@@ -278,19 +337,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: downloads
-          merge-multiple: true
-          skip-decompress: true
-      - name: Check the six packages and calculate SHA-256 digests
-        working-directory: downloads
-        run: |
-          files=(cryptofile-android-arm64-debug.apk cryptofile-ios-unsigned.zip
-                 cryptofile-linux-x64.tar.gz cryptofile-macos.zip
-                 cryptofile-web-localhost.zip cryptofile-windows-x64.zip)
-          for file in "${files[@]}"; do test -s "$file"; done
-          sha256sum "${files[@]}" > SHA256SUMS
+      - *download
+      - *checksums
       - name: Attest the six downloads
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:

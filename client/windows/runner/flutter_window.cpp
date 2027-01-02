@@ -85,15 +85,8 @@ bool FlutterWindow::OnCreate() {
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
-    // A surface created while hidden can stay blank or retain its old size
-    // even when the child HWND already matches the visible client area.
-    const RECT area = GetClientArea();
-    HWND view = flutter_controller_->view()->GetNativeWindow();
-    if (area.right > 1 && area.bottom > 0 && !IsIconic(GetHandle())) {
-      MoveWindow(view, 0, 0, area.right - 1, area.bottom, FALSE);
-      MoveWindow(view, 0, 0, area.right, area.bottom, TRUE);
-      flutter_controller_->ForceRedraw();
-    }
+    FitChildContent(true);
+    flutter_controller_->ForceRedraw();
   });
 
   // Flutter can complete the first frame before the "show window" callback is

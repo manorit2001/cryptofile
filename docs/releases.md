@@ -74,9 +74,18 @@ signed artifacts stay in Actions and are separate from desktop releases.
 Download the [rolling nightly prerelease](https://github.com/manorit2001/cryptofile/releases/tag/nightly)
 from **Releases → Assets**. No GitHub sign-in is required. The
 [preview workflow](https://github.com/manorit2001/cryptofile/actions/workflows/platform-previews.yml)
-builds every push to `master`. Only a complete set of six downloads from the
-current head can replace `nightly`. Save the commit SHA and `SHA256SUMS` with
-your download: the tag moves, and the Actions copies expire after 30 days.
+builds all six downloads on pull requests to `master` and on every push to
+`master`. Before merging, check **Nightly package checks**. It verifies that
+all five build jobs passed and computes checksums from the downloaded artifacts.
+PR artifacts expire after one day. Only a push at the current `master` head can
+attest and publish the set. Save the commit SHA and `SHA256SUMS` with your
+download: the tag moves, and the master Actions copies expire after 30 days.
+
+Chromium reopens a cached local file offline with a virtual passkey and checks
+its bytes. The native integration suite tests a rename collision, locks and
+reopens the vault, then checks both files after retrying. Mobile jobs use an
+emulator or simulator; archive checks alone do not test the ARM64 APK or
+unsigned iOS build on physical devices.
 
 Use disposable data. Android is a debug APK, iOS needs signing, and the desktop
 builds lack publisher signing or notarization. For the local browser preview,
